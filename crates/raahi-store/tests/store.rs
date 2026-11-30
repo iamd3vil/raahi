@@ -1164,3 +1164,56 @@ consumers:
     let err = store.apply_config(&doc(&new), false).await.unwrap_err();
     assert!(err.to_string().contains("secret is required"), "{err}");
 }
+
+#[tokio::test]
+async fn settings_http3_defaults_persists_and_roundtrips_import_export() {
+    let store = Store::connect(&tmp_db()).await.unwrap();
+
+    // Defaults to false on fresh store and snapshot.
+    let initial = store.get_settings().await.unwrap();
+    assert!(!initial.http3_enabled);
+    assert!(!store.build_snapshot().await.unwrap().settings.http3_enabled);
+
+    // Updating to true persists and updates the snapshot.
+    let updated = store
+        .update_settings(&SettingsSpec {
+            proxy_http_addr: initial.proxy_http_addr.clone(),
+            proxy_https_addr: initial.proxy_https_addr.clone(),
+            admin_addr: initial.admin_addr.clone(),
+            default_lb: initial.default_lb,
+            active_certificate_id: initial.active_certificate_id,
+            http3_enabled: true,
+        })
+        .await
+        .unwrap();
+    assert!(updated.http3_enabled);
+    assert!(store.get_settings().await.unwrap().http3_enabled);
+    assert!(store.build_snapshot().await.unwrap().settings.http3_enabled);
+
+    // Export/import roundtrip preserves http3_enabled: true.
+    let exported = serde_json::json!({
+        "raahi_export_version": 1,
+        "settings": store.get_settings().await.unwrap(),
+    });
+    let doc_true: ImportDoc = serde_json::from_value(exported).unwrap();
+    let other = Store::connect(&tmp_db()).await.unwrap();
+    other.import(&doc_true).await.unwrap();
+    assert!(other.get_settings().await.unwrap().http3_enabled);
+    assert!(other.build_snapshot().await.unwrap().settings.http3_enabled);
+
+    // Importing a legacy payload without http3_enabled defaults it to false.
+    let legacy_doc: ImportDoc = serde_json::from_value(serde_json::json!({
+        "raahi_export_version": 1,
+        "settings": {
+            "proxy_http_addr": "0.0.0.0:8080",
+            "proxy_https_addr": "0.0.0.0:8443",
+            "admin_addr": "127.0.0.1:9080",
+            "default_lb": "round_robin",
+            "active_certificate_id": null
+        }
+    }))
+    .unwrap();
+    other.import(&legacy_doc).await.unwrap();
+    assert!(!other.get_settings().await.unwrap().http3_enabled);
+    assert!(!other.build_snapshot().await.unwrap().settings.http3_enabled);
+}

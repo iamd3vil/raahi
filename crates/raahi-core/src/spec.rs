@@ -299,4 +299,48 @@ pub struct SettingsSpec {
     pub default_lb: LbAlgorithm,
     #[serde(default)]
     pub active_certificate_id: Option<Id>,
+    #[serde(default)]
+    pub http3_enabled: bool,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn settings_http3_defaults_to_false_for_legacy_payloads() {
+        assert!(!Settings::default().http3_enabled);
+
+        let legacy = serde_json::json!({
+            "proxy_http_addr": "0.0.0.0:8080",
+            "proxy_https_addr": "0.0.0.0:8443",
+            "admin_addr": "127.0.0.1:9080",
+            "default_lb": "round_robin",
+            "active_certificate_id": null
+        });
+        let settings: Settings = serde_json::from_value(legacy.clone()).unwrap();
+        assert!(!settings.http3_enabled);
+
+        let spec: SettingsSpec = serde_json::from_value(serde_json::json!({
+            "proxy_http_addr": "0.0.0.0:8080",
+            "admin_addr": "127.0.0.1:9080"
+        }))
+        .unwrap();
+        assert!(!spec.http3_enabled);
+
+        let doc: ImportDoc = serde_json::from_value(serde_json::json!({
+            "raahi_export_version": 1,
+            "settings": legacy
+        }))
+        .unwrap();
+        assert!(!doc.settings.unwrap().http3_enabled);
+
+        let enabled: SettingsSpec = serde_json::from_value(serde_json::json!({
+            "proxy_http_addr": "0.0.0.0:8080",
+            "admin_addr": "127.0.0.1:9080",
+            "http3_enabled": true
+        }))
+        .unwrap();
+        assert!(enabled.http3_enabled);
+    }
 }

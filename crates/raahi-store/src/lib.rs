@@ -122,13 +122,14 @@ impl Store {
         let d = raahi_core::Settings::default();
         sqlx::query(
             "INSERT OR IGNORE INTO settings \
-             (id, proxy_http_addr, proxy_https_addr, admin_addr, default_lb, active_certificate_id) \
-             VALUES (1, ?, ?, ?, ?, NULL)",
+             (id, proxy_http_addr, proxy_https_addr, admin_addr, default_lb, active_certificate_id, http3_enabled) \
+             VALUES (1, ?, ?, ?, ?, NULL, ?)",
         )
         .bind(&d.proxy_http_addr)
         .bind(&d.proxy_https_addr)
         .bind(&d.admin_addr)
         .bind(d.default_lb.as_str())
+        .bind(d.http3_enabled as i64)
         .execute(&self.pool)
         .await?;
         Ok(())
@@ -499,13 +500,14 @@ impl Store {
                 .and_then(|old| cert_map.get(&old).copied());
             sqlx::query(
                 "UPDATE settings SET proxy_http_addr=?, proxy_https_addr=?, admin_addr=?, \
-                 default_lb=?, active_certificate_id=? WHERE id=1",
+                 default_lb=?, active_certificate_id=?, http3_enabled=? WHERE id=1",
             )
             .bind(&s.proxy_http_addr)
             .bind(&s.proxy_https_addr)
             .bind(&s.admin_addr)
             .bind(s.default_lb.as_str())
             .bind(active_cert)
+            .bind(s.http3_enabled as i64)
             .execute(&mut *tx)
             .await?;
         }

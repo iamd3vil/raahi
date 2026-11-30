@@ -150,6 +150,7 @@
     admin_addr: '',
     default_lb: 'round_robin' as LbAlgorithm,
     active_certificate_id: null as number | null,
+    http3_enabled: false,
   });
 
   async function load() {
@@ -166,6 +167,7 @@
         admin_addr: settings.admin_addr,
         default_lb: settings.default_lb,
         active_certificate_id: settings.active_certificate_id,
+        http3_enabled: settings.http3_enabled,
       };
     } catch (e) {
       toast((e as ApiError).message, 'err');
@@ -182,6 +184,7 @@
         admin_addr: form.admin_addr,
         default_lb: form.default_lb,
         active_certificate_id: form.active_certificate_id ? Number(form.active_certificate_id) : null,
+        http3_enabled: form.http3_enabled,
       });
       toast('Settings saved', 'ok');
       await load();
@@ -275,7 +278,14 @@
           Admin API address
           <input class="mono" bind:value={form.admin_addr} />
         </label>
-        <p class="hint">Listener addresses are bound at startup — changing them requires a restart.</p>
+        <label style="margin-top:6px">
+          <input type="checkbox" role="switch" bind:checked={form.http3_enabled} />
+          HTTP/3 (experimental)
+        </label>
+        <p class="hint" style="margin:4px 0 0">
+          Serves HTTP/3 over UDP on the HTTPS listen address. Requires <code>proxy_https_addr</code> to be set and a restart to take effect.
+        </p>
+        <p class="hint" style="margin-top:8px">Listener addresses are bound at startup — changing them requires a restart.</p>
       </div>
 
       <div class="card" style="margin-top:16px">

@@ -1488,3 +1488,146 @@ pub async fn import_config(
     s.acme_handle.trigger();
     Ok(Json(json!(report)))
 }
+
+#[cfg(test)]
+mod settings_tests {
+    use super::*;
+    use axum::body::Body;
+    use axum::http::{Method, Request, StatusCode};
+    use raahi_acme::AcmeHandle;
+    use raahi_discovery::DiscoveryService;
+    use raahi_proxy::{CertHandle, CertStore, Metrics, config_handle};
+    use raahi_store::Store;
+    use std::sync::Arc;
+    use tower::ServiceExt;
+
+    async fn test_app() -> (axum::Router, AppState) {
+        let store = Store::connect("sqlite::memory:").await.unwrap();
+        let config = config_handle(store.build_snapshot().await.unwrap());
+        let (_, discovery_handle, publisher, discovery_registry) =
+            DiscoveryService::new("sqlite::memory:".into(), store.clone(), config.clone());
+        let state = AppState {
+            store,
+            config,
+            metrics: Arc::new(Metrics::default()),
+            cert_handle: CertHandle::new(CertStore::from_certs(vec![], None)),
+            acme_handle: AcmeHandle::default(),
+            discovery_handle,
+            discovery_registry,
+            publisher,
+            ui_dir: None,
+            auth: Arc::new(crate::AuthState::new(None, false, None)),
+        };
+        let router = crate::build_router(state.clone());
+        (router, state)
+    }
+
+    async fn json_body(res: axum::response::Response) -> Value {
+        let bytes = axum::body::to_bytes(res.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        serde_json::from_slice(&bytes).unwrap()
+    }
+
+    #[tokio::test]
+    async fn settings_get_put_and_export_import_handle_http3() {
+        let (app, state) = test_app().await;
+
+        let res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::GET)
+                    .uri("/api/v1/settings")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        let initial = json_body(res).await;
+        assert_eq!(initial["http3_enabled"], json!(false));
+
+        // PUT with http3_enabled: true persists and updates the live snapshot.
+        let res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::PUT)
+                    .uri("/api/v1/settings")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({
+                            "proxy_http_addr": "0.0.0.0:8080",
+                            "proxy_https_addr": "0.0.0.0:8443",
+                            "admin_addr": "127.0.0.1:9080",
+                            "default_lb": "round_robin",
+                            "active_certificate_id": null,
+                            "http3_enabled": true
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        assert_eq!(json_body(res).await["http3_enabled"], json!(true));
+        assert!(state.config.load().data.settings.http3_enabled);
+
+        // Export captures http3_enabled: true.
+        let res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::GET)
+                    .uri("/api/v1/export")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        let exported = json_body(res).await;
+        assert_eq!(exported["settings"]["http3_enabled"], json!(true));
+
+        // PUT omitting http3_enabled remains backwards-compatible and defaults to false.
+        let res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::PUT)
+                    .uri("/api/v1/settings")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({
+                            "proxy_http_addr": "0.0.0.0:8080",
+                            "admin_addr": "127.0.0.1:9080"
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        assert_eq!(json_body(res).await["http3_enabled"], json!(false));
+        assert!(!state.config.load().data.settings.http3_enabled);
+
+        // Importing the exported document restores http3_enabled: true.
+        let res = app
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/v1/import")
+                    .header("content-type", "application/json")
+                    .body(Body::from(exported.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        assert!(state.store.get_settings().await.unwrap().http3_enabled);
+        assert!(state.config.load().data.settings.http3_enabled);
+    }
+}

@@ -193,5 +193,6 @@ pub fn map_settings(r: &SqliteRow) -> Settings {
         admin_addr: r.get("admin_addr"),
         default_lb: LbAlgorithm::from_str(&r.get::<String, _>("default_lb")).unwrap_or_default(),
         active_certificate_id: r.get("active_certificate_id"),
+        http3_enabled: r.get::<i64, _>("http3_enabled") != 0,
     }
 }

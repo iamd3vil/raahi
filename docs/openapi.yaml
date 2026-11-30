@@ -1036,7 +1036,7 @@ paths:
     put:
       tags: [Settings]
       summary: Replace global settings
-      description: Listener-address changes may require a restart because listeners bind at startup.
+      description: Listener-address and HTTP/3 changes require a restart because listeners bind at startup.
       operationId: updateSettings
       requestBody: {$ref: '#/components/requestBodies/SettingsInput'}
       responses:
@@ -2019,10 +2019,14 @@ components:
         admin_addr: {type: string, example: '127.0.0.1:9080'}
         default_lb: {$ref: '#/components/schemas/LoadBalancingAlgorithm'}
         active_certificate_id: {$ref: '#/components/schemas/NullableId'}
+        http3_enabled:
+          type: boolean
+          default: false
+          description: Experimental HTTP/3 over QUIC on the HTTPS UDP port. Requires `proxy_https_addr` to be set and a restart to take effect.
     Settings:
       allOf:
         - type: object
-          required: [proxy_http_addr, proxy_https_addr, admin_addr, default_lb, active_certificate_id]
+          required: [proxy_http_addr, proxy_https_addr, admin_addr, default_lb, active_certificate_id, http3_enabled]
         - $ref: '#/components/schemas/SettingsInput'
     WasmModuleInput:
       type: object

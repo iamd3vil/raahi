@@ -233,6 +233,7 @@ export interface Settings {
   admin_addr: string;
   default_lb: LbAlgorithm;
   active_certificate_id: number | null;
+  http3_enabled: boolean;
 }
 
 export interface MetricsSnapshot {

@@ -637,6 +637,9 @@ pub struct Settings {
     pub default_lb: LbAlgorithm,
     /// Which certificate the HTTPS listener serves (rustls: one cert per listener).
     pub active_certificate_id: Option<Id>,
+    /// Serve experimental HTTP/3 over QUIC (UDP) on the HTTPS listen address.
+    #[serde(default)]
+    pub http3_enabled: bool,
 }
 
 impl Default for Settings {
@@ -648,6 +651,7 @@ impl Default for Settings {
             admin_addr: "127.0.0.1:9080".to_string(),
             default_lb: LbAlgorithm::RoundRobin,
             active_certificate_id: None,
+            http3_enabled: false,
         }
     }
 }

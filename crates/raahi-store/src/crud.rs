@@ -780,13 +780,14 @@ impl Store {
     pub async fn update_settings(&self, s: &SettingsSpec) -> Result<Settings, StoreError> {
         sqlx::query(
             "UPDATE settings SET proxy_http_addr=?, proxy_https_addr=?, admin_addr=?, \
-             default_lb=?, active_certificate_id=? WHERE id=1",
+             default_lb=?, active_certificate_id=?, http3_enabled=? WHERE id=1",
         )
         .bind(&s.proxy_http_addr)
         .bind(&s.proxy_https_addr)
         .bind(&s.admin_addr)
         .bind(s.default_lb.as_str())
         .bind(s.active_certificate_id)
+        .bind(s.http3_enabled as i64)
         .execute(&self.pool)
         .await
         .map_err(map_err)?;
