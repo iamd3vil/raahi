@@ -31,6 +31,28 @@ pub struct RaahiProxy {
     pub log_tx: LogSender,
     /// Round-robin counter for routes with weighted traffic splits.
     pub split_counter: AtomicUsize,
+    /// Optional `Alt-Svc` header value advertised on TLS responses (e.g. `h3=":8443"; ma=86400`).
+    pub http3_alt_svc: Option<String>,
+}
+
+/// Format an `Alt-Svc` header value advertising HTTP/3 on the port of `addr`.
+///
+/// Returns `None` when `addr` has no valid non-zero port.
+pub fn alt_svc_header_for_addr(addr: &str) -> Option<String> {
+    let trimmed = addr.trim();
+    let port = if let Ok(sa) = trimmed.parse::<std::net::SocketAddr>() {
+        sa.port()
+    } else if !trimmed.starts_with('[') && trimmed.matches(':').count() == 1 {
+        trimmed
+            .rsplit_once(':')
+            .and_then(|(_, p)| p.parse::<u16>().ok())?
+    } else {
+        return None;
+    };
+    if port == 0 {
+        return None;
+    }
+    Some(format!("h3=\":{port}\"; ma=86400"))
 }
 
 /// Per-request state threaded across filter phases.
@@ -638,6 +660,12 @@ impl ProxyHttp for RaahiProxy {
         for (k, v) in &ctx.resp_add {
             let _ = upstream_response.insert_header(k.clone(), v.as_str());
         }
+        if ctx.is_tls
+            && !upstream_response.headers.contains_key("alt-svc")
+            && let Some(alt_svc) = self.http3_alt_svc.as_deref()
+        {
+            let _ = upstream_response.insert_header("alt-svc", alt_svc);
+        }
         Ok(())
     }
 
@@ -815,5 +843,28 @@ mod cookie_tests {
         let mut request = RequestHeader::build("GET", b"/", None).unwrap();
         coalesce_cookie_headers(&mut request).unwrap();
         assert!(!request.headers.contains_key("cookie"));
+    }
+
+    #[test]
+    fn alt_svc_header_formats_valid_addresses() {
+        assert_eq!(
+            alt_svc_header_for_addr("0.0.0.0:8443").as_deref(),
+            Some("h3=\":8443\"; ma=86400")
+        );
+        assert_eq!(
+            alt_svc_header_for_addr("[::]:443").as_deref(),
+            Some("h3=\":443\"; ma=86400")
+        );
+        assert_eq!(
+            alt_svc_header_for_addr(":9443").as_deref(),
+            Some("h3=\":9443\"; ma=86400")
+        );
+        assert_eq!(
+            alt_svc_header_for_addr("localhost:8443").as_deref(),
+            Some("h3=\":8443\"; ma=86400")
+        );
+        assert_eq!(alt_svc_header_for_addr("0.0.0.0:0"), None);
+        assert_eq!(alt_svc_header_for_addr("::1"), None);
+        assert_eq!(alt_svc_header_for_addr("not-an-addr"), None);
     }
 }

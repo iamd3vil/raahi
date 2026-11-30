@@ -298,6 +298,22 @@ pub fn sni_tls_settings(handle: CertHandle) -> TlsSettings {
     settings
 }
 
+/// Build a QUIC server configuration backed by Raahi's live [`CertHandle`] and
+/// pure-Rust (`ring`) TLS 1.3 with `h3` ALPN.
+pub fn quic_server_config(cert_handle: CertHandle) -> anyhow::Result<quinn::ServerConfig> {
+    let mut tls_cfg = ::rustls::ServerConfig::builder_with_provider(crypto_provider())
+        .with_protocol_versions(&[&::rustls::version::TLS13])
+        .map_err(|e| anyhow::anyhow!("configure TLS 1.3 for QUIC: {e}"))?
+        .with_no_client_auth()
+        .with_cert_resolver(Arc::new(SniResolver {
+            handle: cert_handle,
+        }));
+    tls_cfg.alpn_protocols = vec![b"h3".to_vec()];
+    let quic_crypto = quinn::crypto::rustls::QuicServerConfig::try_from(Arc::new(tls_cfg))
+        .map_err(|e| anyhow::anyhow!("configure QUIC TLS server config: {e}"))?;
+    Ok(quinn::ServerConfig::with_crypto(Arc::new(quic_crypto)))
+}
+
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;
@@ -439,5 +455,96 @@ mod tests {
         let (alpn, passed_on) = connect_offering(b"h2").await;
         assert_eq!(alpn.as_deref(), Some(&b"h2"[..]));
         assert!(passed_on);
+    }
+
+    #[tokio::test]
+    async fn quic_server_config_negotiates_h3_tls13_and_reloads_certs() {
+        fn make_cert(host: &str) -> (Certificate, CertificateDer<'static>) {
+            let key = KeyPair::generate().unwrap();
+            let cert = CertificateParams::new(vec![host.into()])
+                .unwrap()
+                .self_signed(&key)
+                .unwrap();
+            let der = cert.der().clone();
+            let model = Certificate {
+                id: 1,
+                name: host.into(),
+                sni: vec![host.into()],
+                cert_pem: cert.pem(),
+                key_pem: key.serialize_pem(),
+                acme_config: None,
+                acme_status: None,
+            };
+            (model, der)
+        }
+
+        let (cert_a, der_a) = make_cert("alpha.h3.test");
+        let (cert_b, der_b) = make_cert("beta.h3.test");
+
+        let store = CertStore::from_certs(vec![cert_a], None);
+        let handle = super::CertHandle::new(store);
+        let server_cfg = super::quic_server_config(handle.clone()).unwrap();
+
+        let server_ep =
+            quinn::Endpoint::server(server_cfg, "127.0.0.1:0".parse().unwrap()).unwrap();
+        let addr = server_ep.local_addr().unwrap();
+
+        let accept_ep = server_ep.clone();
+        let accept_task = tokio::spawn(async move {
+            for _ in 0..2 {
+                let incoming = accept_ep.accept().await.expect("incoming quic");
+                let conn = incoming.await.expect("quic handshake");
+                // Keep connection alive until peer inspects identity & closes.
+                let _ = conn.closed().await;
+            }
+        });
+
+        let make_client_cfg = |trusted: &CertificateDer<'static>| {
+            let mut roots = RootCertStore::empty();
+            roots.add(trusted.clone()).unwrap();
+            let mut cfg = ClientConfig::builder_with_provider(crypto_provider())
+                .with_protocol_versions(&[&::rustls::version::TLS13])
+                .unwrap()
+                .with_root_certificates(roots)
+                .with_no_client_auth();
+            cfg.alpn_protocols = vec![b"h3".to_vec()];
+            quinn::ClientConfig::new(Arc::new(
+                quinn::crypto::rustls::QuicClientConfig::try_from(Arc::new(cfg)).unwrap(),
+            ))
+        };
+
+        let client_ep = quinn::Endpoint::client("127.0.0.1:0".parse().unwrap()).unwrap();
+        let conn_a = client_ep
+            .connect_with(make_client_cfg(&der_a), addr, "alpha.h3.test")
+            .unwrap()
+            .await
+            .expect("first QUIC handshake");
+        let hd = conn_a
+            .handshake_data()
+            .unwrap()
+            .downcast::<quinn::crypto::rustls::HandshakeData>()
+            .unwrap();
+        assert_eq!(hd.protocol.as_deref(), Some(&b"h3"[..]));
+        conn_a.close(quinn::VarInt::from_u32(0), b"done");
+
+        // Reload certificate store live without restarting the QUIC endpoint.
+        let updated = CertStore::from_certs(vec![cert_b], None);
+        handle.store(updated);
+
+        let conn_b = client_ep
+            .connect_with(make_client_cfg(&der_b), addr, "beta.h3.test")
+            .unwrap()
+            .await
+            .expect("reloaded QUIC handshake");
+        let hd_b = conn_b
+            .handshake_data()
+            .unwrap()
+            .downcast::<quinn::crypto::rustls::HandshakeData>()
+            .unwrap();
+        assert_eq!(hd_b.protocol.as_deref(), Some(&b"h3"[..]));
+        conn_b.close(quinn::VarInt::from_u32(0), b"done");
+
+        accept_task.await.unwrap();
+        server_ep.close(quinn::VarInt::from_u32(0), b"test done");
     }
 }
