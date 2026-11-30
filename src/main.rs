@@ -192,6 +192,7 @@ fn main() -> anyhow::Result<()> {
         metrics: metrics.clone(),
         log_tx,
         split_counter: Default::default(),
+        http3_alt_svc: None,
     };
     let threads = cli.threads.unwrap_or_else(|| {
         std::thread::available_parallelism()
