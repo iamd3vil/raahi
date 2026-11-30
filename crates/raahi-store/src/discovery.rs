@@ -63,8 +63,14 @@ impl Store {
                 "static services cannot have discovery sources".into(),
             ));
         }
-        let mut tx = self.pool.begin().await?;
-        let id = insert_discovery_source(&mut tx, service_id, source).await?;
+        let mut tx = self.begin_write().await?;
+        let id = match insert_discovery_source(&mut tx, service_id, source).await {
+            Ok(id) => id,
+            Err(err) => {
+                let _ = tx.rollback().await;
+                return Err(err);
+            }
+        };
         tx.commit().await?;
         Ok(self.get_discovery_source(id).await?.unwrap())
     }
@@ -74,13 +80,21 @@ impl Store {
         id: Id,
         source: &DiscoverySourceSpec,
     ) -> Result<Option<DiscoverySource>, StoreError> {
-        let mut tx = self.pool.begin().await?;
-        if !update_discovery_source_in(&mut tx, id, source).await? {
-            tx.rollback().await?;
-            return Ok(None);
+        let mut tx = self.begin_write().await?;
+        match update_discovery_source_in(&mut tx, id, source).await {
+            Ok(true) => {
+                tx.commit().await?;
+                self.get_discovery_source(id).await
+            }
+            Ok(false) => {
+                tx.rollback().await?;
+                Ok(None)
+            }
+            Err(err) => {
+                let _ = tx.rollback().await;
+                Err(err)
+            }
         }
-        tx.commit().await?;
-        self.get_discovery_source(id).await
     }
 
     pub async fn delete_discovery_source(&self, id: Id) -> Result<bool, StoreError> {
@@ -111,15 +125,27 @@ impl Store {
         if ids.is_empty() {
             return Ok(false);
         }
-        let mut tx = self.pool.begin().await?;
-        for id in ids {
-            sqlx::query("DELETE FROM targets WHERE id=?")
-                .bind(id)
-                .execute(&mut *tx)
-                .await?;
+        let mut tx = self.begin_write().await?;
+        let res: Result<(), StoreError> = async {
+            for id in ids {
+                sqlx::query("DELETE FROM targets WHERE id=?")
+                    .bind(id)
+                    .execute(&mut *tx)
+                    .await?;
+            }
+            Ok(())
         }
-        tx.commit().await?;
-        Ok(true)
+        .await;
+        match res {
+            Ok(()) => {
+                tx.commit().await?;
+                Ok(true)
+            }
+            Err(err) => {
+                let _ = tx.rollback().await;
+                Err(err)
+            }
+        }
     }
 
     pub async fn get_discovery_status(
@@ -192,31 +218,43 @@ impl Store {
             .as_deref()
             .map(parse_dt)
             .is_none_or(|last| now - last >= Duration::milliseconds(source.stale_after_ms as i64));
-        let mut tx = self.pool.begin().await?;
-        sqlx::query(
-            "UPDATE discovery_source_status SET state=?, last_attempt_at=?, next_refresh_at=?, last_error=? WHERE source_id=?",
-        )
-        .bind(if stale { "stale" } else { "failing" })
-        .bind(now.to_rfc3339())
-        .bind(next_refresh_at.to_rfc3339())
-        .bind(error)
-        .bind(source.id)
-        .execute(&mut *tx)
-        .await?;
-        let changed = if stale {
+        let mut tx = self.begin_write().await?;
+        let res: Result<bool, StoreError> = async {
             sqlx::query(
-                "UPDATE targets SET state='stale', enabled=0 WHERE source_id=? AND state!='stale'",
+                "UPDATE discovery_source_status SET state=?, last_attempt_at=?, next_refresh_at=?, last_error=? WHERE source_id=?",
             )
+            .bind(if stale { "stale" } else { "failing" })
+            .bind(now.to_rfc3339())
+            .bind(next_refresh_at.to_rfc3339())
+            .bind(error)
             .bind(source.id)
             .execute(&mut *tx)
-            .await?
-            .rows_affected()
-                > 0
-        } else {
-            false
-        };
-        tx.commit().await?;
-        Ok(changed)
+            .await?;
+            let changed = if stale {
+                sqlx::query(
+                    "UPDATE targets SET state='stale', enabled=0 WHERE source_id=? AND state!='stale'",
+                )
+                .bind(source.id)
+                .execute(&mut *tx)
+                .await?
+                .rows_affected()
+                    > 0
+            } else {
+                false
+            };
+            Ok(changed)
+        }
+        .await;
+        match res {
+            Ok(changed) => {
+                tx.commit().await?;
+                Ok(changed)
+            }
+            Err(err) => {
+                let _ = tx.rollback().await;
+                Err(err)
+            }
+        }
     }
 
     pub async fn reconcile_discovery(
@@ -247,116 +285,129 @@ impl Store {
         }
 
         let mut result = ReconcileResult::default();
-        let mut tx = self.pool.begin().await?;
-        for endpoint in endpoints {
-            let existing = sqlx::query(
-                "SELECT id, host, port, weight, priority, state, metadata FROM targets
+        let mut tx = self.begin_write().await?;
+        let res: Result<(), StoreError> = async {
+            for endpoint in endpoints {
+                let existing = sqlx::query(
+                    "SELECT id, host, port, weight, priority, state, metadata FROM targets
                  WHERE source_id=? AND provider_key=?",
-            )
-            .bind(source.id)
-            .bind(&endpoint.key)
-            .fetch_optional(&mut *tx)
-            .await?;
-            let metadata =
-                serde_json::to_string(&endpoint.metadata).unwrap_or_else(|_| "{}".into());
-            if let Some(row) = existing {
-                let differs = row.get::<String, _>("host") != endpoint.host
-                    || row.get::<i64, _>("port") != i64::from(endpoint.port)
-                    || row.get::<i64, _>("weight") != i64::from(endpoint.weight)
-                    || row.get::<i64, _>("priority") != i64::from(endpoint.priority)
-                    || row.get::<String, _>("state") != "active"
-                    || row.get::<String, _>("metadata") != metadata;
-                sqlx::query(
-                    "UPDATE targets SET host=?, port=?, weight=?, priority=?, enabled=1,
-                     state='active', metadata=?, last_seen_at=?, missing_since=NULL WHERE id=?",
                 )
-                .bind(&endpoint.host)
-                .bind(i64::from(endpoint.port))
-                .bind(i64::from(endpoint.weight))
-                .bind(i64::from(endpoint.priority))
-                .bind(&metadata)
-                .bind(&now_text)
-                .bind(row.get::<Id, _>("id"))
-                .execute(&mut *tx)
+                .bind(source.id)
+                .bind(&endpoint.key)
+                .fetch_optional(&mut *tx)
                 .await?;
-                if differs {
-                    result.updated += 1;
-                }
-            } else {
-                sqlx::query(
-                    "INSERT INTO targets
+                let metadata =
+                    serde_json::to_string(&endpoint.metadata).unwrap_or_else(|_| "{}".into());
+                if let Some(row) = existing {
+                    let differs = row.get::<String, _>("host") != endpoint.host
+                        || row.get::<i64, _>("port") != i64::from(endpoint.port)
+                        || row.get::<i64, _>("weight") != i64::from(endpoint.weight)
+                        || row.get::<i64, _>("priority") != i64::from(endpoint.priority)
+                        || row.get::<String, _>("state") != "active"
+                        || row.get::<String, _>("metadata") != metadata;
+                    sqlx::query(
+                        "UPDATE targets SET host=?, port=?, weight=?, priority=?, enabled=1,
+                     state='active', metadata=?, last_seen_at=?, missing_since=NULL WHERE id=?",
+                    )
+                    .bind(&endpoint.host)
+                    .bind(i64::from(endpoint.port))
+                    .bind(i64::from(endpoint.weight))
+                    .bind(i64::from(endpoint.priority))
+                    .bind(&metadata)
+                    .bind(&now_text)
+                    .bind(row.get::<Id, _>("id"))
+                    .execute(&mut *tx)
+                    .await?;
+                    if differs {
+                        result.updated += 1;
+                    }
+                } else {
+                    sqlx::query(
+                        "INSERT INTO targets
                      (service_id, host, port, weight, priority, enabled, source_id, provider_key,
                       state, metadata, last_seen_at)
                      VALUES (?,?,?,?,?,1,?,?, 'active',?,?)",
-                )
-                .bind(source.service_id)
-                .bind(&endpoint.host)
-                .bind(i64::from(endpoint.port))
-                .bind(i64::from(endpoint.weight))
-                .bind(i64::from(endpoint.priority))
-                .bind(source.id)
-                .bind(&endpoint.key)
-                .bind(&metadata)
-                .bind(&now_text)
-                .execute(&mut *tx)
-                .await?;
-                result.added += 1;
-            }
-        }
-
-        let keys: Vec<String> = seen.into_iter().collect();
-        let rows = sqlx::query(
-            "SELECT id, provider_key, state, missing_since FROM targets WHERE source_id=?",
-        )
-        .bind(source.id)
-        .fetch_all(&mut *tx)
-        .await?;
-        for row in rows {
-            let key: String = row.get("provider_key");
-            if keys.contains(&key) {
-                continue;
-            }
-            let id: Id = row.get("id");
-            let missing = row
-                .get::<Option<String>, _>("missing_since")
-                .as_deref()
-                .map(parse_dt);
-            if source.removal_grace_ms == 0
-                || missing.is_some_and(|at| {
-                    now - at >= Duration::milliseconds(source.removal_grace_ms as i64)
-                })
-            {
-                sqlx::query("DELETE FROM targets WHERE id=?")
-                    .bind(id)
-                    .execute(&mut *tx)
-                    .await?;
-                result.removed += 1;
-            } else if row.get::<String, _>("state") != "draining" {
-                sqlx::query("UPDATE targets SET state='draining', missing_since=? WHERE id=?")
+                    )
+                    .bind(source.service_id)
+                    .bind(&endpoint.host)
+                    .bind(i64::from(endpoint.port))
+                    .bind(i64::from(endpoint.weight))
+                    .bind(i64::from(endpoint.priority))
+                    .bind(source.id)
+                    .bind(&endpoint.key)
+                    .bind(&metadata)
                     .bind(&now_text)
-                    .bind(id)
                     .execute(&mut *tx)
                     .await?;
-                result.draining += 1;
+                    result.added += 1;
+                }
             }
-        }
 
-        sqlx::query(
-            "UPDATE discovery_source_status SET state='healthy', last_attempt_at=?,
+            let keys: Vec<String> = seen.into_iter().collect();
+            let rows = sqlx::query(
+                "SELECT id, provider_key, state, missing_since FROM targets WHERE source_id=?",
+            )
+            .bind(source.id)
+            .fetch_all(&mut *tx)
+            .await?;
+            for row in rows {
+                let key: String = row.get("provider_key");
+                if keys.contains(&key) {
+                    continue;
+                }
+                let id: Id = row.get("id");
+                let missing = row
+                    .get::<Option<String>, _>("missing_since")
+                    .as_deref()
+                    .map(parse_dt);
+                if source.removal_grace_ms == 0
+                    || missing.is_some_and(|at| {
+                        now - at >= Duration::milliseconds(source.removal_grace_ms as i64)
+                    })
+                {
+                    sqlx::query("DELETE FROM targets WHERE id=?")
+                        .bind(id)
+                        .execute(&mut *tx)
+                        .await?;
+                    result.removed += 1;
+                } else if row.get::<String, _>("state") != "draining" {
+                    sqlx::query("UPDATE targets SET state='draining', missing_since=? WHERE id=?")
+                        .bind(&now_text)
+                        .bind(id)
+                        .execute(&mut *tx)
+                        .await?;
+                    result.draining += 1;
+                }
+            }
+
+            sqlx::query(
+                "UPDATE discovery_source_status SET state='healthy', last_attempt_at=?,
              last_success_at=?, next_refresh_at=?, revision=?, endpoint_count=?, last_error=NULL
              WHERE source_id=?",
-        )
-        .bind(&now_text)
-        .bind(&now_text)
-        .bind(next_refresh_at.to_rfc3339())
-        .bind(revision)
-        .bind(endpoints.len() as i64)
-        .bind(source.id)
-        .execute(&mut *tx)
-        .await?;
-        tx.commit().await?;
-        result.changed = result.added + result.updated + result.draining + result.removed > 0;
-        Ok(result)
+            )
+            .bind(&now_text)
+            .bind(&now_text)
+            .bind(next_refresh_at.to_rfc3339())
+            .bind(revision)
+            .bind(endpoints.len() as i64)
+            .bind(source.id)
+            .execute(&mut *tx)
+            .await?;
+            Ok(())
+        }
+        .await;
+        match res {
+            Ok(()) => {
+                tx.commit().await?;
+                result.changed =
+                    result.added + result.updated + result.draining + result.removed > 0;
+                Ok(result)
+            }
+            Err(err) => {
+                let _ = tx.rollback().await;
+                Err(err)
+            }
+        }
     }
 }
 

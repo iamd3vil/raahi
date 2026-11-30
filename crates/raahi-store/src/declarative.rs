@@ -82,99 +82,111 @@ impl Store {
             dry_run,
             ..Default::default()
         };
-        let mut tx = self.pool.begin().await?;
+        let mut tx = self.begin_write().await?;
+        let res: Result<(), StoreError> = async {
+            let current_services: Vec<Service> = sqlx::query("SELECT * FROM services ORDER BY id")
+                .fetch_all(&mut *tx)
+                .await?
+                .iter()
+                .map(map_service)
+                .collect();
+            let mut svc_ids: HashMap<String, Id> = current_services
+                .iter()
+                .map(|s| (s.name.clone(), s.id))
+                .collect();
+            // Defer proxy -> static switches until declared stream routes have been
+            // deleted or moved. First create/update all other services, so a stream
+            // route can move to a newly created proxy in the same transaction.
+            let converting: HashSet<&str> = doc
+                .services
+                .iter()
+                .flatten()
+                .filter(|s| {
+                    s.kind == ServiceKind::Static
+                        && current_services
+                            .iter()
+                            .any(|e| e.name == s.name && e.kind == ServiceKind::Proxy)
+                })
+                .map(|s| s.name.as_str())
+                .collect();
 
-        let current_services: Vec<Service> = sqlx::query("SELECT * FROM services ORDER BY id")
-            .fetch_all(&mut *tx)
-            .await?
-            .iter()
-            .map(map_service)
-            .collect();
-        let mut svc_ids: HashMap<String, Id> = current_services
-            .iter()
-            .map(|s| (s.name.clone(), s.id))
-            .collect();
-        // Defer proxy -> static switches until declared stream routes have been
-        // deleted or moved. First create/update all other services, so a stream
-        // route can move to a newly created proxy in the same transaction.
-        let converting: HashSet<&str> = doc
-            .services
-            .iter()
-            .flatten()
-            .filter(|s| {
-                s.kind == ServiceKind::Static
-                    && current_services
-                        .iter()
-                        .any(|e| e.name == s.name && e.kind == ServiceKind::Proxy)
-            })
-            .map(|s| s.name.as_str())
-            .collect();
-
-        if let Some(services) = &doc.services {
-            for cs in services {
-                if converting.contains(cs.name.as_str()) {
-                    continue;
+            if let Some(services) = &doc.services {
+                for cs in services {
+                    if converting.contains(cs.name.as_str()) {
+                        continue;
+                    }
+                    let id = upsert_service(&mut tx, &current_services, cs, &mut report).await?;
+                    svc_ids.insert(cs.name.clone(), id);
+                    apply_targets(&mut tx, id, &cs.name, &cs.targets, &mut report).await?;
+                    apply_discovery(&mut tx, id, &cs.name, &cs.discovery, &mut report).await?;
                 }
-                let id = upsert_service(&mut tx, &current_services, cs, &mut report).await?;
-                svc_ids.insert(cs.name.clone(), id);
-                apply_targets(&mut tx, id, &cs.name, &cs.targets, &mut report).await?;
-                apply_discovery(&mut tx, id, &cs.name, &cs.discovery, &mut report).await?;
+                // Services missing from the file are deleted at the end; nothing in the
+                // file may reference them.
+                svc_ids.retain(|name, _| services.iter().any(|s| &s.name == name));
             }
-            // Services missing from the file are deleted at the end; nothing in the
-            // file may reference them.
-            svc_ids.retain(|name, _| services.iter().any(|s| &s.name == name));
-        }
-        if let Some(stream_routes) = &doc.stream_routes {
-            apply_stream_routes(&mut tx, stream_routes, &svc_ids, &mut report).await?;
-        }
-        for cs in doc
-            .services
-            .iter()
-            .flatten()
-            .filter(|s| converting.contains(s.name.as_str()))
-        {
-            let id = svc_ids[&cs.name];
-            // Nested lists are fully managed; for static services they must be
-            // empty. Delete upstream state before the kind-update trigger runs.
-            apply_targets(&mut tx, id, &cs.name, &[], &mut report).await?;
-            apply_discovery(&mut tx, id, &cs.name, &[], &mut report).await?;
-            upsert_service(&mut tx, &current_services, cs, &mut report).await?;
-        }
-        if let Some(certs) = &doc.certificates {
-            apply_certificates(&mut tx, certs, &mut report).await?;
-        }
-        let mut route_ids = HashMap::new();
-        if let Some(routes) = &doc.routes {
-            route_ids = apply_routes(&mut tx, routes, &svc_ids, &mut report).await?;
-        }
-        if let Some(plugins) = &doc.plugins {
-            apply_plugins(&mut tx, Owner::Global, plugins, &mut report).await?;
-        }
-        if let Some(services) = &doc.services {
-            for cs in services {
-                let owner = Owner::Service(svc_ids[&cs.name], &cs.name);
-                apply_plugins(&mut tx, owner, &cs.plugins, &mut report).await?;
+            if let Some(stream_routes) = &doc.stream_routes {
+                apply_stream_routes(&mut tx, stream_routes, &svc_ids, &mut report).await?;
             }
-        }
-        if let Some(routes) = &doc.routes {
-            for r in routes {
-                let owner = Owner::Route(route_ids[&r.name], &r.name);
-                apply_plugins(&mut tx, owner, &r.plugins, &mut report).await?;
+            for cs in doc
+                .services
+                .iter()
+                .flatten()
+                .filter(|s| converting.contains(s.name.as_str()))
+            {
+                let id = svc_ids[&cs.name];
+                // Nested lists are fully managed; for static services they must be
+                // empty. Delete upstream state before the kind-update trigger runs.
+                apply_targets(&mut tx, id, &cs.name, &[], &mut report).await?;
+                apply_discovery(&mut tx, id, &cs.name, &[], &mut report).await?;
+                upsert_service(&mut tx, &current_services, cs, &mut report).await?;
             }
+            if let Some(certs) = &doc.certificates {
+                apply_certificates(&mut tx, certs, &mut report).await?;
+            }
+            let mut route_ids = HashMap::new();
+            if let Some(routes) = &doc.routes {
+                route_ids = apply_routes(&mut tx, routes, &svc_ids, &mut report).await?;
+            }
+            if let Some(plugins) = &doc.plugins {
+                apply_plugins(&mut tx, Owner::Global, plugins, &mut report).await?;
+            }
+            if let Some(services) = &doc.services {
+                for cs in services {
+                    let owner = Owner::Service(svc_ids[&cs.name], &cs.name);
+                    apply_plugins(&mut tx, owner, &cs.plugins, &mut report).await?;
+                }
+            }
+            if let Some(routes) = &doc.routes {
+                for r in routes {
+                    let owner = Owner::Route(route_ids[&r.name], &r.name);
+                    apply_plugins(&mut tx, owner, &r.plugins, &mut report).await?;
+                }
+            }
+            if let Some(consumers) = &doc.consumers {
+                apply_consumers(&mut tx, consumers, &mut report).await?;
+            }
+            if let Some(services) = &doc.services {
+                delete_undeclared_services(&mut tx, &current_services, services, &mut report)
+                    .await?;
+            }
+            Ok(())
         }
-        if let Some(consumers) = &doc.consumers {
-            apply_consumers(&mut tx, consumers, &mut report).await?;
-        }
-        if let Some(services) = &doc.services {
-            delete_undeclared_services(&mut tx, &current_services, services, &mut report).await?;
-        }
+        .await;
 
-        if dry_run {
-            tx.rollback().await?;
-        } else {
-            tx.commit().await?;
+        match res {
+            Ok(()) => {
+                if dry_run {
+                    tx.rollback().await?;
+                } else {
+                    tx.commit().await?;
+                }
+                Ok(report)
+            }
+            Err(err) => {
+                let _ = tx.rollback().await;
+                Err(err)
+            }
         }
-        Ok(report)
     }
 
     /// The current state as a config document with every section present.

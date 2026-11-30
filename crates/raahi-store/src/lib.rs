@@ -118,6 +118,18 @@ impl Store {
         &self.pool
     }
 
+    /// Begin a SQLite write transaction with `BEGIN IMMEDIATE` so concurrent
+    /// writers wait on `busy_timeout` instead of failing immediately with
+    /// `SQLITE_BUSY` on a deferred read-to-write lock upgrade.
+    pub(crate) async fn begin_write(
+        &self,
+    ) -> Result<sqlx::Transaction<'_, sqlx::Sqlite>, StoreError> {
+        self.pool
+            .begin_with("BEGIN IMMEDIATE")
+            .await
+            .map_err(StoreError::Db)
+    }
+
     async fn ensure_settings(&self) -> Result<(), StoreError> {
         let d = raahi_core::Settings::default();
         sqlx::query(
@@ -170,26 +182,26 @@ impl Store {
             })
             .await?;
         }
-        let mut tx = self.pool.begin().await?;
-
-        for table in [
-            "plugins",
-            "routes",
-            "stream_routes",
-            "consumer_credentials",
-            "consumers",
-            "targets",
-            "discovery_sources",
-            "services",
-            "certificates",
-            "acme_accounts",
-            "acme_eab",
-            "wasm_modules",
-        ] {
-            sqlx::query(&format!("DELETE FROM {table}"))
-                .execute(&mut *tx)
-                .await?;
-        }
+        let mut tx = self.begin_write().await?;
+        let res: Result<(), StoreError> = async {
+            for table in [
+                "plugins",
+                "routes",
+                "stream_routes",
+                "consumer_credentials",
+                "consumers",
+                "targets",
+                "discovery_sources",
+                "services",
+                "certificates",
+                "acme_accounts",
+                "acme_eab",
+                "wasm_modules",
+            ] {
+                sqlx::query(&format!("DELETE FROM {table}"))
+                    .execute(&mut *tx)
+                    .await?;
+            }
 
         // Services + targets (old id -> new id).
         let mut svc_map: Map<i64, i64> = Map::new();
@@ -540,9 +552,19 @@ impl Store {
                 .await?;
             }
         }
-
-        tx.commit().await?;
-        Ok(report)
+            Ok(())
+        }
+        .await;
+        match res {
+            Ok(()) => {
+                tx.commit().await?;
+                Ok(report)
+            }
+            Err(err) => {
+                let _ = tx.rollback().await;
+                Err(err)
+            }
+        }
     }
 
     /// Build a fresh immutable [`ProxyConfig`] snapshot from the current DB state.
