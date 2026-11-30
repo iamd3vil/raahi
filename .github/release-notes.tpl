@@ -1,37 +1,21 @@
 # Raahi {{ meta.tag }}
 
-Raahi now terminates TLS with rustls instead of BoringSSL, and it runs on Pingora 0.9. Building from source no longer needs Go, Perl, or libclang. You still need cmake and a C compiler.
+A maintenance release focused on `basic-auth` performance, a Pingora 0.9.1 update, and cleaner documentation.
 
-v0.5.0 was tagged but never published, because its container image failed to build without cmake. This release contains the same changes with that fixed.
+## Highlights
 
-## What's new
-
-- The HTTPS listener uses rustls with the ring crypto provider. Per-SNI certificate selection, live certificate reload, and TLS-ALPN-01 challenges work as before.
-- TLS connections to upstream targets also use rustls. They still verify certificates against the operating system's trust store.
-- Pingora 0.9 parses requests more strictly. It rejects ambiguous authorities, CR or LF bytes in an HTTP/2 `:path`, and delimiter bytes in request lines. It also bounds the default HTTP/2 server limits.
-- Uploading a certificate now fails when its private key doesn't match it.
-
-## Behaviour changes
-
-- Raahi strips hop-by-hop headers from requests it sends upstream. These are `Connection` and the headers it names, `Keep-Alive`, `Proxy-Connection`, `Proxy-Authorization`, `TE`, `Trailer`, and `Transfer-Encoding`. WebSocket upgrades still pass through. Other `Upgrade` protocols, such as h2c, no longer reach the upstream.
-- rustls can't sign with P-521 keys. Raahi rejects P-521 certificates on upload and skips stored ones at startup with a warning, so hosts that rely on one lose HTTPS. RSA, P-256, P-384, and Ed25519 keys work.
-- After Raahi answers a TLS-ALPN-01 validation, Pingora logs `Downstream handshake error ... ACME TLS-ALPN-01 validation answered` at ERROR level. Expect one line per validation attempt. Nothing failed.
+- **Faster `basic-auth` for repeat requests.** Browser apps behind Basic auth no longer pay ~150 ms of bcrypt hashing on every request. Raahi now caches successful checks in memory per process for five minutes, keyed by a salted SHA-256 of the stored hash, username, and password with a random per-process salt. Failed attempts are never cached, so password guessing still pays full bcrypt cost, and rotating a credential invalidates the cached entry immediately.
+- **Pingora 0.9.1.** Updated `pingora` and `pingora-limits` from 0.9.0 to 0.9.1, along with the updated `zstd` dependency.
+- **Documentation cleanup.** Simplified the README with Docker quick start first and a declarative YAML example, and moved the full static-hosting reference and confinement notes to a dedicated [Static sites guide](https://raahi.sarat.dev/guides/static-sites/).
 
 ## Upgrading
 
-This release has no database migrations. Certificates Raahi issues through ACME use P-256 keys and are unaffected. Before upgrading, check any certificate you uploaded yourself. If `openssl x509 -noout -text -in cert.pem` shows `NIST CURVE: P-521`, reissue it with another key type.
+No database migrations or breaking changes from v0.5.1. Drop in the new binary or pull the updated container image and restart.
 
-## Included
+## Assets
 
-- Native Linux archives for amd64 and arm64
+- Native Linux archives for `amd64` and `arm64` with SHA-256 `checksums.txt`
 - Multi-architecture container image at `ghcr.io/iamd3vil/raahi:{{ meta.version }}` and `ghcr.io/iamd3vil/raahi:latest`
-- Reverse proxying for HTTP, HTTPS, WebSocket, and TCP traffic
-- SNI certificate selection and ACME certificate management
-- Route matching, load balancing, health checks, traffic splitting, and policy plugins
-- Service discovery from DNS, SRV, and HTTP registries
-- Config files in YAML, HUML, or JSON with `raahi apply` and `raahi dump`
-- Static hosting from a local directory
-- Admin UI, REST API, Prometheus metrics, and JSON backup and restore
 
 ## Install
 
@@ -39,6 +23,8 @@ Download the archive for your architecture and `checksums.txt`, then verify and 
 
 ```bash
 archive=raahi-{{ meta.tag }}-linux-amd64.tar.gz
+curl -LO "https://github.com/iamd3vil/raahi/releases/download/{{ meta.tag }}/$archive"
+curl -LO "https://github.com/iamd3vil/raahi/releases/download/{{ meta.tag }}/checksums.txt"
 checksum_line="$(grep -F "$archive" checksums.txt)"
 expected="${checksum_line#*$'\t'}"
 echo "$expected  $archive" | sha256sum -c -
