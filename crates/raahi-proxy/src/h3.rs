@@ -54,6 +54,7 @@ pub struct H3ServerSession {
     pending_err: Option<pingora::BError>,
     body_read: usize,
     body_sent: usize,
+    expected_content_length: Option<u64>,
     retry_buffer: Option<FixedBuffer>,
     read_timeout: Option<Duration>,
     write_timeout: Option<Duration>,
@@ -72,30 +73,71 @@ impl H3ServerSession {
         remote_addr: SocketAddr,
         local_addr: SocketAddr,
     ) -> Self {
+        let parsed_cl = parse_content_length(req.headers());
         let req_header = convert_h3_request(req);
-        let (send_stream, mut recv_stream) = stream.split();
+        let (mut send_stream, mut recv_stream) = stream.split();
 
+        let mut ended = false;
         let mut body_done = false;
         let mut pending_body = None;
         let mut pending_err = None;
+        let mut expected_content_length = None;
 
-        // Probe once without blocking so requests with QUIC FIN coalesced on HEADERS
-        // immediately report `is_body_empty() == true` without starving async streams.
-        let mut cx = Context::from_waker(Waker::noop());
-        match recv_stream.poll_recv_data(&mut cx) {
-            Poll::Ready(Ok(Some(mut buf))) => {
-                let chunk = buf.copy_to_bytes(buf.remaining());
-                if !chunk.is_empty() {
-                    pending_body = Some(chunk);
+        match parsed_cl {
+            Ok(cl) => {
+                expected_content_length = cl;
+                // Probe once without blocking so requests with QUIC FIN coalesced on HEADERS
+                // immediately report `is_body_empty() == true` without starving async streams.
+                let mut cx = Context::from_waker(Waker::noop());
+                match recv_stream.poll_recv_data(&mut cx) {
+                    Poll::Ready(Ok(Some(mut buf))) => {
+                        let chunk = buf.copy_to_bytes(buf.remaining());
+                        if !chunk.is_empty() {
+                            if cl.is_some_and(|exp| chunk.len() as u64 > exp) {
+                                send_stream.stop_stream(Code::H3_MESSAGE_ERROR);
+                                recv_stream.stop_sending(Code::H3_MESSAGE_ERROR);
+                                ended = true;
+                                body_done = true;
+                                pending_err = Some(
+                                    Error::explain(
+                                        ErrorType::InvalidHTTPHeader,
+                                        "HTTP/3 request body exceeds Content-Length",
+                                    )
+                                    .into_down(),
+                                );
+                            } else {
+                                pending_body = Some(chunk);
+                            }
+                        }
+                    }
+                    Poll::Ready(Ok(None)) => {
+                        body_done = true;
+                        if cl.is_some_and(|exp| exp > 0) {
+                            send_stream.stop_stream(Code::H3_MESSAGE_ERROR);
+                            recv_stream.stop_sending(Code::H3_MESSAGE_ERROR);
+                            ended = true;
+                            pending_err = Some(
+                                Error::explain(
+                                    ErrorType::ReadError,
+                                    "HTTP/3 request body ended before Content-Length",
+                                )
+                                .into_down(),
+                            );
+                        }
+                    }
+                    Poll::Ready(Err(err)) => {
+                        pending_err = Some(map_h3_read_err("probing HTTP/3 request body", err));
+                    }
+                    Poll::Pending => {}
                 }
             }
-            Poll::Ready(Ok(None)) => {
+            Err(msg) => {
+                send_stream.stop_stream(Code::H3_MESSAGE_ERROR);
+                recv_stream.stop_sending(Code::H3_MESSAGE_ERROR);
+                ended = true;
                 body_done = true;
+                pending_err = Some(Error::explain(ErrorType::InvalidHTTPHeader, msg).into_down());
             }
-            Poll::Ready(Err(err)) => {
-                pending_err = Some(map_h3_read_err("probing HTTP/3 request body", err));
-            }
-            Poll::Pending => {}
         }
 
         let client_addr = PingoraSocketAddr::Inet(remote_addr);
@@ -108,12 +150,13 @@ impl H3ServerSession {
             recv_stream,
             conn,
             response_written: None,
-            ended: false,
+            ended,
             body_done,
             pending_body,
             pending_err,
             body_read: 0,
             body_sent: 0,
+            expected_content_length,
             retry_buffer: None,
             read_timeout: None,
             write_timeout: None,
@@ -122,6 +165,25 @@ impl H3ServerSession {
             client_addr,
             server_addr,
         }
+    }
+
+    fn abort_send(&mut self) {
+        if !self.ended {
+            self.send_stream.stop_stream(Code::H3_INTERNAL_ERROR);
+            self.ended = true;
+        }
+    }
+
+    fn fail_message_error(&mut self, msg: &'static str) -> pingora::BError {
+        if !self.ended {
+            self.send_stream.stop_stream(Code::H3_MESSAGE_ERROR);
+            self.ended = true;
+        }
+        if !self.body_done {
+            self.recv_stream.stop_sending(Code::H3_MESSAGE_ERROR);
+            self.body_done = true;
+        }
+        Error::explain(ErrorType::ReadError, msg).into_down()
     }
 
     fn record_body_chunk(&mut self, chunk: &Bytes) {
@@ -165,10 +227,26 @@ impl H3ServerSession {
                         continue;
                     }
                     self.record_body_chunk(&chunk);
+                    if self
+                        .expected_content_length
+                        .is_some_and(|exp| self.body_read as u64 > exp)
+                    {
+                        return Err(
+                            self.fail_message_error("HTTP/3 request body exceeded Content-Length")
+                        );
+                    }
                     return Ok(Some(chunk));
                 }
                 Ok(None) => {
                     self.body_done = true;
+                    if self
+                        .expected_content_length
+                        .is_some_and(|exp| self.body_read as u64 != exp)
+                    {
+                        return Err(self.fail_message_error(
+                            "HTTP/3 request body ended before Content-Length",
+                        ));
+                    }
                     return Ok(None);
                 }
                 Err(err) => return Err(map_h3_read_err("reading HTTP/3 request body", err)),
@@ -274,12 +352,16 @@ impl CustomServerSession for H3ServerSession {
 
         let http_resp = http::Response::from_parts(resp.as_owned_parts(), ());
         let write_timeout = self.write_timeout;
-        send_with_timeout(
+        if let Err(err) = send_with_timeout(
             write_timeout,
             "writing HTTP/3 response header",
             self.send_stream.send_response(http_resp),
         )
-        .await?;
+        .await
+        {
+            self.abort_send();
+            return Err(err);
+        }
 
         self.response_written = Some(resp);
         if end {
@@ -307,12 +389,16 @@ impl CustomServerSession for H3ServerSession {
         let len = data.len();
         if len > 0 {
             let write_timeout = self.write_timeout;
-            send_with_timeout(
+            if let Err(err) = send_with_timeout(
                 write_timeout,
                 "writing HTTP/3 response body",
                 self.send_stream.send_data(data),
             )
-            .await?;
+            .await
+            {
+                self.abort_send();
+                return Err(err);
+            }
             self.body_sent = self.body_sent.saturating_add(len);
         }
         if end {
@@ -334,12 +420,16 @@ impl CustomServerSession for H3ServerSession {
         strip_h3_forbidden_header_map(&mut trailers);
         if !trailers.is_empty() {
             let write_timeout = self.write_timeout;
-            send_with_timeout(
+            if let Err(err) = send_with_timeout(
                 write_timeout,
                 "writing HTTP/3 trailers",
                 self.send_stream.send_trailers(trailers),
             )
-            .await?;
+            .await
+            {
+                self.abort_send();
+                return Err(err);
+            }
         }
         self.finish().await
     }
@@ -455,12 +545,16 @@ impl CustomServerSession for H3ServerSession {
             return Ok(());
         }
         let write_timeout = self.write_timeout;
-        send_with_timeout(
+        if let Err(err) = send_with_timeout(
             write_timeout,
             "finishing HTTP/3 response stream",
             self.send_stream.finish(),
         )
-        .await?;
+        .await
+        {
+            self.abort_send();
+            return Err(err);
+        }
         self.ended = true;
         Ok(())
     }
@@ -688,9 +782,13 @@ async fn run_endpoint(
 ) {
     let mut conn_tasks = tokio::task::JoinSet::new();
 
-    loop {
+    while !*shutdown.borrow() {
         tokio::select! {
-            _ = shutdown.changed() => break,
+            changed = shutdown.changed() => {
+                if changed.is_err() || *shutdown.borrow() {
+                    break;
+                }
+            }
             Some(_) = conn_tasks.join_next(), if !conn_tasks.is_empty() => {}
             incoming = endpoint.accept() => {
                 let Some(incoming) = incoming else {
@@ -747,12 +845,21 @@ async fn serve_h3_connection(
     let mut req_tasks = tokio::task::JoinSet::new();
 
     loop {
+        if *shutdown.borrow() {
+            if let Err(err) = h3_conn.shutdown(0).await {
+                tracing::debug!(peer = %remote_addr, error = %err, "HTTP/3 GOAWAY error");
+            }
+            break;
+        }
         let resolver = tokio::select! {
-            _ = shutdown.changed() => {
-                if let Err(err) = h3_conn.shutdown(0).await {
-                    tracing::debug!(peer = %remote_addr, error = %err, "HTTP/3 GOAWAY error");
+            changed = shutdown.changed() => {
+                if changed.is_err() || *shutdown.borrow() {
+                    if let Err(err) = h3_conn.shutdown(0).await {
+                        tracing::debug!(peer = %remote_addr, error = %err, "HTTP/3 GOAWAY error");
+                    }
+                    break;
                 }
-                break;
+                continue;
             }
             Some(_) = req_tasks.join_next(), if !req_tasks.is_empty() => continue,
             accepted = h3_conn.accept() => match accepted {
@@ -769,13 +876,19 @@ async fn serve_h3_connection(
         let conn_clone = quinn_conn.clone();
         let req_shutdown = shutdown.clone();
         req_tasks.spawn(async move {
-            let (req, stream) = match resolver.resolve_request().await {
+            let (req, mut stream) = match resolver.resolve_request().await {
                 Ok(pair) => pair,
                 Err(err) => {
                     tracing::debug!(peer = %remote_addr, error = %err, "HTTP/3 resolve_request failed");
                     return;
                 }
             };
+            if let Err(reason) = validate_h3_request(&req) {
+                tracing::debug!(peer = %remote_addr, reason, "rejecting malformed HTTP/3 request");
+                stream.stop_stream(Code::H3_MESSAGE_ERROR);
+                stream.stop_sending(Code::H3_MESSAGE_ERROR);
+                return;
+            }
             let session = H3ServerSession::new(req, stream, conn_clone, remote_addr, local_addr);
             let server_session = ServerSession::new_custom(Box::new(session));
             proxy.process_new_http(server_session, &req_shutdown).await;
@@ -855,6 +968,65 @@ fn collect_connection_nominated(headers: &http::HeaderMap) -> Vec<String> {
         .collect()
 }
 
+/// Validate RFC 9114 §4.2 / §4.3.1 request header invariants that `h3` does not reject itself.
+fn validate_h3_request(req: &http::Request<()>) -> std::result::Result<Option<u64>, &'static str> {
+    let headers = req.headers();
+    for name in H3_FORBIDDEN_HOP_HEADERS {
+        if headers.contains_key(name) {
+            return Err("connection-specific header is forbidden in HTTP/3");
+        }
+    }
+    for te in headers.get_all(http::header::TE) {
+        let Ok(val) = te.to_str() else {
+            return Err("invalid TE header in HTTP/3");
+        };
+        if !val.trim().eq_ignore_ascii_case("trailers") {
+            return Err("TE header in HTTP/3 may only contain trailers");
+        }
+    }
+    let mut hosts = headers.get_all(http::header::HOST).iter();
+    if let Some(host) = hosts.next() {
+        if hosts.next().is_some() {
+            return Err("duplicate Host header in HTTP/3");
+        }
+        if host.as_bytes().contains(&b'@') {
+            return Err("userinfo in Host header");
+        }
+    }
+    if req
+        .uri()
+        .authority()
+        .is_some_and(|a| a.as_str().contains('@'))
+    {
+        return Err("userinfo in HTTP/3 authority");
+    }
+    parse_content_length(headers)
+}
+
+fn parse_content_length(
+    headers: &http::HeaderMap,
+) -> std::result::Result<Option<u64>, &'static str> {
+    let mut parsed: Option<u64> = None;
+    for value in headers.get_all(http::header::CONTENT_LENGTH) {
+        let Ok(raw) = value.to_str() else {
+            return Err("non-ASCII Content-Length header");
+        };
+        let trimmed = raw.trim();
+        if trimmed.is_empty() || !trimmed.bytes().all(|b| b.is_ascii_digit()) {
+            return Err("invalid Content-Length header");
+        }
+        let n = trimmed
+            .parse::<u64>()
+            .map_err(|_| "Content-Length overflow")?;
+        match parsed {
+            Some(prev) if prev != n => return Err("conflicting Content-Length headers"),
+            Some(_) => {}
+            None => parsed = Some(n),
+        }
+    }
+    Ok(parsed)
+}
+
 fn strip_h3_hop_by_hop_response_headers(header: &mut ResponseHeader) {
     for name in collect_connection_nominated(&header.headers) {
         header.remove_header(name.as_str());
@@ -862,6 +1034,7 @@ fn strip_h3_hop_by_hop_response_headers(header: &mut ResponseHeader) {
     for name in H3_FORBIDDEN_HOP_HEADERS {
         header.remove_header(name);
     }
+    header.remove_header(http::header::TE.as_str());
 }
 
 fn strip_h3_forbidden_header_map(headers: &mut http::HeaderMap) {
@@ -873,6 +1046,7 @@ fn strip_h3_forbidden_header_map(headers: &mut http::HeaderMap) {
     for name in H3_FORBIDDEN_HOP_HEADERS {
         headers.remove(name);
     }
+    headers.remove(http::header::TE);
 }
 
 fn map_h3_read_err(
@@ -990,5 +1164,57 @@ mod tests {
         let text = String::from_utf8_lossy(&wire);
         assert!(text.starts_with("GET /health?ok=1 HTTP/1.1\r\n"));
         assert!(text.to_ascii_lowercase().contains("host: example.com\r\n"));
+    }
+
+    #[test]
+    fn validates_rfc9114_request_headers_and_content_length() {
+        let valid = http::Request::builder()
+            .method(http::Method::POST)
+            .uri("https://example.com/upload")
+            .header("te", "trailers")
+            .header("content-length", "12")
+            .header("content-length", "12")
+            .body(())
+            .unwrap();
+        assert_eq!(validate_h3_request(&valid), Ok(Some(12)));
+
+        for (hdr, val) in [
+            ("connection", "keep-alive"),
+            ("keep-alive", "timeout=5"),
+            ("proxy-connection", "keep-alive"),
+            ("transfer-encoding", "chunked"),
+            ("upgrade", "websocket"),
+            ("te", "gzip"),
+            ("te", "trailers, deflate"),
+        ] {
+            let bad = http::Request::builder()
+                .method(http::Method::GET)
+                .uri("https://example.com/")
+                .header(hdr, val)
+                .body(())
+                .unwrap();
+            assert!(
+                validate_h3_request(&bad).is_err(),
+                "{hdr}: {val} should be rejected"
+            );
+        }
+
+        let conflicting_cl = http::Request::builder()
+            .method(http::Method::POST)
+            .uri("https://example.com/")
+            .header("content-length", "5")
+            .header("content-length", "10")
+            .body(())
+            .unwrap();
+        assert!(validate_h3_request(&conflicting_cl).is_err());
+
+        let dup_host = http::Request::builder()
+            .method(http::Method::GET)
+            .uri("https://example.com/")
+            .header("host", "example.com")
+            .header("host", "example.com")
+            .body(())
+            .unwrap();
+        assert!(validate_h3_request(&dup_host).is_err());
     }
 }

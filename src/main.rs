@@ -4,8 +4,10 @@
 
 mod cli;
 
+use std::net::ToSocketAddrs;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::atomic::AtomicUsize;
 use std::time::Duration;
 
 /// mimalloc: glibc malloc's arena futex serialized the worker threads under
@@ -22,8 +24,9 @@ use raahi_api::ApiService;
 use raahi_core::{AlpnChallengeRegistry, RouteSpec, ServiceSpec, TargetSpec};
 use raahi_discovery::DiscoveryService;
 use raahi_proxy::{
-    AlpnChallengeResponder, CertHandle, CertStore, HttpLogService, Metrics, RaahiProxy,
-    StreamProxyApp, config_handle, log_channel, sni_tls_settings,
+    AlpnChallengeResponder, CertHandle, CertStore, Http3Service, HttpLogService, Metrics,
+    RaahiProxy, StreamProxyApp, alt_svc_header_for_addr, config_handle, log_channel,
+    sni_tls_settings,
 };
 use raahi_store::Store;
 use tracing::info;
@@ -51,6 +54,10 @@ struct Cli {
     #[arg(long)]
     https_addr: Option<String>,
 
+    /// Enable or disable the experimental HTTP/3 (QUIC) listener (else taken from settings).
+    #[arg(long, env = "RAAHI_HTTP3", num_args = 0..=1, default_missing_value = "true")]
+    http3: Option<bool>,
+
     /// Override the admin API listen address (else taken from settings).
     #[arg(long)]
     admin_addr: Option<String>,
@@ -67,6 +74,31 @@ struct Cli {
     /// Without a subcommand, Raahi runs the proxy server.
     #[command(subcommand)]
     command: Option<cli::Command>,
+}
+
+fn resolve_http3_bind_addr(
+    http3_enabled: bool,
+    https_addr: Option<&str>,
+) -> anyhow::Result<Option<std::net::SocketAddr>> {
+    match (http3_enabled, https_addr) {
+        (true, Some(addr)) => {
+            let parsed = addr
+                .to_socket_addrs()
+                .with_context(|| format!("resolve HTTP/3 listen address {addr}"))?
+                .next()
+                .ok_or_else(|| {
+                    anyhow::anyhow!("HTTP/3 listen address {addr} resolved to no socket addresses")
+                })?;
+            Ok(Some(parsed))
+        }
+        (true, None) => {
+            tracing::warn!(
+                "HTTP/3 is enabled, but proxy_https_addr is not configured; skipping HTTP/3 listener"
+            );
+            Ok(None)
+        }
+        (false, _) => Ok(None),
+    }
 }
 
 fn map_pingora<E: std::fmt::Display>(e: E) -> anyhow::Error {
@@ -187,12 +219,21 @@ fn main() -> anyhow::Result<()> {
     // service batches + POSTs to collectors.
     let (log_tx, log_rx) = log_channel();
 
+    let https_addr = cli
+        .https_addr
+        .or_else(|| settings.proxy_https_addr.clone())
+        .filter(|addr| !addr.trim().is_empty());
+    let http3_enabled = cli.http3.unwrap_or(settings.http3_enabled);
+    let http3_bind_addr = resolve_http3_bind_addr(http3_enabled, https_addr.as_deref())?;
+    let http3_alt_svc = http3_bind_addr.and_then(|addr| alt_svc_header_for_addr(&addr.to_string()));
+    let split_counter = Arc::new(AtomicUsize::new(0));
+
     let proxy = RaahiProxy {
         config: config.clone(),
         metrics: metrics.clone(),
-        log_tx,
-        split_counter: Default::default(),
-        http3_alt_svc: None,
+        log_tx: log_tx.clone(),
+        split_counter: split_counter.clone(),
+        http3_alt_svc: http3_alt_svc.clone(),
     };
     let threads = cli.threads.unwrap_or_else(|| {
         std::thread::available_parallelism()
@@ -205,7 +246,6 @@ fn main() -> anyhow::Result<()> {
     proxy_svc.add_tcp(&http_addr);
     info!("proxy HTTP listener on {http_addr} ({threads} worker threads)");
 
-    let https_addr = cli.https_addr.or_else(|| settings.proxy_https_addr.clone());
     if let Some(https_addr) = &https_addr {
         proxy_svc.add_tls_with_settings(https_addr, None, sni_tls_settings(cert_handle.clone()));
         proxy_svc
@@ -219,6 +259,30 @@ fn main() -> anyhow::Result<()> {
     }
 
     server.add_service(proxy_svc);
+
+    if let Some(h3_addr) = http3_bind_addr {
+        let h3_proxy = RaahiProxy {
+            config: config.clone(),
+            metrics: metrics.clone(),
+            log_tx,
+            split_counter,
+            http3_alt_svc,
+        };
+        let mut h3_svc = background_service(
+            "http3",
+            Http3Service::new(
+                h3_addr,
+                cert_handle.clone(),
+                server.configuration.clone(),
+                h3_proxy,
+            ),
+        );
+        h3_svc.threads = Some(threads);
+        server.add_service(h3_svc);
+        info!(
+            "proxy HTTP/3 (QUIC/rustls) listener on udp://{h3_addr} (experimental, {threads} worker threads); {cert_count} issued cert(s), live per-SNI selection"
+        );
+    }
 
     // L4 stream listeners, one raw TCP service per enabled stream route. Adding or
     // removing a stream route requires a restart; retargeting applies live.
@@ -286,4 +350,45 @@ fn main() -> anyhow::Result<()> {
 
     info!("Raahi started");
     server.run_forever();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use clap::CommandFactory;
+
+    #[test]
+    fn cli_http3_flag_parses_explicit_and_implicit_values() {
+        let bare = Cli::try_parse_from(["raahi"]).unwrap();
+        assert_eq!(bare.http3, None);
+
+        let enabled = Cli::try_parse_from(["raahi", "--http3"]).unwrap();
+        assert_eq!(enabled.http3, Some(true));
+
+        let enabled_eq = Cli::try_parse_from(["raahi", "--http3=true"]).unwrap();
+        assert_eq!(enabled_eq.http3, Some(true));
+
+        let disabled_eq = Cli::try_parse_from(["raahi", "--http3=false"]).unwrap();
+        assert_eq!(disabled_eq.http3, Some(false));
+
+        let cmd = Cli::command();
+        let arg = cmd
+            .get_arguments()
+            .find(|a| a.get_id() == "http3")
+            .expect("--http3 arg");
+        assert_eq!(arg.get_env().and_then(|s| s.to_str()), Some("RAAHI_HTTP3"));
+    }
+
+    #[test]
+    fn resolve_http3_bind_addr_handles_missing_https_addr() {
+        assert_eq!(resolve_http3_bind_addr(true, None).unwrap(), None);
+        assert_eq!(
+            resolve_http3_bind_addr(false, Some("0.0.0.0:8443")).unwrap(),
+            None
+        );
+        let addr = resolve_http3_bind_addr(true, Some("127.0.0.1:8443"))
+            .unwrap()
+            .unwrap();
+        assert_eq!(addr.port(), 8443);
+    }
 }

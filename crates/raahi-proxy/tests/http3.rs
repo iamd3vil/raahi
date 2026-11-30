@@ -118,11 +118,24 @@ impl H3Client {
         uri: &str,
         chunks: Vec<Bytes>,
     ) -> anyhow::Result<(http::StatusCode, http::HeaderMap, Bytes)> {
-        let req = http::Request::builder()
+        self.send_with_headers(method, uri, &[], chunks).await
+    }
+
+    async fn send_with_headers(
+        &mut self,
+        method: http::Method,
+        uri: &str,
+        headers: &[(&str, &str)],
+        chunks: Vec<Bytes>,
+    ) -> anyhow::Result<(http::StatusCode, http::HeaderMap, Bytes)> {
+        let mut builder = http::Request::builder()
             .method(method)
             .uri(uri)
-            .version(http::Version::HTTP_3)
-            .body(())?;
+            .version(http::Version::HTTP_3);
+        for (name, value) in headers {
+            builder = builder.header(*name, *value);
+        }
+        let req = builder.body(())?;
         let mut stream = self.send_request.send_request(req).await?;
         for chunk in chunks {
             stream.send_data(chunk).await?;
@@ -774,5 +787,131 @@ async fn http3_background_service_starts_and_shuts_down_cleanly() {
         .await
         .expect("Http3Service background shutdown timed out")
         .unwrap();
+    log_drain.abort();
+}
+
+#[tokio::test]
+async fn http3_short_circuit_emits_alt_svc_and_rejects_malformed_streams_cleanly() {
+    let (upstream_addr, upstream_stop, upstream_task) = spawn_mock_h1_upstream().await;
+    let (svc, targets) = upstream_service(1, upstream_addr.port());
+    let mut cfg = ProxyConfig::default();
+    cfg.services.insert(1, svc);
+    cfg.targets.insert(1, targets);
+    cfg.routes.push(basic_route(1, 1, "h3.example.test"));
+    cfg.routes.push(Route {
+        id: 2,
+        name: "terminated".into(),
+        service_id: 1,
+        priority: 20,
+        hosts: vec!["h3.example.test".into()],
+        paths: vec!["/halt".into()],
+        methods: Vec::new(),
+        headers: BTreeMap::new(),
+        splits: Vec::new(),
+        strip_path: false,
+        preserve_host: true,
+        enabled: true,
+    });
+    cfg.plugins.push(Plugin {
+        id: 1,
+        plugin_type: PluginType::RequestTermination,
+        scope: PluginScope::Route,
+        service_id: None,
+        route_id: Some(2),
+        config: serde_json::json!({
+            "status": 503,
+            "message": "halted"
+        }),
+        ordering: 0,
+        enabled: true,
+    });
+
+    let (cert, der) = make_cert(1, "h3.example.test");
+    let cert_handle = CertHandle::new(CertStore::from_certs(vec![cert], None));
+    let (proxy, log_drain) = build_proxy(cfg, alt_svc_header_for_addr("0.0.0.0:8443"));
+
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let (h3_addr, h3_task) = raahi_h3::bind_and_run(
+        "127.0.0.1:0".parse().unwrap(),
+        cert_handle,
+        Arc::new(ServerConf::default()),
+        proxy,
+        shutdown_rx,
+    )
+    .unwrap();
+
+    let mut client = H3Client::connect(h3_addr, "h3.example.test", &[der])
+        .await
+        .unwrap();
+
+    // Short-circuit response emits Alt-Svc.
+    let (status, headers, body) = client
+        .send(
+            http::Method::GET,
+            "https://h3.example.test/halt",
+            Vec::new(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(status, http::StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(headers["alt-svc"], "h3=\":8443\"; ma=86400");
+    assert_eq!(body.as_ref(), b"halted\n");
+
+    // HEAD short-circuit omits response body while keeping Content-Length and Alt-Svc.
+    let (status, headers, body) = client
+        .send(
+            http::Method::HEAD,
+            "https://h3.example.test/halt",
+            Vec::new(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(status, http::StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(headers["alt-svc"], "h3=\":8443\"; ma=86400");
+    assert_eq!(headers["content-length"], "7");
+    assert!(body.is_empty());
+
+    // Malformed connection-specific request header fails only its stream.
+    let bad_hop = client
+        .send_with_headers(
+            http::Method::GET,
+            "https://h3.example.test/ok",
+            &[("connection", "keep-alive")],
+            Vec::new(),
+        )
+        .await;
+    assert!(bad_hop.is_err());
+
+    // Truncated Content-Length body fails only its stream.
+    let bad_cl = client
+        .send_with_headers(
+            http::Method::POST,
+            "https://h3.example.test/echo",
+            &[("content-length", "10")],
+            vec![Bytes::from_static(b"abc")],
+        )
+        .await;
+    assert!(bad_cl.is_err());
+
+    // Subsequent valid requests on the same QUIC connection still succeed.
+    let (status, _, body) = client
+        .send(
+            http::Method::GET,
+            "https://h3.example.test/after",
+            Vec::new(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(status, http::StatusCode::OK);
+    assert_eq!(body.as_ref(), b"GET /after proto=https");
+
+    client.close();
+    let _ = shutdown_tx.send(true);
+    let _ = upstream_stop.send(true);
+    tokio::time::timeout(Duration::from_secs(5), h3_task)
+        .await
+        .expect("h3 shutdown timed out")
+        .unwrap();
+    let _ = upstream_task.await;
     log_drain.abort();
 }

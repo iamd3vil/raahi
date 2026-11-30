@@ -20,7 +20,7 @@ Raahi routes requests to healthy upstreams and handles TLS, load balancing, stat
 
 ## What it does
 
-- **HTTP, WebSocket, and TCP routing.** Match HTTP traffic by exact or wildcard host, path prefix or regex, method, and header. Open raw TCP listeners for databases, Redis, and other non-HTTP services.
+- **HTTP, WebSocket, and TCP routing.** Match HTTP/1.1, HTTP/2, and opt-in experimental HTTP/3 traffic by exact or wildcard host, path prefix or regex, method, and header. Open raw TCP listeners for databases, Redis, and other non-HTTP services.
 - **Static hosting.** Serve local directories on the same HTTP and HTTPS listeners, with index pages, SPA fallback, conditional requests, and byte ranges. See the [static sites guide](https://raahi.sarat.dev/guides/static-sites/).
 - **Automatic TLS.** Pick certificates by SNI and swap them without dropping traffic. Issue and renew certificates through Let's Encrypt, ZeroSSL, or a custom ACME provider, including wildcards over Cloudflare DNS-01.
 - **Load balancing and rollouts.** Route across healthy targets with round-robin, weighted, random, or client-IP hashing. Send a controlled share of traffic to a canary service with traffic splits.

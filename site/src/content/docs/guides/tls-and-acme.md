@@ -17,6 +17,25 @@ raahi --https-addr 0.0.0.0:8443
 
 On Linux, port 443 requires root or `CAP_NET_BIND_SERVICE`.
 
+## HTTP/3 (experimental)
+
+HTTP/3 over QUIC is off by default. Enable `http3_enabled` in Settings, or pass `--http3` or set `RAAHI_HTTP3=true` at startup.
+
+Raahi binds the HTTP/3 UDP listener on `proxy_https_addr`. If `proxy_https_addr` is unset, Raahi skips HTTP/3 at startup. When running in Docker, publish the UDP port alongside TCP:
+
+```bash
+docker run --rm \
+  -p 8080:8080 \
+  -p 8443:8443/tcp \
+  -p 8443:8443/udp \
+  -p 127.0.0.1:9080:9080 \
+  -v raahi-data:/data \
+  ghcr.io/iamd3vil/raahi:latest \
+  --http3
+```
+
+When HTTP/3 is active, HTTPS responses advertise `Alt-Svc: h3=":<port>"; ma=86400` so clients can upgrade. The QUIC listener runs on `rustls` and shares the live SNI certificate store with the HTTPS listener, so certificate updates apply without a restart. Toggling `http3_enabled` itself requires a restart.
+
 ## Select a certificate by hostname
 
 Raahi loads every issued certificate and matches the client's Server Name Indication value against exact or wildcard names. `*.example.com` matches subdomains but not `example.com` itself.

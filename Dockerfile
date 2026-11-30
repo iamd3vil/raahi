@@ -55,7 +55,7 @@ ENV RAAHI_DB="sqlite:///data/raahi.db" \
     RAAHI_UI_DIR="/opt/raahi/ui/build" \
     RUST_LOG="info"
 
-EXPOSE 8080 8443 9080
+EXPOSE 8080 8443/tcp 8443/udp 9080
 VOLUME ["/data"]
 
 ENTRYPOINT ["raahi"]

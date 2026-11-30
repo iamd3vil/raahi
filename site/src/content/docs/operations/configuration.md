@@ -15,6 +15,7 @@ Routes, upstreams, plugins, users, and certificates live in the Raahi database. 
 | `--seed` | | Create the demo service and route when no service exists |
 | `--http-addr <ADDR>` | | Override the stored HTTP listener |
 | `--https-addr <ADDR>` | | Override the stored HTTPS listener |
+| `--http3 [true\|false]` | `RAAHI_HTTP3` | Override the stored `http3_enabled` setting |
 | `--admin-addr <ADDR>` | | Override the stored management listener |
 | `--ui-dir <DIR>` | `RAAHI_UI_DIR` | Built admin UI directory. Default: `ui/build` |
 | `--threads <N>` | `RAAHI_THREADS` | Proxy worker threads. Default: available CPU cores |
@@ -46,11 +47,12 @@ A new database contains these values:
 | --- | --- |
 | HTTP proxy | `0.0.0.0:8080` |
 | HTTPS proxy | `0.0.0.0:8443` |
+| HTTP/3 (`http3_enabled`) | `false` |
 | Management API | `127.0.0.1:9080` |
 | Default load balancing | `round_robin` |
 | Active certificate | none |
 
-Startup flags override stored listener addresses for that process.
+Startup flags override stored listener settings for that process.
 
 ## Changes that apply without a restart
 
@@ -58,6 +60,7 @@ Changes to services, targets, HTTP routes, plugins, consumers, credentials, and 
 
 ## Changes that require a restart
 
+- Enable or disable HTTP/3 (`http3_enabled`).
 - Add or remove a TCP stream listener.
 - Change a stream route's `listen_addr`.
 - Change the proxy worker count.

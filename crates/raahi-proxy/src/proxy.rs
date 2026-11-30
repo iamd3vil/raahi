@@ -30,7 +30,7 @@ pub struct RaahiProxy {
     /// Channel to the http-log delivery service.
     pub log_tx: LogSender,
     /// Round-robin counter for routes with weighted traffic splits.
-    pub split_counter: AtomicUsize,
+    pub split_counter: Arc<AtomicUsize>,
     /// Optional `Alt-Svc` header value advertised on TLS responses (e.g. `h3=":8443"; ma=86400`).
     pub http3_alt_svc: Option<String>,
 }
@@ -128,11 +128,14 @@ async fn send_response(session: &mut Session, r: &ShortResp) -> Result<()> {
     {
         let _ = resp.insert_header("content-length", r.body.len().to_string());
     }
+    let no_body =
+        session.req_header().method == http::Method::HEAD || matches!(r.status, 204 | 304);
     session.set_keepalive(None);
-    session.write_response_header(Box::new(resp), false).await?;
     session
-        .write_response_body(Some(Bytes::copy_from_slice(&r.body)), true)
+        .write_response_header(Box::new(resp), no_body)
         .await?;
+    let body = (!no_body).then(|| Bytes::copy_from_slice(&r.body));
+    session.write_response_body(body, true).await?;
     Ok(())
 }
 
@@ -453,6 +456,15 @@ impl ProxyHttp for RaahiProxy {
                 if !r.headers.iter().any(|(h, _)| h.eq_ignore_ascii_case(&k)) {
                     r.headers.push((k, v));
                 }
+            }
+            if ctx.is_tls
+                && let Some(alt_svc) = self.http3_alt_svc.as_deref()
+                && !r
+                    .headers
+                    .iter()
+                    .any(|(h, _)| h.eq_ignore_ascii_case("alt-svc"))
+            {
+                r.headers.push(("alt-svc".into(), alt_svc.to_string()));
             }
             send_response(session, &r).await?;
             return Ok(true);
