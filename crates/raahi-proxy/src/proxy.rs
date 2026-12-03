@@ -115,6 +115,13 @@ fn req_host(req: &RequestHeader) -> String {
     req.uri.host().map(|s| s.to_string()).unwrap_or_default()
 }
 
+/// Request description for Pingora's "Fail to proxy" log lines. Pingora's default
+/// includes the query string, which often carries tokens and API keys, so this
+/// logs only the method, path and host.
+fn request_summary(req: &RequestHeader) -> String {
+    format!("{} {}, Host: {}", req.method, req.uri.path(), req_host(req))
+}
+
 /// Write a plugin-produced short-circuit response.
 async fn send_response(session: &mut Session, r: &ShortResp) -> Result<()> {
     let mut resp = ResponseHeader::build(r.status, None)?;
@@ -262,6 +269,10 @@ impl ProxyHttp for RaahiProxy {
 
     fn new_ctx(&self) -> Self::CTX {
         Ctx::default()
+    }
+
+    fn request_summary(&self, session: &Session, _ctx: &Self::CTX) -> String {
+        request_summary(session.req_header())
     }
 
     /// Register Pingora's downstream response-compression module at level 0, i.e.
@@ -821,6 +832,15 @@ fn coalesce_cookie_headers(request: &mut RequestHeader) -> Result<()> {
 #[cfg(test)]
 mod cookie_tests {
     use super::*;
+
+    #[test]
+    fn request_summary_omits_query_string() {
+        let mut req = RequestHeader::build("GET", b"/sync/abc?token=secret&x=1", None).unwrap();
+        req.insert_header("Host", "app.example.com:443").unwrap();
+        let summary = request_summary(&req);
+        assert_eq!(summary, "GET /sync/abc, Host: app.example.com");
+        assert!(!summary.contains("secret"));
+    }
 
     #[test]
     fn split_cookies_preserve_csrf_and_session_in_order() {
