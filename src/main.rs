@@ -25,8 +25,8 @@ use raahi_core::{AlpnChallengeRegistry, RouteSpec, ServiceSpec, TargetSpec};
 use raahi_discovery::DiscoveryService;
 use raahi_proxy::{
     AlpnChallengeResponder, CertHandle, CertStore, Http3Service, HttpLogService, Metrics,
-    RaahiProxy, StreamProxyApp, alt_svc_header_for_addr, config_handle, log_channel,
-    sni_tls_settings,
+    RaahiProxy, StreamProxyApp, alt_svc_header_for_addr, config_handle, install_crypto_provider,
+    log_channel, sni_tls_settings,
 };
 use raahi_store::Store;
 use tracing::info;
@@ -168,9 +168,21 @@ fn main() -> anyhow::Result<()> {
         )
         .init();
 
+    // Before anything builds a rustls config: Pingora and reqwest use the process
+    // default provider, and Pingora would otherwise install plain ring.
+    let post_quantum = install_crypto_provider();
+
     let cli = Cli::parse();
     if let Some(command) = cli.command {
         return cli::run(command);
+    }
+
+    if post_quantum {
+        info!("TLS key exchange: X25519MLKEM768 (hybrid post-quantum) preferred");
+    } else {
+        tracing::warn!(
+            "TLS key exchange: classical only; this CPU lacks the features Graviola needs for X25519MLKEM768"
+        );
     }
 
     // One-shot async setup on a current-thread runtime, dropped before the server runs.

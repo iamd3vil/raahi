@@ -1,6 +1,7 @@
 //! Raahi data plane: the Pingora `ProxyHttp` implementation, load balancing, the
 //! plugin layer, and in-memory metrics. Reads a hot-swappable config snapshot.
 
+mod crypto;
 pub mod h3;
 mod health;
 mod httplog;
@@ -13,6 +14,7 @@ mod static_files;
 mod stream;
 mod tls;
 
+pub use crypto::install_crypto_provider;
 pub use h3::{H3ServerSession, Http3Service};
 pub use health::HealthService;
 pub use httplog::{HttpLogService, LogEvent, LogSender, log_channel};

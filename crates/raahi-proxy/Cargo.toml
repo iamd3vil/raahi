@@ -36,9 +36,15 @@ reqwest = { version = "0.12", default-features = false, features = ["json", "rus
 wasmi = "0.40"
 wat = "1"
 uuid = { version = "1", features = ["v4"] }
-rustls = { version = "0.23", default-features = false, features = ["std"] }
+rustls = { version = "0.23", default-features = false, features = ["std", "ring"] }
 rustls-pki-types = { version = "1", features = ["std"] }
 webpki = { package = "rustls-webpki", version = "0.103", default-features = false, features = ["std"] }
+
+# Hybrid post-quantum key exchange (X25519MLKEM768); see src/crypto.rs. Graviola
+# only supports these two architectures.
+[target.'cfg(any(target_arch = "x86_64", target_arch = "aarch64"))'.dependencies]
+graviola = "0.4.5"
+rustls-graviola = "0.4"
 
 [dev-dependencies]
 rcgen = { workspace = true }

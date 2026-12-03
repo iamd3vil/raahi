@@ -9,16 +9,14 @@ use bytes::{Buf, Bytes};
 use chrono::Utc;
 use pingora::server::configuration::ServerConf;
 use pingora::services::background::BackgroundService;
-use pingora::tls::{
-    CertificateDer, ClientConfig, CryptoProvider, RootCertStore, install_default_crypto_provider,
-};
+use pingora::tls::{CertificateDer, ClientConfig, CryptoProvider, RootCertStore};
 use raahi_core::{
     Certificate, LbAlgorithm, Plugin, PluginScope, PluginType, Protocol, ProxyConfig, Route,
     Service, ServiceKind, Target, TargetState,
 };
 use raahi_proxy::{
     CertHandle, CertStore, Http3Service, Metrics, RaahiProxy, alt_svc_header_for_addr,
-    config_handle, h3 as raahi_h3, log_channel,
+    config_handle, h3 as raahi_h3, install_crypto_provider, log_channel,
 };
 use rcgen::{CertificateParams, KeyPair};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -66,7 +64,7 @@ fn make_cert(id: i64, host: &str) -> (Certificate, CertificateDer<'static>) {
 }
 
 fn quic_client_config(trusted: &[CertificateDer<'static>]) -> quinn::ClientConfig {
-    install_default_crypto_provider();
+    install_crypto_provider();
     let provider = CryptoProvider::get_default()
         .expect("rustls crypto provider installed")
         .clone();

@@ -44,8 +44,10 @@ pub struct CertStore {
     default_idx: usize,
 }
 
+/// The process-default provider, installing Raahi's (see [`crate::crypto`]) if none
+/// is set yet.
 fn crypto_provider() -> Arc<CryptoProvider> {
-    pingora::tls::install_default_crypto_provider();
+    crate::crypto::install_crypto_provider();
     CryptoProvider::get_default()
         .expect("rustls crypto provider installed")
         .clone()
@@ -298,8 +300,8 @@ pub fn sni_tls_settings(handle: CertHandle) -> TlsSettings {
     settings
 }
 
-/// Build a QUIC server configuration backed by Raahi's live [`CertHandle`] and
-/// pure-Rust (`ring`) TLS 1.3 with `h3` ALPN.
+/// Build a QUIC server configuration backed by Raahi's live [`CertHandle`], with
+/// TLS 1.3 from Raahi's crypto provider and `h3` ALPN.
 pub fn quic_server_config(cert_handle: CertHandle) -> anyhow::Result<quinn::ServerConfig> {
     let mut tls_cfg = ::rustls::ServerConfig::builder_with_provider(crypto_provider())
         .with_protocol_versions(&[&::rustls::version::TLS13])
@@ -321,11 +323,12 @@ mod tests {
     use pingora::listeners::PreTlsProcess;
     use pingora::protocols::l4::stream::Stream as L4Stream;
     use pingora::tls::{
-        CertificateDer, ClientConfig, RootCertStore, ServerConfig, ServerName, TlsAcceptor,
-        TlsConnector,
+        CertificateDer, ClientConfig, CryptoProvider, RootCertStore, ServerConfig, ServerName,
+        TlsAcceptor, TlsConnector,
     };
     use raahi_core::{AlpnChallengeCertificate, AlpnChallengeRegistry, Certificate};
     use rcgen::{BasicConstraints, CertificateParams, IsCa, Issuer, KeyPair};
+    use rustls::NamedGroup;
     use rustls_pki_types::pem::PemObject;
     use tokio::net::{TcpListener, TcpStream};
 
@@ -544,6 +547,157 @@ mod tests {
         assert_eq!(hd_b.protocol.as_deref(), Some(&b"h3"[..]));
         conn_b.close(quinn::VarInt::from_u32(0), b"done");
 
+        accept_task.await.unwrap();
+        server_ep.close(quinn::VarInt::from_u32(0), b"test done");
+    }
+    /// Raahi's provider, limited to the key exchange groups a test client offers.
+    fn client_provider(groups: &[NamedGroup]) -> Arc<CryptoProvider> {
+        let mut provider = crate::crypto::provider();
+        provider.kx_groups.retain(|g| groups.contains(&g.name()));
+        assert_eq!(
+            provider.kx_groups.len(),
+            groups.len(),
+            "unknown group in {groups:?}"
+        );
+        Arc::new(provider)
+    }
+
+    fn pki_store(pki: &TestPki) -> super::CertHandle {
+        super::CertHandle::new(CertStore::from_certs(
+            vec![Certificate {
+                id: 1,
+                name: "example".into(),
+                sni: vec!["example.com".into()],
+                cert_pem: pki.cert_pem.clone(),
+                key_pem: pki.key_pem.clone(),
+                acme_config: None,
+                acme_status: None,
+            }],
+            None,
+        ))
+    }
+
+    fn pki_roots(pki: &TestPki) -> RootCertStore {
+        let mut roots = RootCertStore::empty();
+        for ca in CertificateDer::pem_slice_iter(pki.ca_pem.as_bytes()) {
+            roots.add(ca.unwrap()).unwrap();
+        }
+        roots
+    }
+
+    /// Whether this CPU can run Graviola's hybrid key exchange. Also installs Raahi's
+    /// provider as the process default, which the HTTPS listener settings read.
+    fn post_quantum_available() -> bool {
+        if crate::crypto::post_quantum_kx_group().is_none() {
+            eprintln!("skipping: CPU lacks the features Graviola needs");
+            return false;
+        }
+        assert!(
+            crate::crypto::install_crypto_provider(),
+            "another rustls provider was installed as the process default first"
+        );
+        true
+    }
+
+    /// Handshake with the HTTPS listener's TLS settings (as built in production) from
+    /// a client offering only `groups`. Returns the negotiated group.
+    async fn https_listener_handshake(groups: &[NamedGroup]) -> NamedGroup {
+        let pki = test_pki();
+        let acceptor = super::sni_tls_settings(pki_store(&pki)).build();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (tcp, _) = listener.accept().await.unwrap();
+            acceptor.tls_handshake(L4Stream::from(tcp)).await.unwrap();
+        });
+
+        let client = ClientConfig::builder_with_provider(client_provider(groups))
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_root_certificates(pki_roots(&pki))
+            .with_no_client_auth();
+        let tcp = TcpStream::connect(addr).await.unwrap();
+        let tls = TlsConnector::from(Arc::new(client))
+            .connect(ServerName::try_from("example.com").unwrap(), tcp)
+            .await
+            .unwrap();
+        server.await.unwrap();
+        tls.get_ref()
+            .1
+            .negotiated_key_exchange_group()
+            .expect("TLS 1.3 key exchange")
+            .name()
+    }
+
+    #[tokio::test]
+    async fn https_listener_prefers_hybrid_post_quantum_key_exchange() {
+        if !post_quantum_available() {
+            return;
+        }
+        // A browser-like client offering hybrid and classical groups gets the hybrid.
+        let all = [
+            NamedGroup::X25519MLKEM768,
+            NamedGroup::X25519,
+            NamedGroup::secp256r1,
+            NamedGroup::secp384r1,
+        ];
+        assert_eq!(
+            https_listener_handshake(&all).await,
+            NamedGroup::X25519MLKEM768
+        );
+        assert_eq!(
+            https_listener_handshake(&[NamedGroup::X25519MLKEM768]).await,
+            NamedGroup::X25519MLKEM768
+        );
+    }
+
+    #[tokio::test]
+    async fn https_listener_still_serves_classical_clients() {
+        post_quantum_available();
+        for group in [
+            NamedGroup::X25519,
+            NamedGroup::secp256r1,
+            NamedGroup::secp384r1,
+        ] {
+            assert_eq!(https_listener_handshake(&[group]).await, group);
+        }
+    }
+
+    #[tokio::test]
+    async fn quic_listener_negotiates_hybrid_post_quantum_key_exchange() {
+        if !post_quantum_available() {
+            return;
+        }
+        let pki = test_pki();
+        let server_cfg = super::quic_server_config(pki_store(&pki)).unwrap();
+        let server_ep =
+            quinn::Endpoint::server(server_cfg, "127.0.0.1:0".parse().unwrap()).unwrap();
+        let addr = server_ep.local_addr().unwrap();
+        let accept_ep = server_ep.clone();
+        let accept_task = tokio::spawn(async move {
+            let conn = accept_ep.accept().await.unwrap().await.unwrap();
+            let _ = conn.closed().await;
+        });
+
+        // quinn doesn't expose the negotiated group, so the client offers only the
+        // hybrid: the handshake can only succeed if the server negotiates it.
+        let mut cfg =
+            ClientConfig::builder_with_provider(client_provider(&[NamedGroup::X25519MLKEM768]))
+                .with_protocol_versions(&[&::rustls::version::TLS13])
+                .unwrap()
+                .with_root_certificates(pki_roots(&pki))
+                .with_no_client_auth();
+        cfg.alpn_protocols = vec![b"h3".to_vec()];
+        let client_cfg = quinn::ClientConfig::new(Arc::new(
+            quinn::crypto::rustls::QuicClientConfig::try_from(Arc::new(cfg)).unwrap(),
+        ));
+        let client_ep = quinn::Endpoint::client("127.0.0.1:0".parse().unwrap()).unwrap();
+        let conn = client_ep
+            .connect_with(client_cfg, addr, "example.com")
+            .unwrap()
+            .await
+            .expect("QUIC handshake with X25519MLKEM768 only");
+        conn.close(quinn::VarInt::from_u32(0), b"done");
         accept_task.await.unwrap();
         server_ep.close(quinn::VarInt::from_u32(0), b"test done");
     }
