@@ -17,6 +17,20 @@ raahi --https-addr 0.0.0.0:8443
 
 On Linux, port 443 requires root or `CAP_NET_BIND_SERVICE`.
 
+## Post-quantum key exchange
+
+Raahi prefers the hybrid key exchange `X25519MLKEM768` on HTTPS and HTTP/3. It combines X25519 with ML-KEM-768, so traffic recorded today can't be decrypted later by someone with a quantum computer. Current Chrome, Firefox and Safari offer it. Clients that don't get X25519, P-256 or P-384 as before.
+
+The ML-KEM code comes from [Graviola](https://github.com/ctz/graviola), which needs AES-NI, AVX2, ADX, BMI2 and PCLMULQDQ on x86_64, or the ARMv8 crypto extensions on arm64. Most x86_64 CPUs from 2014 on have them. A Raspberry Pi 4 doesn't. On a CPU without them, Raahi uses classical key exchange only and logs a warning at startup. Look for this line to confirm which one you got:
+
+```
+TLS key exchange: X25519MLKEM768 (hybrid post-quantum) preferred
+```
+
+Raahi also offers `X25519MLKEM768` on TLS connections to upstreams. Upstreams that don't support it pick X25519 without an extra round trip.
+
+Certificates still use classical signatures. Public CAs, including Let's Encrypt, don't issue post-quantum certificates yet.
+
 ## HTTP/3 (experimental)
 
 HTTP/3 over QUIC is off by default. Enable `http3_enabled` in Settings, or pass `--http3` or set `RAAHI_HTTP3=true` at startup.
