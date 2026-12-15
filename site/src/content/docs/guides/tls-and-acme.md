@@ -71,6 +71,8 @@ Raahi checks the certificate and key before saving them.
 
 ## Issue a certificate automatically
 
+Raahi generates a fresh ECDSA P-384 key for each new ACME certificate and each renewal. Existing P-256 certificates stay in use until renewal. Uploaded certificates are unaffected.
+
 | Challenge | Use it for | Requirements |
 | --- | --- | --- |
 | TLS-ALPN-01 | A non-wildcard certificate issued directly through Raahi | Public DNS points to Raahi and port 443 reaches it |

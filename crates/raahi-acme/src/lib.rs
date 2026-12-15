@@ -19,7 +19,10 @@ use raahi_core::{
 };
 use raahi_proxy::{CertHandle, CertStore};
 use raahi_store::Store;
-use rcgen::{CertificateParams, CustomExtension, DistinguishedName, KeyPair};
+use rcgen::{
+    CertificateParams, CertificateSigningRequest, CustomExtension, DistinguishedName, KeyPair,
+    PKCS_ECDSA_P384_SHA384,
+};
 use tokio::sync::Notify;
 use tracing::{error, info, warn};
 use x509_parser::pem::parse_x509_pem;
@@ -276,10 +279,21 @@ async fn issue_certificate(
     }
     challenge_result?;
 
-    let key_pem = order.finalize().await?;
+    let (key, csr) = certificate_request(&certificate.sni)?;
+    order.finalize_csr(csr.der()).await?;
     let cert_pem = order.poll_certificate(&RetryPolicy::default()).await?;
     let expires_at = certificate_expiry(&cert_pem)?;
-    Ok((cert_pem, key_pem, expires_at))
+    Ok((cert_pem, key.serialize_pem(), expires_at))
+}
+
+fn certificate_request(
+    names: &[String],
+) -> Result<(KeyPair, CertificateSigningRequest), rcgen::Error> {
+    let key = KeyPair::generate_for(&PKCS_ECDSA_P384_SHA384)?;
+    let mut params = CertificateParams::new(names.to_vec())?;
+    params.distinguished_name = DistinguishedName::new();
+    let csr = params.serialize_request(&key)?;
+    Ok((key, csr))
 }
 
 async fn load_or_create_account(
@@ -516,6 +530,27 @@ mod tests {
         )
         .unwrap_err();
         assert!(error.to_string().contains("wildcard"));
+    }
+
+    #[test]
+    fn certificate_request_uses_p384_and_includes_all_names() {
+        use x509_parser::prelude::*;
+
+        let names = ["example.com".into(), "*.example.com".into()];
+        let (key, csr) = certificate_request(&names).unwrap();
+        let (_, request) = X509CertificationRequest::from_der(csr.der()).unwrap();
+        let info = &request.certification_request_info;
+        assert_eq!(key.algorithm(), &PKCS_ECDSA_P384_SHA384);
+        assert_eq!(
+            info.subject_pki.subject_public_key.data.as_ref(),
+            key.public_key_raw()
+        );
+        assert!(info.subject.iter().next().is_none());
+        assert!(request.requested_extensions().unwrap().any(|ext| matches!(
+            ext,
+            ParsedExtension::SubjectAlternativeName(san)
+                if san.general_names == [GeneralName::DNSName("example.com"), GeneralName::DNSName("*.example.com")]
+        )));
     }
 
     #[test]
