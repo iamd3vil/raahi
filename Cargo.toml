@@ -52,7 +52,9 @@ raahi-proxy = { path = "crates/raahi-proxy" }
 raahi-api = { path = "crates/raahi-api" }
 raahi-acme = { path = "crates/raahi-acme" }
 raahi-discovery = { path = "crates/raahi-discovery" }
+raahi-cluster = { path = "crates/raahi-cluster" }
 
+chitchat = "0.14"
 pingora = { version = "0.9.1", default-features = false, features = ["proxy", "rustls"] }
 pingora-limits = "0.9.1"
 
