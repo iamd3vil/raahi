@@ -25,6 +25,7 @@ use serde::Deserialize;
 pub use bodytransform::BodyTransformCfg;
 pub use cache::{CacheIntent, purge_cache};
 pub use compression::MAX_LEVEL as MAX_COMPRESSION_LEVEL;
+pub use ratelimit::RateLimitBucketExport;
 pub use wasm::{validate_wasm, wat_to_wasm};
 
 /// Read-only request inputs handed to each plugin during the request phase.
@@ -298,6 +299,39 @@ impl PluginSet {
         match self.instances.get(&id) {
             Some(PluginInstance::HttpLog(c)) => Some(c),
             _ => None,
+        }
+    }
+
+    /// Export active local rate-limit counts for all rate-limit plugins.
+    pub fn export_rate_limits(&self, max_keys_per_plugin: usize) -> Vec<RateLimitBucketExport> {
+        let mut out = Vec::new();
+        for (&id, inst) in &self.instances {
+            if let PluginInstance::RateLimit(state) = inst {
+                out.extend(state.export_local_counts(id, max_keys_per_plugin));
+            }
+        }
+        out
+    }
+
+    /// Apply a peer's exported rate-limit counts idempotently for one plugin.
+    pub fn apply_peer_rate_limits(
+        &self,
+        peer_id: &str,
+        plugin_id: Id,
+        epoch: u64,
+        counts: &[(String, u32)],
+    ) {
+        if let Some(PluginInstance::RateLimit(state)) = self.instances.get(&plugin_id) {
+            state.apply_peer_counts(peer_id, epoch, counts);
+        }
+    }
+
+    /// Remove tracked rate-limit state for a departed peer across all plugins.
+    pub fn prune_peer_rate_limits(&self, peer_id: &str) {
+        for inst in self.instances.values() {
+            if let PluginInstance::RateLimit(state) = inst {
+                state.prune_peer(peer_id);
+            }
         }
     }
 }

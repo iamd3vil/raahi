@@ -10,7 +10,7 @@ use std::sync::{Arc, RwLock};
 use arc_swap::ArcSwap;
 use raahi_core::{Id, LbAlgorithm, Plugin, ProxyConfig, Service};
 
-use crate::plugins::{PluginSet, type_priority};
+use crate::plugins::{PluginSet, RateLimitBucketExport, type_priority};
 
 /// A selectable backend with a shared, live-updated health flag.
 pub struct BackendRt {
@@ -232,6 +232,28 @@ impl RuntimeConfig {
             None => Arc::new(ordered_plugins(&self.data, route_id, service_id)),
         }
     }
+
+    /// Export active local rate-limit counts for all rate-limit plugins.
+    pub fn export_rate_limits(&self, max_keys_per_plugin: usize) -> Vec<RateLimitBucketExport> {
+        self.plugins.export_rate_limits(max_keys_per_plugin)
+    }
+
+    /// Apply a peer's exported rate-limit counts idempotently for one plugin.
+    pub fn apply_peer_rate_limits(
+        &self,
+        peer_id: &str,
+        plugin_id: Id,
+        epoch: u64,
+        counts: &[(String, u32)],
+    ) {
+        self.plugins
+            .apply_peer_rate_limits(peer_id, plugin_id, epoch, counts);
+    }
+
+    /// Remove tracked rate-limit state for a departed peer across all plugins.
+    pub fn prune_peer_rate_limits(&self, peer_id: &str) {
+        self.plugins.prune_peer_rate_limits(peer_id);
+    }
 }
 
 /// Scope-resolve and execution-order the plugins for one (route, service) pair.
@@ -375,5 +397,28 @@ impl ConfigHandle {
         let next = RuntimeConfig::build(data, Some(&prev));
         self.inner.store(Arc::new(next));
         crate::plugins::purge_cache();
+    }
+
+    /// Export active local rate-limit counts for all rate-limit plugins.
+    pub fn export_rate_limits(&self, max_keys_per_plugin: usize) -> Vec<RateLimitBucketExport> {
+        self.inner.load().export_rate_limits(max_keys_per_plugin)
+    }
+
+    /// Apply a peer's exported rate-limit counts idempotently for one plugin.
+    pub fn apply_peer_rate_limits(
+        &self,
+        peer_id: &str,
+        plugin_id: Id,
+        epoch: u64,
+        counts: &[(String, u32)],
+    ) {
+        self.inner
+            .load()
+            .apply_peer_rate_limits(peer_id, plugin_id, epoch, counts);
+    }
+
+    /// Remove tracked rate-limit state for a departed peer across all plugins.
+    pub fn prune_peer_rate_limits(&self, peer_id: &str) {
+        self.inner.load().prune_peer_rate_limits(peer_id);
     }
 }

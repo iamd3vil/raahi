@@ -10,6 +10,7 @@ description = "Raahi data plane: the Pingora ProxyHttp implementation, plugins, 
 [dependencies]
 raahi-core = { workspace = true }
 pingora = { workspace = true }
+pingora-limits = { workspace = true }
 anyhow = { workspace = true }
 quinn = { workspace = true }
 h3 = { workspace = true }

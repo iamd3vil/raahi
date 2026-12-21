@@ -19,8 +19,13 @@ pub use h3::{H3ServerSession, Http3Service};
 pub use health::HealthService;
 pub use httplog::{HttpLogService, LogEvent, LogSender, log_channel};
 pub use jwks::JwksService;
-pub use metrics::{ConsumerHit, Metrics, MetricsSnapshot, RequestRecord, RouteHit};
-pub use plugins::{MAX_COMPRESSION_LEVEL, purge_cache, validate_wasm, wat_to_wasm};
+pub use metrics::{
+    ConsumerHit, HIST_BUCKETS, LatencyHistogram, Metrics, MetricsSnapshot, RequestRecord, RouteHit,
+    merge_recent,
+};
+pub use plugins::{
+    MAX_COMPRESSION_LEVEL, RateLimitBucketExport, purge_cache, validate_wasm, wat_to_wasm,
+};
 pub use proxy::{Ctx, RaahiProxy, alt_svc_header_for_addr};
 pub use runtime::{BackendRt, ConfigHandle, RuntimeConfig, ServiceRuntime};
 pub use stream::{StreamProxyApp, stream_stats};
