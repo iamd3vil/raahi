@@ -3,10 +3,11 @@
 //! certificate selection) plus the admin API and health checks as background services.
 
 mod cli;
+mod cluster_bridges;
 
-use std::net::ToSocketAddrs;
+use std::net::{SocketAddr, ToSocketAddrs};
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, RwLock};
 use std::sync::atomic::AtomicUsize;
 use std::time::Duration;
 
@@ -20,9 +21,17 @@ use clap::Parser;
 use pingora::prelude::*;
 use pingora::services::background::background_service;
 use raahi_acme::{AcmeHandle, AcmeService};
-use raahi_api::ApiService;
+use raahi_api::{ApiService, AuthState};
+use raahi_cluster::{
+    ClusterBridges, ClusterConfig, ClusterHandle, ClusterRole, ClusterService,
+    SnapshotSyncService, default_node_id,
+};
 use raahi_core::{AlpnChallengeRegistry, RouteSpec, ServiceSpec, TargetSpec};
 use raahi_discovery::DiscoveryService;
+use cluster_bridges::{
+    ApiLoginFailureBridge, CoreAlpnBridge, ProxyCachePurgeBridge, ProxyRateLimitBridge,
+    WorkerSnapshotApplier,
+};
 use raahi_proxy::{
     AlpnChallengeResponder, CertHandle, CertStore, Http3Service, HttpLogService, Metrics,
     RaahiProxy, StreamProxyApp, alt_svc_header_for_addr, config_handle, install_crypto_provider,
@@ -71,9 +80,70 @@ struct Cli {
     #[arg(long, env = "RAAHI_THREADS")]
     threads: Option<usize>,
 
+    /// Cluster node role (standalone, primary, or worker).
+    /// Defaults to worker when --primary-url is set, otherwise standalone.
+    #[arg(long, env = "RAAHI_CLUSTER_ROLE")]
+    cluster_role: Option<ClusterRole>,
+
+    /// Unique node identifier within the cluster.
+    #[arg(long, env = "RAAHI_CLUSTER_NODE_ID")]
+    cluster_node_id: Option<String>,
+
+    /// Logical cluster name for Chitchat gossip membership.
+    #[arg(long, env = "RAAHI_CLUSTER_ID", default_value = "raahi")]
+    cluster_id: String,
+
+    /// UDP bind address for Chitchat gossip (enables peer-to-peer cluster sync).
+    #[arg(long, env = "RAAHI_GOSSIP_ADDR")]
+    gossip_addr: Option<SocketAddr>,
+
+    /// Advertised UDP address for Chitchat gossip (defaults to --gossip-addr).
+    #[arg(long, env = "RAAHI_GOSSIP_ADVERTISE_ADDR")]
+    gossip_advertise_addr: Option<SocketAddr>,
+
+    /// Comma-separated or repeated gossip seed addresses.
+    #[arg(long, env = "RAAHI_CLUSTER_SEEDS", value_delimiter = ',')]
+    cluster_seed: Vec<String>,
+
+    /// Shared secret authenticating gossip membership, internal APIs, and SSO cookies.
+    #[arg(long, env = "RAAHI_CLUSTER_SECRET")]
+    cluster_secret: Option<String>,
+
+    /// Primary node base URL (required when --cluster-role=worker).
+    #[arg(long, env = "RAAHI_PRIMARY_URL")]
+    primary_url: Option<String>,
+
+    /// This node's reachable admin API URL advertised to peers for scatter-gather.
+    #[arg(long, env = "RAAHI_PEER_ADMIN_URL")]
+    peer_admin_url: Option<String>,
+
+    /// Disk cache path for Worker snapshots received from Primary.
+    #[arg(long, env = "RAAHI_SNAPSHOT_CACHE")]
+    snapshot_cache: Option<PathBuf>,
+
+    /// Chitchat gossip sync interval in milliseconds.
+    #[arg(long, env = "RAAHI_GOSSIP_INTERVAL_MS", default_value_t = 200)]
+    gossip_interval_ms: u64,
+
     /// Without a subcommand, Raahi runs the proxy server.
     #[command(subcommand)]
     command: Option<cli::Command>,
+}
+
+fn resolve_cluster_role(
+    explicit_role: Option<ClusterRole>,
+    primary_url: Option<&str>,
+) -> anyhow::Result<ClusterRole> {
+    let has_primary_url = primary_url.is_some_and(|u| !u.trim().is_empty());
+    let role = explicit_role.unwrap_or(if has_primary_url {
+        ClusterRole::Worker
+    } else {
+        ClusterRole::Standalone
+    });
+    if role == ClusterRole::Worker && !has_primary_url {
+        anyhow::bail!("--primary-url (or RAAHI_PRIMARY_URL) is required when cluster role is worker");
+    }
+    Ok(role)
 }
 
 fn resolve_http3_bind_addr(
@@ -185,6 +255,14 @@ fn main() -> anyhow::Result<()> {
         );
     }
 
+    let cluster_role = resolve_cluster_role(cli.cluster_role, cli.primary_url.as_deref())?;
+    let primary_url = cli.primary_url.filter(|u| !u.trim().is_empty());
+    let cluster_secret = cli.cluster_secret.filter(|s| !s.is_empty());
+    let cluster_node_id = cli
+        .cluster_node_id
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(default_node_id);
+
     // One-shot async setup on a current-thread runtime, dropped before the server runs.
     let setup_rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -194,7 +272,7 @@ fn main() -> anyhow::Result<()> {
         let store = Store::connect(&cli.db)
             .await
             .with_context(|| format!("open db {}", cli.db))?;
-        if cli.seed {
+        if cli.seed && cluster_role != ClusterRole::Worker {
             seed(&store).await?;
         }
         let snapshot = store.build_snapshot().await?;
@@ -208,17 +286,82 @@ fn main() -> anyhow::Result<()> {
 
     // Stream (L4) listeners bind at startup only; grab the set before the snapshot
     // moves into the config handle.
-    let stream_routes = snapshot.stream_routes.clone();
+    let mut stream_routes = snapshot.stream_routes.clone();
     let config = config_handle(snapshot);
     let metrics = Arc::new(Metrics::new());
     // Live cert handle shared by the TLS listener (reads it per handshake) and the admin
     // API (swaps it on certificate/default changes — no restart).
-    let cert_count = cert_store.len();
+    let mut cert_count = cert_store.len();
     let cert_handle = CertHandle::new(cert_store);
     let alpn_challenges = AlpnChallengeRegistry::default();
     let acme_handle = AcmeHandle::default();
     let (discovery, discovery_handle, publisher, discovery_registry) =
         DiscoveryService::new(cli.db.clone(), store, config.clone());
+    let auth_slot: Arc<RwLock<Option<Arc<AuthState>>>> = Arc::new(RwLock::new(None));
+
+    // Pre-load cached snapshot on Workers so initial config/certs/stream routes are ready before listeners bind.
+    let snapshot_applier = Arc::new(WorkerSnapshotApplier {
+        config: config.clone(),
+        cert_handle: cert_handle.clone(),
+    });
+    if cluster_role == ClusterRole::Worker
+        && let Some(cache_path) = cli.snapshot_cache.as_deref()
+        && cache_path.exists()
+    {
+        match std::fs::read(cache_path)
+            .map_err(|e| e.to_string())
+            .and_then(|bytes| snapshot_applier.apply_snapshot_with_count(&bytes))
+        {
+            Ok((cfg_v, cert_v, count)) => {
+                stream_routes = config.load().data.stream_routes.clone();
+                cert_count = count;
+                info!(
+                    path = %cache_path.display(),
+                    config_version = cfg_v,
+                    cert_version = cert_v,
+                    "pre-loaded cached cluster snapshot"
+                );
+            }
+            Err(err) => {
+                tracing::warn!(
+                    path = %cache_path.display(),
+                    "failed to pre-load cached cluster snapshot: {err}"
+                );
+            }
+        }
+    }
+
+    let cluster_cfg = ClusterConfig {
+        role: cluster_role,
+        node_id: cluster_node_id.clone(),
+        cluster_id: cli.cluster_id.clone(),
+        gossip_addr: cli.gossip_addr,
+        advertise_addr: cli.gossip_advertise_addr,
+        seeds: cli.cluster_seed.clone(),
+        secret: cluster_secret.clone(),
+        primary_url: primary_url.clone(),
+        peer_admin_url: cli.peer_admin_url.clone().filter(|s| !s.trim().is_empty()),
+        gossip_interval: Duration::from_millis(cli.gossip_interval_ms.max(50)),
+        snapshot_cache_path: cli.snapshot_cache.clone(),
+    };
+    let bridges = ClusterBridges::default()
+        .with_rate_limit(Arc::new(ProxyRateLimitBridge(config.clone())))
+        .with_cache_purge(Arc::new(ProxyCachePurgeBridge))
+        .with_alpn(Arc::new(CoreAlpnBridge(alpn_challenges.clone())))
+        .with_login_failures(Arc::new(ApiLoginFailureBridge(auth_slot.clone())));
+
+    let (cluster_service, cluster_handle) =
+        if cluster_cfg.gossip_addr.is_some() || cluster_role != ClusterRole::Standalone {
+            let (svc, handle) = ClusterService::new(cluster_cfg, bridges);
+            (cli.gossip_addr.map(|_| svc), handle)
+        } else {
+            (None, ClusterHandle::standalone(cluster_node_id.clone()))
+        };
+
+    if cluster_role == ClusterRole::Worker {
+        acme_handle.set_leader(false);
+        discovery_handle.set_enabled(false);
+    }
 
     let http_addr = cli
         .http_addr
@@ -326,9 +469,32 @@ fn main() -> anyhow::Result<()> {
         discovery_registry: discovery_registry.clone(),
         publisher: publisher.clone(),
         ui_dir: Some(cli.ui_dir.clone()),
+        cluster: cluster_handle.clone(),
+        cluster_secret: cluster_secret.clone(),
+        primary_url: primary_url.clone(),
+        auth_slot,
     };
     server.add_service(background_service("admin-api", api));
     info!("admin API on {admin_addr}");
+
+    if let Some(svc) = cluster_service {
+        server.add_service(background_service("cluster-gossip", svc));
+    }
+
+    if cluster_role == ClusterRole::Worker
+        && let Some(primary_url) = primary_url.clone()
+    {
+        server.add_service(background_service(
+            "snapshot-sync",
+            SnapshotSyncService::new(
+                primary_url,
+                cluster_secret,
+                cli.snapshot_cache.clone(),
+                cluster_handle,
+                snapshot_applier,
+            ),
+        ));
+    }
 
     server.add_service(background_service("http-log", HttpLogService::new(log_rx)));
     server.add_service(background_service("discovery", discovery));
@@ -402,5 +568,67 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(addr.port(), 8443);
+    }
+
+    #[test]
+    fn cli_cluster_flags_and_role_inference() {
+        let bare = Cli::try_parse_from(["raahi"]).unwrap();
+        assert_eq!(bare.cluster_role, None);
+        assert_eq!(
+            resolve_cluster_role(bare.cluster_role, bare.primary_url.as_deref()).unwrap(),
+            ClusterRole::Standalone
+        );
+
+        let peer = Cli::try_parse_from([
+            "raahi",
+            "--gossip-addr",
+            "0.0.0.0:7946",
+            "--cluster-seed",
+            "10.0.0.1:7946,10.0.0.2:7946",
+            "--cluster-secret",
+            "shared",
+            "--cluster-id",
+            "prod",
+            "--gossip-interval-ms",
+            "150",
+        ])
+        .unwrap();
+        assert_eq!(
+            resolve_cluster_role(peer.cluster_role, peer.primary_url.as_deref()).unwrap(),
+            ClusterRole::Standalone
+        );
+        assert_eq!(
+            peer.cluster_seed,
+            vec!["10.0.0.1:7946".to_string(), "10.0.0.2:7946".to_string()]
+        );
+        assert_eq!(peer.cluster_id, "prod");
+        assert_eq!(peer.gossip_interval_ms, 150);
+
+        let worker_inferred =
+            Cli::try_parse_from(["raahi", "--primary-url", "http://primary:9080"]).unwrap();
+        assert_eq!(
+            resolve_cluster_role(
+                worker_inferred.cluster_role,
+                worker_inferred.primary_url.as_deref()
+            )
+            .unwrap(),
+            ClusterRole::Worker
+        );
+
+        let worker_missing_primary =
+            Cli::try_parse_from(["raahi", "--cluster-role", "worker"]).unwrap();
+        assert!(
+            resolve_cluster_role(
+                worker_missing_primary.cluster_role,
+                worker_missing_primary.primary_url.as_deref()
+            )
+            .is_err()
+        );
+
+        let primary = Cli::try_parse_from(["raahi", "--cluster-role", "primary"]).unwrap();
+        assert_eq!(
+            resolve_cluster_role(primary.cluster_role, primary.primary_url.as_deref()).unwrap(),
+            ClusterRole::Primary
+        );
     }
 }

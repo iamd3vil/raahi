@@ -23,6 +23,7 @@ raahi-proxy = { workspace = true }
 raahi-api = { workspace = true }
 raahi-acme = { workspace = true }
 raahi-discovery = { workspace = true }
+raahi-cluster = { workspace = true }
 pingora = { workspace = true }
 tokio = { workspace = true }
 clap = { workspace = true }

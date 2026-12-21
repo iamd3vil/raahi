@@ -644,9 +644,11 @@ pub(crate) fn validate_plugin_config(plugin_type: PluginType, config: &Value) ->
     Ok(())
 }
 
-/// Drop every proxy-cache entry (process-global cache).
-pub async fn purge_cache() -> Json<Value> {
-    Json(json!({ "purged": raahi_proxy::purge_cache() }))
+/// Drop every proxy-cache entry (process-global cache) and broadcast to cluster peers.
+pub async fn purge_cache(State(s): State<AppState>) -> Json<Value> {
+    let purged = raahi_proxy::purge_cache();
+    s.cluster.broadcast_cache_purge();
+    Json(json!({ "purged": purged, "broadcast": s.cluster.is_enabled() }))
 }
 
 // ---- consumers + credentials -------------------------------------------------
@@ -998,22 +1000,62 @@ pub async fn update_settings(
 }
 
 // ---- observability -----------------------------------------------------------
-pub async fn metrics(State(s): State<AppState>) -> Json<Value> {
-    let snap = s.metrics.snapshot();
-    Json(json!(snap))
+#[derive(Deserialize, Default)]
+pub struct LocalQuery {
+    #[serde(default)]
+    pub local: bool,
+}
+
+pub async fn metrics(State(s): State<AppState>, Query(q): Query<LocalQuery>) -> Json<Value> {
+    let local = s.metrics.snapshot();
+    if !q.local && s.cluster.is_enabled() {
+        let urls = s.cluster.peer_admin_urls().await;
+        if !urls.is_empty() {
+            let mut all = Vec::with_capacity(urls.len() + 1);
+            all.push(local);
+            let peers = s
+                .peer_client
+                .fetch_peer_json::<raahi_proxy::MetricsSnapshot>(
+                    &urls,
+                    "/internal/cluster/metrics",
+                )
+                .await;
+            all.extend(peers);
+            return Json(json!(raahi_proxy::MetricsSnapshot::merge(&all)));
+        }
+    }
+    Json(json!(local))
 }
 
 #[derive(Deserialize)]
 pub struct RequestsQuery {
     #[serde(default = "default_limit")]
     limit: usize,
+    #[serde(default)]
+    local: bool,
 }
 fn default_limit() -> usize {
     100
 }
 
 pub async fn requests(State(s): State<AppState>, Query(q): Query<RequestsQuery>) -> Json<Value> {
-    Json(json!(s.metrics.recent(q.limit.min(500))))
+    let limit = q.limit.min(500);
+    let local = s.metrics.recent(limit);
+    if !q.local && s.cluster.is_enabled() {
+        let urls = s.cluster.peer_admin_urls().await;
+        if !urls.is_empty() {
+            let mut all = Vec::with_capacity(urls.len() + 1);
+            all.push(local);
+            let path = format!("/internal/cluster/requests?limit={limit}");
+            let peers = s
+                .peer_client
+                .fetch_peer_json::<Vec<raahi_proxy::RequestRecord>>(&urls, &path)
+                .await;
+            all.extend(peers);
+            return Json(json!(raahi_proxy::merge_recent(&all, limit)));
+        }
+    }
+    Json(json!(local))
 }
 
 /// SSE stream of completed requests for the live tail / dashboard.
@@ -1501,11 +1543,16 @@ mod settings_tests {
     use std::sync::Arc;
     use tower::ServiceExt;
 
-    async fn test_app() -> (axum::Router, AppState) {
+    async fn test_app_with_cluster(
+        cluster: raahi_cluster::ClusterHandle,
+        cluster_secret: Option<String>,
+        primary_url: Option<String>,
+    ) -> (axum::Router, AppState) {
         let store = Store::connect("sqlite::memory:").await.unwrap();
         let config = config_handle(store.build_snapshot().await.unwrap());
         let (_, discovery_handle, publisher, discovery_registry) =
             DiscoveryService::new("sqlite::memory:".into(), store.clone(), config.clone());
+        let (cluster_events_tx, _) = tokio::sync::broadcast::channel(16);
         let state = AppState {
             store,
             config,
@@ -1516,10 +1563,26 @@ mod settings_tests {
             discovery_registry,
             publisher,
             ui_dir: None,
-            auth: Arc::new(crate::AuthState::new(None, false, None)),
+            auth: Arc::new(crate::AuthState::with_cluster_secret(
+                None,
+                false,
+                None,
+                cluster_secret.as_deref(),
+            )),
+            cluster,
+            peer_client: raahi_cluster::PeerClient::default_with_secret(cluster_secret.clone()),
+            cluster_secret,
+            primary_url,
+            cert_version: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            cluster_events_tx,
         };
         let router = crate::build_router(state.clone());
         (router, state)
+    }
+
+    async fn test_app() -> (axum::Router, AppState) {
+        test_app_with_cluster(raahi_cluster::ClusterHandle::standalone("test-node"), None, None)
+            .await
     }
 
     async fn json_body(res: axum::response::Response) -> Value {
@@ -1629,5 +1692,341 @@ mod settings_tests {
         assert_eq!(res.status(), StatusCode::OK);
         assert!(state.store.get_settings().await.unwrap().http3_enabled);
         assert!(state.config.load().data.settings.http3_enabled);
+    }
+
+    fn free_udp_addr() -> std::net::SocketAddr {
+        let sock = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        sock.local_addr().unwrap()
+    }
+
+    #[tokio::test]
+    async fn internal_cluster_snapshot_enforces_secret_auth() {
+        let (app, state) = test_app_with_cluster(
+            raahi_cluster::ClusterHandle::standalone("primary-1"),
+            Some("top-secret".into()),
+            None,
+        )
+        .await;
+        let _svc = state
+            .store
+            .create_service(&ServiceSpec {
+                name: "snap-svc".into(),
+                kind: ServiceKind::Proxy,
+                root: None,
+                spa_fallback: false,
+                upstream_authority: None,
+                protocol: Protocol::Http,
+                connect_timeout_ms: 1000,
+                read_timeout_ms: 1000,
+                write_timeout_ms: 1000,
+                retries: 0,
+                lb_algorithm: LbAlgorithm::RoundRobin,
+                tls_sni: None,
+                health_path: None,
+            })
+            .await
+            .unwrap();
+        reload(&state).await.unwrap();
+
+        // Missing secret -> 401.
+        let res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::GET)
+                    .uri("/internal/cluster/snapshot")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::UNAUTHORIZED);
+
+        // Wrong secret -> 401.
+        let res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::GET)
+                    .uri("/internal/cluster/snapshot")
+                    .header(raahi_cluster::CLUSTER_SECRET_HEADER, "wrong")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::UNAUTHORIZED);
+
+        // Correct secret -> 200 with ClusterSnapshot.
+        let res = app
+            .oneshot(
+                Request::builder()
+                    .method(Method::GET)
+                    .uri("/internal/cluster/snapshot")
+                    .header(raahi_cluster::CLUSTER_SECRET_HEADER, "top-secret")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        let bytes = axum::body::to_bytes(res.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let snap: ClusterSnapshot = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(snap.version, state.config.load().data.version);
+        assert_eq!(snap.config.services.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn metrics_scatter_gather_and_local_internal_endpoint() {
+        use raahi_cluster::{ClusterBridges, ClusterConfig, ClusterRole, ClusterService};
+        use raahi_proxy::RequestRecord;
+
+        let make_rec = |ts_ms: u64, status: u16| RequestRecord {
+            ts_ms,
+            method: "GET".into(),
+            host: "example.com".into(),
+            path: "/".into(),
+            status,
+            latency_ms: 10.0,
+            route_id: None,
+            service_id: None,
+            upstream: None,
+            consumer: None,
+        };
+
+        // Start a mock peer admin server exposing /internal/cluster/metrics + /requests.
+        let peer_metrics = Arc::new(Metrics::default());
+        peer_metrics.record(make_rec(200, 200));
+        peer_metrics.record(make_rec(201, 500));
+        let peer_metrics_for_req = peer_metrics.clone();
+        let peer_router = axum::Router::new()
+            .route(
+                "/internal/cluster/metrics",
+                axum::routing::get({
+                    let m = peer_metrics.clone();
+                    move || {
+                        let m = m.clone();
+                        async move { Json(json!(m.snapshot())) }
+                    }
+                }),
+            )
+            .route(
+                "/internal/cluster/requests",
+                axum::routing::get(move || {
+                    let m = peer_metrics_for_req.clone();
+                    async move { Json(json!(m.recent(100))) }
+                }),
+            );
+        let peer_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let peer_admin_url = format!("http://{}", peer_listener.local_addr().unwrap());
+        let peer_server = tokio::spawn(async move {
+            let _ = axum::serve(peer_listener, peer_router).await;
+        });
+
+        let addr_a = free_udp_addr();
+        let addr_b = free_udp_addr();
+        let cfg_a = ClusterConfig {
+            role: ClusterRole::Standalone,
+            node_id: "node-a".into(),
+            cluster_id: "test-scatter".into(),
+            gossip_addr: Some(addr_a),
+            advertise_addr: Some(addr_a),
+            seeds: vec![addr_b.to_string()],
+            secret: Some("s3cr3t".into()),
+            primary_url: None,
+            peer_admin_url: None,
+            gossip_interval: std::time::Duration::from_millis(50),
+            snapshot_cache_path: None,
+        };
+        let cfg_b = ClusterConfig {
+            role: ClusterRole::Standalone,
+            node_id: "node-b".into(),
+            cluster_id: "test-scatter".into(),
+            gossip_addr: Some(addr_b),
+            advertise_addr: Some(addr_b),
+            seeds: vec![addr_a.to_string()],
+            secret: Some("s3cr3t".into()),
+            primary_url: None,
+            peer_admin_url: Some(peer_admin_url),
+            gossip_interval: std::time::Duration::from_millis(50),
+            snapshot_cache_path: None,
+        };
+
+        let (svc_a, handle_a) = ClusterService::new(cfg_a, ClusterBridges::default());
+        let (svc_b, _handle_b) = ClusterService::new(cfg_b, ClusterBridges::default());
+        let (sd_tx, sd_rx) = tokio::sync::watch::channel(false);
+        let sd_rx_b = sd_rx.clone();
+        let task_a = tokio::spawn(async move { svc_a.run(sd_rx).await });
+        let task_b = tokio::spawn(async move { svc_b.run(sd_rx_b).await });
+
+        // Wait until node-a discovers node-b's admin URL.
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                if !handle_a.peer_admin_urls().await.is_empty() {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+            }
+        })
+        .await
+        .expect("node-a should discover node-b");
+
+        let (app, state) = test_app_with_cluster(handle_a, Some("s3cr3t".into()), None).await;
+        state.metrics.record(make_rec(100, 200));
+
+        // Internal metrics returns local-only (1 request).
+        let res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::GET)
+                    .uri("/internal/cluster/metrics")
+                    .header(raahi_cluster::CLUSTER_SECRET_HEADER, "s3cr3t")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        assert_eq!(json_body(res).await["total"], json!(1));
+
+        // Public /api/v1/metrics?local=true returns local-only (1 request).
+        let res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::GET)
+                    .uri("/api/v1/metrics?local=true")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        assert_eq!(json_body(res).await["total"], json!(1));
+
+        // Public /api/v1/metrics aggregates local (1) + peer (2) = 3.
+        let res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::GET)
+                    .uri("/api/v1/metrics")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        let merged = json_body(res).await;
+        assert_eq!(merged["total"], json!(3));
+        assert_eq!(merged["class_2xx"], json!(2));
+        assert_eq!(merged["class_5xx"], json!(1));
+
+        // Public /api/v1/requests merges recent requests newest-first (201, 200, 100).
+        let res = app
+            .oneshot(
+                Request::builder()
+                    .method(Method::GET)
+                    .uri("/api/v1/requests?limit=10")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        let recs = json_body(res).await;
+        assert_eq!(recs.as_array().unwrap().len(), 3);
+        assert_eq!(recs[0]["ts_ms"], json!(201));
+        assert_eq!(recs[1]["ts_ms"], json!(200));
+        assert_eq!(recs[2]["ts_ms"], json!(100));
+
+        let _ = sd_tx.send(true);
+        let _ = task_a.await;
+        let _ = task_b.await;
+        peer_server.abort();
+    }
+
+    #[tokio::test]
+    async fn worker_read_only_guard_blocks_writes_but_allows_reads_and_cache_purge() {
+        use raahi_cluster::{ClusterBridges, ClusterConfig, ClusterRole, ClusterService};
+
+        let cfg = ClusterConfig {
+            role: ClusterRole::Worker,
+            node_id: "worker-1".into(),
+            primary_url: Some("http://primary:9080".into()),
+            ..ClusterConfig::default()
+        };
+        let (_svc, handle) = ClusterService::new(cfg, ClusterBridges::default());
+        let (app, _state) = test_app_with_cluster(
+            handle,
+            None,
+            Some("http://primary:9080".into()),
+        )
+        .await;
+
+        // Config write -> 409 Conflict with primary_url.
+        let res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/v1/services")
+                    .header("content-type", "application/json")
+                    .body(Body::from(json!({"name": "blocked"}).to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::CONFLICT);
+        let body = json_body(res).await;
+        assert_eq!(body["primary_url"], json!("http://primary:9080"));
+
+        // Read -> 200 OK.
+        let res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::GET)
+                    .uri("/api/v1/services")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+
+        // Cluster status -> 200 OK with worker role.
+        let res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::GET)
+                    .uri("/api/v1/cluster/status")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        assert_eq!(json_body(res).await["role"], json!("worker"));
+
+        // Cache purge -> 200 OK allowed on worker.
+        let res = app
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/v1/cache/purge")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        let purge = json_body(res).await;
+        assert!(purge.get("purged").is_some());
+        assert_eq!(purge["broadcast"], json!(false));
     }
 }

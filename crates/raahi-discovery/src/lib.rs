@@ -3,6 +3,7 @@
 use std::collections::BTreeMap;
 use std::net::SocketAddr;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -18,7 +19,7 @@ use raahi_proxy::ConfigHandle;
 use raahi_store::Store;
 use serde::Serialize;
 use serde_json::{Value, json};
-use tokio::sync::{Mutex, Notify, RwLock};
+use tokio::sync::{Mutex, Notify, RwLock, watch};
 
 const MIN_INTERVAL_MS: u64 = 1_000;
 const DEFAULT_INTERVAL_MS: u64 = 30_000;
@@ -66,22 +67,32 @@ pub struct ConfigPublisher {
     store: Store,
     config: ConfigHandle,
     lock: Arc<Mutex<()>>,
+    version_tx: watch::Sender<u64>,
 }
 
 impl ConfigPublisher {
     pub fn new(store: Store, config: ConfigHandle) -> Self {
+        let initial_version = config.load().data.version;
+        let (version_tx, _) = watch::channel(initial_version);
         Self {
             store,
             config,
             lock: Arc::new(Mutex::new(())),
+            version_tx,
         }
     }
 
     pub async fn publish(&self) -> Result<(), DiscoveryError> {
         let _guard = self.lock.lock().await;
         let snapshot = self.store.build_snapshot().await?;
+        let version = snapshot.version;
         self.config.store(snapshot);
+        self.version_tx.send_replace(version);
         Ok(())
+    }
+
+    pub fn subscribe(&self) -> watch::Receiver<u64> {
+        self.version_tx.subscribe()
     }
 }
 
@@ -89,6 +100,7 @@ impl ConfigPublisher {
 pub struct DiscoveryHandle {
     notify: Arc<Notify>,
     requested: Arc<RwLock<Option<i64>>>,
+    enabled: Arc<AtomicBool>,
 }
 
 impl DiscoveryHandle {
@@ -96,7 +108,19 @@ impl DiscoveryHandle {
         Self {
             notify: Arc::new(Notify::new()),
             requested: Arc::new(RwLock::new(None)),
+            enabled: Arc::new(AtomicBool::new(true)),
         }
+    }
+
+    pub fn set_enabled(&self, enabled: bool) {
+        self.enabled.store(enabled, Ordering::Release);
+        if enabled {
+            self.notify.notify_one();
+        }
+    }
+
+    pub fn is_enabled(&self) -> bool {
+        self.enabled.load(Ordering::Acquire)
     }
 
     pub async fn trigger(&self, source_id: Option<i64>) {
@@ -278,6 +302,9 @@ impl DiscoveryService {
     }
 
     async fn refresh_due(&self, store: &Store, requested: Option<i64>) {
+        if !self.handle.is_enabled() {
+            return;
+        }
         if store.expire_draining_targets().await.unwrap_or(false) {
             let _ = self.publisher.publish().await;
         }
