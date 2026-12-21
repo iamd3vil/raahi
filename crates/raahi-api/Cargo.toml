@@ -29,6 +29,7 @@ tokio-stream = { version = "0.1", features = ["sync"] }
 mime_guess = { workspace = true }
 bcrypt = { workspace = true }
 base64 = "0.22"
+chacha20poly1305 = "0.10"
 sha2 = "0.10"
 rand = "0.8"
 jsonwebtoken = "9"

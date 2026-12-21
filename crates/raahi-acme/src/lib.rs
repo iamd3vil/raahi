@@ -1,5 +1,7 @@
 mod cloudflare;
 
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -23,7 +25,7 @@ use rcgen::{
     CertificateParams, CertificateSigningRequest, CustomExtension, DistinguishedName, KeyPair,
     PKCS_ECDSA_P384_SHA384,
 };
-use tokio::sync::Notify;
+use tokio::sync::{Notify, watch};
 use tracing::{error, info, warn};
 use x509_parser::pem::parse_x509_pem;
 
@@ -46,14 +48,54 @@ pub enum AcmeError {
     Config(String),
 }
 
-#[derive(Clone, Default)]
+#[derive(Clone)]
 pub struct AcmeHandle {
-    notify: std::sync::Arc<Notify>,
+    notify: Arc<Notify>,
+    is_leader: Arc<AtomicBool>,
+    cert_version: Arc<AtomicU64>,
+    cert_tx: watch::Sender<u64>,
+}
+
+impl Default for AcmeHandle {
+    fn default() -> Self {
+        let (cert_tx, _) = watch::channel(0u64);
+        Self {
+            notify: Arc::new(Notify::new()),
+            is_leader: Arc::new(AtomicBool::new(true)),
+            cert_version: Arc::new(AtomicU64::new(0)),
+            cert_tx,
+        }
+    }
 }
 
 impl AcmeHandle {
     pub fn trigger(&self) {
         self.notify.notify_one();
+    }
+
+    pub fn set_leader(&self, leader: bool) {
+        let was_leader = self.is_leader.swap(leader, Ordering::AcqRel);
+        if leader && !was_leader {
+            self.notify.notify_one();
+        }
+    }
+
+    pub fn is_leader(&self) -> bool {
+        self.is_leader.load(Ordering::Acquire)
+    }
+
+    pub fn cert_version(&self) -> u64 {
+        self.cert_version.load(Ordering::Acquire)
+    }
+
+    pub fn subscribe_cert_updates(&self) -> watch::Receiver<u64> {
+        self.cert_tx.subscribe()
+    }
+
+    pub fn notify_cert_updated(&self) -> u64 {
+        let next = self.cert_version.fetch_add(1, Ordering::AcqRel) + 1;
+        self.cert_tx.send_replace(next);
+        next
     }
 }
 
@@ -82,9 +124,15 @@ impl BackgroundService for AcmeService {
         };
 
         loop {
-            if let Err(error) =
-                renew_due_certificates(&store, &self.cert_handle, &self.challenges, Utc::now())
-                    .await
+            if self.handle.is_leader()
+                && let Err(error) = renew_due_certificates(
+                    &store,
+                    &self.cert_handle,
+                    &self.challenges,
+                    &self.handle,
+                    Utc::now(),
+                )
+                .await
             {
                 error!("ACME renewal scan failed: {error}");
             }
@@ -124,6 +172,7 @@ async fn renew_due_certificates(
     store: &Store,
     cert_handle: &CertHandle,
     challenges: &AlpnChallengeRegistry,
+    handle: &AcmeHandle,
     now: DateTime<Utc>,
 ) -> Result<(), AcmeError> {
     for certificate in store.list_certificates().await? {
@@ -154,6 +203,7 @@ async fn renew_due_certificates(
                     .update_acme_certificate(certificate.id, &cert_pem, &key_pem, &status)
                     .await?;
                 reload_certificates(store, cert_handle).await?;
+                handle.notify_cert_updated();
                 info!(
                     certificate_id = certificate.id,
                     domains = ?certificate.sni,
@@ -567,6 +617,25 @@ mod tests {
 
         assert!(extension.critical);
         assert_eq!(extension.value, [&[0x04, 0x20], digest.as_slice()].concat());
+    }
+
+    #[tokio::test]
+    async fn handle_tracks_leadership_and_cert_updates() {
+        let handle = AcmeHandle::default();
+        assert!(handle.is_leader());
+        assert_eq!(handle.cert_version(), 0);
+
+        let mut rx = handle.subscribe_cert_updates();
+        handle.set_leader(false);
+        assert!(!handle.is_leader());
+        handle.set_leader(true);
+        assert!(handle.is_leader());
+
+        let v1 = handle.notify_cert_updated();
+        assert_eq!(v1, 1);
+        assert_eq!(handle.cert_version(), 1);
+        rx.changed().await.unwrap();
+        assert_eq!(*rx.borrow(), 1);
     }
 }
 

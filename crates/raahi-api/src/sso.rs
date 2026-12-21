@@ -3,31 +3,38 @@
 //! provider's JWKS. Works with any compliant provider (Google, Keycloak, Authentik,
 //! Pocket ID, Auth0, Zitadel, ...).
 //!
-//! Login state lives in memory keyed by `state`; Raahi is a single process, so no
-//! shared store is needed. Errors redirect back to the UI with `?sso_error=`.
-
-use std::time::{Duration, Instant};
+//! Login state is sealed in an AEAD-encrypted `HttpOnly` cookie keyed from the
+//! cluster secret (or a random per-process key in standalone mode), so OIDC
+//! start and callback can land on any node without shared session storage.
+//! Errors redirect back to the UI with `?sso_error=`.
 
 use axum::extract::{Query, State};
-use axum::http::HeaderMap;
 use axum::http::header::SET_COOKIE;
+use axum::http::{HeaderMap, HeaderValue};
 use axum::response::{IntoResponse, Redirect, Response};
+use chacha20poly1305::aead::{Aead, KeyInit};
+use chacha20poly1305::{ChaCha20Poly1305, Nonce};
 use raahi_core::{SsoConfig, User};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
-use crate::AppState;
-use crate::auth::{random_hex, start_session};
+use crate::auth::{cookie_value, is_https, random_hex, start_session};
 use crate::error::{ApiError, ApiResult};
+use crate::{AppState, digest_eq};
 
-const FLOW_TTL: Duration = Duration::from_secs(10 * 60);
+pub const SSO_FLOW_COOKIE: &str = "raahi_sso_flow";
+const FLOW_TTL_SECS: i64 = 10 * 60;
 const CALLBACK_PATH: &str = "/api/v1/auth/sso/callback";
+const NONCE_LEN: usize = 12;
 
-/// One in-flight login, created by `/auth/sso/start` and consumed by the callback.
-pub struct PendingLogin {
+/// One in-flight login, sealed inside `raahi_sso_flow` by `/auth/sso/start`
+/// and opened by the callback.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct SealedLogin {
+    state: String,
     nonce: String,
     pkce_verifier: String,
     redirect_uri: String,
-    created: Instant,
+    exp_unix: i64,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -80,6 +87,58 @@ fn b64url(bytes: &[u8]) -> String {
     base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bytes)
 }
 
+fn b64url_decode(s: &str) -> Result<Vec<u8>, String> {
+    use base64::Engine;
+    base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .decode(s)
+        .map_err(|_| "malformed sign-in cookie".into())
+}
+
+fn seal_flow(key: &[u8; 32], flow: &SealedLogin) -> Result<String, String> {
+    use rand::RngCore;
+    let plaintext = serde_json::to_vec(flow).map_err(|e| format!("encode flow: {e}"))?;
+    let mut nonce = [0u8; NONCE_LEN];
+    rand::rngs::OsRng.fill_bytes(&mut nonce);
+    let cipher = ChaCha20Poly1305::new(key.into());
+    let ciphertext = cipher
+        .encrypt(Nonce::from_slice(&nonce), plaintext.as_slice())
+        .map_err(|_| "encrypt flow failed".to_string())?;
+    let mut combined = Vec::with_capacity(NONCE_LEN + ciphertext.len());
+    combined.extend_from_slice(&nonce);
+    combined.extend_from_slice(&ciphertext);
+    Ok(b64url(&combined))
+}
+
+fn open_flow(key: &[u8; 32], token: &str, now_unix: i64) -> Result<SealedLogin, String> {
+    let raw = b64url_decode(token)?;
+    if raw.len() <= NONCE_LEN {
+        return Err("sign-in expired or invalid; try again".into());
+    }
+    let (nonce, ciphertext) = raw.split_at(NONCE_LEN);
+    let cipher = ChaCha20Poly1305::new(key.into());
+    let plaintext = cipher
+        .decrypt(Nonce::from_slice(nonce), ciphertext)
+        .map_err(|_| "sign-in expired or invalid; try again".to_string())?;
+    let flow: SealedLogin = serde_json::from_slice(&plaintext)
+        .map_err(|_| "sign-in expired or invalid; try again".to_string())?;
+    if flow.exp_unix <= now_unix {
+        return Err("sign-in expired; try again".into());
+    }
+    Ok(flow)
+}
+
+fn flow_cookie(headers: &HeaderMap, token: &str, max_age: i64) -> String {
+    let secure = if is_https(headers) { "; Secure" } else { "" };
+    format!("{SSO_FLOW_COOKIE}={token}; Path=/; HttpOnly; SameSite=Lax; Max-Age={max_age}{secure}")
+}
+
+fn clear_flow_cookie(headers: &HeaderMap, mut resp: Response) -> Response {
+    if let Ok(val) = HeaderValue::from_str(&flow_cookie(headers, "", 0)) {
+        resp.headers_mut().append(SET_COOKIE, val);
+    }
+    resp
+}
+
 fn ui_error(msg: &str) -> Response {
     let q: String = url::form_urlencoded::Serializer::new(String::new())
         .append_pair("sso_error", msg)
@@ -107,19 +166,18 @@ pub async fn start(State(s): State<AppState>, headers: HeaderMap) -> ApiResult<R
     };
     let redirect_uri = format!("{}{CALLBACK_PATH}", external_base(&headers));
 
-    {
-        let mut flows = s.auth.sso_flows.lock().unwrap();
-        flows.retain(|_, f| f.created.elapsed() < FLOW_TTL);
-        flows.insert(
-            state.clone(),
-            PendingLogin {
-                nonce: nonce.clone(),
-                pkce_verifier,
-                redirect_uri: redirect_uri.clone(),
-                created: Instant::now(),
-            },
-        );
-    }
+    let sealed = seal_flow(
+        s.auth.sso_cookie_key(),
+        &SealedLogin {
+            state: state.clone(),
+            nonce: nonce.clone(),
+            pkce_verifier,
+            redirect_uri: redirect_uri.clone(),
+            exp_unix: chrono::Utc::now().timestamp() + FLOW_TTL_SECS,
+        },
+    )
+    .map_err(ApiError::Internal)?;
+    let cookie = flow_cookie(&headers, &sealed, FLOW_TTL_SECS);
 
     let mut url = url::Url::parse(&disc.authorization_endpoint)
         .map_err(|e| ApiError::Internal(format!("bad authorization_endpoint: {e}")))?;
@@ -132,7 +190,7 @@ pub async fn start(State(s): State<AppState>, headers: HeaderMap) -> ApiResult<R
         .append_pair("nonce", &nonce)
         .append_pair("code_challenge", &challenge)
         .append_pair("code_challenge_method", "S256");
-    Ok(Redirect::to(url.as_str()).into_response())
+    Ok(([(SET_COOKIE, cookie)], Redirect::to(url.as_str())).into_response())
 }
 
 #[derive(Deserialize)]
@@ -270,6 +328,11 @@ pub async fn callback(
     headers: HeaderMap,
     Query(q): Query<CallbackQuery>,
 ) -> Response {
+    let resp = callback_inner(&s, &headers, q).await;
+    clear_flow_cookie(&headers, resp)
+}
+
+async fn callback_inner(s: &AppState, headers: &HeaderMap, q: CallbackQuery) -> Response {
     if let Some(err) = q.error {
         let desc = q.error_description.unwrap_or_default();
         return ui_error(format!("sign-in cancelled by provider: {err} {desc}").trim());
@@ -277,19 +340,27 @@ pub async fn callback(
     let (Some(code), Some(state)) = (q.code, q.state) else {
         return ui_error("missing code or state in provider response");
     };
-    let Some(flow) = s.auth.sso_flows.lock().unwrap().remove(&state) else {
-        return ui_error("sign-in expired or state mismatch; try again");
+    let Some(raw_cookie) = cookie_value(headers, SSO_FLOW_COOKIE) else {
+        return ui_error("sign-in expired or missing cookie; try again");
     };
-    if flow.created.elapsed() > FLOW_TTL {
-        return ui_error("sign-in expired; try again");
+    let flow = match open_flow(
+        s.auth.sso_cookie_key(),
+        &raw_cookie,
+        chrono::Utc::now().timestamp(),
+    ) {
+        Ok(flow) => flow,
+        Err(msg) => return ui_error(&msg),
+    };
+    if !digest_eq(&flow.state, &state) {
+        return ui_error("sign-in expired or state mismatch; try again");
     }
     let Some(cfg) = s.auth.sso.load().as_ref().clone() else {
         return ui_error("SSO is not configured");
     };
 
-    match complete(&s, &cfg, &flow, &code).await {
-        Ok(claims) => match resolve_user(&s, &cfg, &claims).await {
-            Ok(user) => match start_session(&s, &headers, &user).await {
+    match complete(s, &cfg, &flow, &code).await {
+        Ok(claims) => match resolve_user(s, &cfg, &claims).await {
+            Ok(user) => match start_session(s, headers, &user).await {
                 Ok(cookie) => ([(SET_COOKIE, cookie)], Redirect::to("/")).into_response(),
                 Err(e) => {
                     tracing::error!("sso: session create failed: {e:?}");
@@ -308,7 +379,7 @@ pub async fn callback(
 async fn complete(
     s: &AppState,
     cfg: &SsoConfig,
-    flow: &PendingLogin,
+    flow: &SealedLogin,
     code: &str,
 ) -> Result<IdClaims, String> {
     let disc = discover(s, cfg)
@@ -431,5 +502,64 @@ mod tests {
         h.insert("x-forwarded-host", "raahi.example.com".parse().unwrap());
         h.insert("x-forwarded-proto", "https".parse().unwrap());
         assert_eq!(external_base(&h), "https://raahi.example.com");
+    }
+
+    #[test]
+    fn sealed_flow_cookie_roundtrips_across_nodes_and_rejects_tampering() {
+        let node_a = crate::auth::AuthState::with_cluster_secret(
+            None,
+            false,
+            None,
+            Some("shared-cluster-secret"),
+        );
+        let node_b = crate::auth::AuthState::with_cluster_secret(
+            None,
+            false,
+            None,
+            Some("shared-cluster-secret"),
+        );
+        let other =
+            crate::auth::AuthState::with_cluster_secret(None, false, None, Some("wrong-secret"));
+
+        let now = 1_700_000_000;
+        let flow = SealedLogin {
+            state: "state-123".into(),
+            nonce: "nonce-456".into(),
+            pkce_verifier: "verifier-789".into(),
+            redirect_uri: "https://raahi.example.com/api/v1/auth/sso/callback".into(),
+            exp_unix: now + FLOW_TTL_SECS,
+        };
+
+        let token = seal_flow(node_a.sso_cookie_key(), &flow).unwrap();
+
+        // Separate instance sharing cluster_secret opens the cookie cleanly.
+        let opened = open_flow(node_b.sso_cookie_key(), &token, now).unwrap();
+        assert_eq!(opened, flow);
+        assert!(digest_eq(&opened.state, "state-123"));
+        assert!(!digest_eq(&opened.state, "wrong-state"));
+
+        // Different secret fails authentication.
+        assert!(open_flow(other.sso_cookie_key(), &token, now).is_err());
+
+        // Expired token fails.
+        assert!(open_flow(node_b.sso_cookie_key(), &token, now + FLOW_TTL_SECS).is_err());
+
+        // Tampered token fails authentication.
+        let mut raw = b64url_decode(&token).unwrap();
+        let last = raw.len() - 1;
+        raw[last] ^= 0x01;
+        let tampered = b64url(&raw);
+        assert!(open_flow(node_b.sso_cookie_key(), &tampered, now).is_err());
+
+        // Secure flag tracks x-forwarded-proto; clear cookie zeroes Max-Age.
+        let mut headers = HeaderMap::new();
+        assert!(!flow_cookie(&headers, &token, FLOW_TTL_SECS).contains("Secure"));
+        headers.insert("x-forwarded-proto", "https".parse().unwrap());
+        let set = flow_cookie(&headers, &token, FLOW_TTL_SECS);
+        assert!(set.contains("HttpOnly"));
+        assert!(set.contains("SameSite=Lax"));
+        assert!(set.contains("Max-Age=600"));
+        assert!(set.ends_with("; Secure"));
+        assert!(flow_cookie(&headers, "", 0).contains("Max-Age=0"));
     }
 }

@@ -2,14 +2,31 @@
 //! request. Built by the store from SQLite rows, swapped atomically on change.
 
 use std::collections::HashMap;
+use std::sync::Arc;
+
+use serde::{Deserialize, Serialize};
 
 use crate::Id;
 use crate::matching::{compile_path_regex, host_matches, is_regex_path, path_matches};
 use crate::model::*;
 
+/// Full cluster configuration and TLS certificate snapshot replicated from
+/// primary to workers.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ClusterSnapshot {
+    pub version: u64,
+    pub cert_version: u64,
+    pub config: ProxyConfig,
+    /// Uses a private serde wrapper so `Certificate.key_pem` (skipped on public
+    /// admin API responses) is preserved across cluster replication.
+    #[serde(with = "serde_certificates")]
+    pub certificates: Vec<Certificate>,
+    pub active_certificate_id: Option<Id>,
+}
+
 /// An immutable view of all routing configuration. Wrapped in an `ArcSwap` by the
 /// data plane; rebuilt wholesale on any config change.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct ProxyConfig {
     /// Monotonic version, bumped on each rebuild (used to detect changes).
     pub version: u64,
@@ -30,21 +47,122 @@ pub struct ProxyConfig {
     /// jwt: key claim value (e.g. `iss`) -> verification material.
     pub jwt_index: HashMap<String, JwtCred>,
     /// WASM plugin modules by name (bytes shared with compiled instances).
-    pub wasm_modules: HashMap<String, std::sync::Arc<Vec<u8>>>,
+    #[serde(default, with = "serde_wasm_modules")]
+    pub wasm_modules: HashMap<String, Arc<Vec<u8>>>,
     /// Compiled `~`-prefixed route path patterns, keyed by the raw pattern string.
     /// Patterns that fail to compile are absent and never match.
+    #[serde(skip)]
     pub path_regexes: HashMap<String, regex::Regex>,
     pub settings: Settings,
 }
 
 /// JWT verification material for one consumer credential.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct JwtCred {
     pub consumer_id: Id,
     /// One of HS256 / HS384 / HS512 / RS256.
     pub algorithm: String,
     /// HMAC secret (HS*) or RSA public key PEM (RS256).
     pub secret: String,
+}
+
+mod serde_wasm_modules {
+    use std::collections::HashMap;
+    use std::sync::Arc;
+
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
+    pub fn serialize<S>(
+        map: &HashMap<String, Arc<Vec<u8>>>,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        let raw: HashMap<&str, &[u8]> = map
+            .iter()
+            .map(|(k, v)| (k.as_str(), v.as_slice()))
+            .collect();
+        raw.serialize(serializer)
+    }
+
+    pub fn deserialize<'de, D>(deserializer: D) -> Result<HashMap<String, Arc<Vec<u8>>>, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        let raw: HashMap<String, Vec<u8>> = HashMap::deserialize(deserializer)?;
+        Ok(raw.into_iter().map(|(k, v)| (k, Arc::new(v))).collect())
+    }
+}
+
+mod serde_certificates {
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
+    use crate::{AcmeConfig, AcmeStatus, Certificate, Id};
+
+    #[derive(Serialize)]
+    struct RawCertificateRef<'a> {
+        id: Id,
+        name: &'a str,
+        sni: &'a [String],
+        cert_pem: &'a str,
+        key_pem: &'a str,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        acme_config: Option<&'a AcmeConfig>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        acme_status: Option<&'a AcmeStatus>,
+    }
+
+    #[derive(Deserialize)]
+    struct RawCertificate {
+        id: Id,
+        name: String,
+        sni: Vec<String>,
+        cert_pem: String,
+        key_pem: String,
+        #[serde(default)]
+        acme_config: Option<AcmeConfig>,
+        #[serde(default)]
+        acme_status: Option<AcmeStatus>,
+    }
+
+    pub fn serialize<S>(certs: &[Certificate], serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        let raw: Vec<RawCertificateRef<'_>> = certs
+            .iter()
+            .map(|c| RawCertificateRef {
+                id: c.id,
+                name: &c.name,
+                sni: &c.sni,
+                cert_pem: &c.cert_pem,
+                key_pem: &c.key_pem,
+                acme_config: c.acme_config.as_ref(),
+                acme_status: c.acme_status.as_ref(),
+            })
+            .collect();
+        raw.serialize(serializer)
+    }
+
+    pub fn deserialize<'de, D>(deserializer: D) -> Result<Vec<Certificate>, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        let raw: Vec<RawCertificate> = Vec::deserialize(deserializer)?;
+        Ok(raw
+            .into_iter()
+            .map(|c| Certificate {
+                id: c.id,
+                name: c.name,
+                sni: c.sni,
+                cert_pem: c.cert_pem,
+                key_pem: c.key_pem,
+                acme_config: c.acme_config,
+                acme_status: c.acme_status,
+            })
+            .collect())
+    }
 }
 
 /// The result of matching a request against the routing table.
@@ -452,5 +570,87 @@ mod tests {
             c.match_route("h", "/x", "GET", &hdrs(&[("x-version", "BETA")]))
                 .is_none()
         );
+    }
+
+    #[test]
+    fn cluster_snapshot_json_roundtrip_and_regex_recompile() {
+        let mut config = cfg(
+            vec![
+                route(1, 1, 5, &["api.example.com"], &[r"~/users/\d+"]),
+                route(2, 1, 0, &[], &["/health"]),
+            ],
+            vec![svc(1)],
+        );
+        config.version = 42;
+        config.jwt_index.insert(
+            "https://issuer.example".into(),
+            JwtCred {
+                consumer_id: 7,
+                algorithm: "HS256".into(),
+                secret: "top-secret".into(),
+            },
+        );
+        config
+            .wasm_modules
+            .insert("mod-a".into(), Arc::new(vec![0x00, 0x61, 0x73, 0x6d]));
+
+        let snap = ClusterSnapshot {
+            version: 42,
+            cert_version: 9,
+            config,
+            certificates: vec![Certificate {
+                id: 3,
+                name: "primary".into(),
+                sni: vec!["api.example.com".into()],
+                cert_pem: "-----BEGIN CERTIFICATE-----\nCERT\n-----END CERTIFICATE-----".into(),
+                key_pem: "-----BEGIN PRIVATE KEY-----\nSECRET-KEY\n-----END PRIVATE KEY-----"
+                    .into(),
+                acme_config: Some(AcmeConfig {
+                    directory_url: LETS_ENCRYPT_STAGING.into(),
+                    challenge: AcmeChallenge::TlsAlpn01,
+                    email: Some("ops@example.com".into()),
+                }),
+                acme_status: Some(AcmeStatus::pending()),
+            }],
+            active_certificate_id: Some(3),
+        };
+
+        let json = serde_json::to_string(&snap).expect("serialize ClusterSnapshot");
+        let mut decoded: ClusterSnapshot =
+            serde_json::from_str(&json).expect("deserialize ClusterSnapshot");
+
+        assert_eq!(decoded.version, 42);
+        assert_eq!(decoded.cert_version, 9);
+        assert_eq!(decoded.active_certificate_id, Some(3));
+        assert_eq!(decoded.certificates.len(), 1);
+        assert_eq!(
+            decoded.certificates[0].key_pem,
+            "-----BEGIN PRIVATE KEY-----\nSECRET-KEY\n-----END PRIVATE KEY-----"
+        );
+        assert_eq!(
+            decoded.config.wasm_modules.get("mod-a").unwrap().as_slice(),
+            &[0x00, 0x61, 0x73, 0x6d]
+        );
+        assert_eq!(
+            decoded.config.jwt_index["https://issuer.example"].secret,
+            "top-secret"
+        );
+
+        // Skipped regex cache is empty until recompiled.
+        assert!(decoded.config.path_regexes.is_empty());
+        assert!(
+            decoded
+                .config
+                .match_route("api.example.com", "/users/123", "GET", &no_hdrs)
+                .is_none()
+        );
+
+        decoded.config.compile_path_regexes();
+        let m = decoded
+            .config
+            .match_route("api.example.com", "/users/123/profile", "GET", &no_hdrs)
+            .expect("regex route matches after recompile");
+        assert_eq!(m.route.id, 1);
+        assert_eq!(m.matched_prefix, "/users/123");
     }
 }

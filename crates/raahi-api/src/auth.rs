@@ -17,7 +17,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::{Duration, Instant};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use arc_swap::ArcSwap;
 use axum::extract::{Path, Request, State};
@@ -29,6 +29,7 @@ use axum::{Extension, Json};
 use raahi_core::{Id, Role, SsoConfig, User, UserSpec};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 
 use crate::error::{ApiError, ApiResult};
 use crate::{AppState, digest_eq, sha256_hex};
@@ -36,12 +37,53 @@ use crate::{AppState, digest_eq, sha256_hex};
 pub const SESSION_COOKIE: &str = "raahi_session";
 const SESSION_TTL_SECS: i64 = 7 * 24 * 3600;
 const MIN_PASSWORD_LEN: usize = 8;
-/// Failed password logins allowed per client IP within [`LOGIN_WINDOW`].
+/// Failed password logins allowed per client IP within [`LOGIN_WINDOW_SECS`].
 const LOGIN_MAX_FAILURES: u32 = 10;
-const LOGIN_WINDOW: Duration = Duration::from_secs(15 * 60);
+const LOGIN_WINDOW_SECS: u64 = 15 * 60;
 /// bcrypt hash of an unguessable string; verified against when the email is
 /// unknown so a login attempt costs the same either way.
 const DUMMY_HASH: &str = "$2b$12$C6UzMDM.H6dfI/f/IKxGhuRl0Zdk1o0yZ9Yq0N3v5pC1eWq3PQjJa";
+
+fn current_login_epoch() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
+        / LOGIN_WINDOW_SECS
+}
+
+fn derive_sso_cookie_key(cluster_secret: Option<&str>) -> [u8; 32] {
+    if let Some(secret) = cluster_secret.filter(|s| !s.is_empty()) {
+        let mut hasher = Sha256::new();
+        hasher.update(b"raahi-sso-cookie-v1:");
+        hasher.update(secret.as_bytes());
+        hasher.finalize().into()
+    } else {
+        use rand::RngCore;
+        let mut key = [0u8; 32];
+        rand::rngs::OsRng.fill_bytes(&mut key);
+        key
+    }
+}
+
+#[derive(Default)]
+struct LoginFailuresState {
+    local_epoch: u64,
+    local: HashMap<String, u32>,
+    /// Replicated peer login failure snapshots: peer_id -> (epoch, ip -> count).
+    peers: HashMap<String, (u64, HashMap<String, u32>)>,
+}
+
+impl LoginFailuresState {
+    fn advance_to(&mut self, now_epoch: u64) {
+        if self.local_epoch < now_epoch {
+            self.local.clear();
+            self.local_epoch = now_epoch;
+        }
+        self.peers
+            .retain(|_, (epoch, _)| *epoch >= now_epoch && *epoch <= now_epoch.saturating_add(1));
+    }
+}
 
 /// Live auth configuration shared by the guard middleware and the handlers that
 /// change it. Nothing here touches the DB on the request path except session lookup.
@@ -51,10 +93,10 @@ pub struct AuthState {
     /// Whether any user rows exist (auth is enforced iff token or users).
     pub has_users: AtomicBool,
     pub sso: ArcSwap<Option<SsoConfig>>,
-    /// Per-client failed password logins: ip -> (count, window start).
-    login_failures: Mutex<HashMap<String, (u32, Instant)>>,
-    /// In-flight OIDC logins keyed by `state`.
-    pub(crate) sso_flows: Mutex<HashMap<String, crate::sso::PendingLogin>>,
+    /// Epoch-aligned failed password logins (local + peer-replicated).
+    login_failures: Mutex<LoginFailuresState>,
+    /// 256-bit AEAD key used to seal stateless OIDC login-flow cookies.
+    sso_cookie_key: [u8; 32],
     /// Cached OIDC discovery document for the configured issuer.
     pub(crate) discovery: Mutex<Option<crate::sso::Discovery>>,
     pub(crate) http: reqwest::Client,
@@ -62,18 +104,34 @@ pub struct AuthState {
 
 impl AuthState {
     pub fn new(admin_hash: Option<String>, has_users: bool, sso: Option<SsoConfig>) -> Self {
+        Self::with_cluster_secret(admin_hash, has_users, sso, None)
+    }
+
+    pub fn with_cluster_secret(
+        admin_hash: Option<String>,
+        has_users: bool,
+        sso: Option<SsoConfig>,
+        cluster_secret: Option<&str>,
+    ) -> Self {
         AuthState {
             admin_hash: ArcSwap::from_pointee(admin_hash),
             has_users: AtomicBool::new(has_users),
             sso: ArcSwap::from_pointee(sso),
-            login_failures: Mutex::new(HashMap::new()),
-            sso_flows: Mutex::new(HashMap::new()),
+            login_failures: Mutex::new(LoginFailuresState {
+                local_epoch: current_login_epoch(),
+                ..Default::default()
+            }),
+            sso_cookie_key: derive_sso_cookie_key(cluster_secret),
             discovery: Mutex::new(None),
             http: reqwest::Client::builder()
                 .timeout(Duration::from_secs(10))
                 .build()
                 .expect("reqwest client"),
         }
+    }
+
+    pub(crate) fn sso_cookie_key(&self) -> &[u8; 32] {
+        &self.sso_cookie_key
     }
 
     pub fn enabled(&self) -> bool {
@@ -85,21 +143,100 @@ impl AuthState {
         *self.discovery.lock().unwrap() = None;
     }
 
-    /// Whether `ip` has exceeded the failed-login budget.
+    /// Whether `ip` has exceeded the failed-login budget across local and peer nodes.
     fn login_blocked(&self, ip: &str) -> bool {
-        let mut map = self.login_failures.lock().unwrap();
-        map.retain(|_, (_, start)| start.elapsed() < LOGIN_WINDOW);
-        map.get(ip).is_some_and(|(n, _)| *n >= LOGIN_MAX_FAILURES)
+        self.login_blocked_at(ip, current_login_epoch())
+    }
+
+    fn login_blocked_at(&self, ip: &str, now_epoch: u64) -> bool {
+        let mut state = self.login_failures.lock().unwrap();
+        state.advance_to(now_epoch);
+        let mut total = state.local.get(ip).copied().unwrap_or(0);
+        for (_, counts) in state.peers.values() {
+            total = total.saturating_add(counts.get(ip).copied().unwrap_or(0));
+        }
+        total >= LOGIN_MAX_FAILURES
     }
 
     fn record_login_failure(&self, ip: &str) {
-        let mut map = self.login_failures.lock().unwrap();
-        let e = map.entry(ip.to_string()).or_insert((0, Instant::now()));
-        e.0 += 1;
+        self.record_login_failure_at(ip, current_login_epoch());
+    }
+
+    fn record_login_failure_at(&self, ip: &str, now_epoch: u64) {
+        let mut state = self.login_failures.lock().unwrap();
+        state.advance_to(now_epoch);
+        let count = state.local.entry(ip.to_string()).or_insert(0);
+        *count = count.saturating_add(1);
     }
 
     fn clear_login_failures(&self, ip: &str) {
-        self.login_failures.lock().unwrap().remove(ip);
+        self.clear_login_failures_at(ip, current_login_epoch());
+    }
+
+    fn clear_login_failures_at(&self, ip: &str, now_epoch: u64) {
+        let mut state = self.login_failures.lock().unwrap();
+        state.advance_to(now_epoch);
+        state.local.remove(ip);
+    }
+
+    /// Export current epoch and local per-IP login failure counts for cluster gossip.
+    pub fn export_login_failures(&self) -> (u64, Vec<(String, u32)>) {
+        self.export_login_failures_at(current_login_epoch())
+    }
+
+    fn export_login_failures_at(&self, now_epoch: u64) -> (u64, Vec<(String, u32)>) {
+        let mut state = self.login_failures.lock().unwrap();
+        state.advance_to(now_epoch);
+        let counts = state
+            .local
+            .iter()
+            .map(|(ip, &count)| (ip.clone(), count))
+            .collect();
+        (state.local_epoch, counts)
+    }
+
+    /// Idempotently apply a peer's login failure snapshot for `epoch`.
+    pub fn apply_peer_login_failures(
+        &self,
+        peer_id: &str,
+        epoch: u64,
+        counts: &[(String, u32)],
+    ) {
+        self.apply_peer_login_failures_at(peer_id, epoch, counts, current_login_epoch());
+    }
+
+    fn apply_peer_login_failures_at(
+        &self,
+        peer_id: &str,
+        epoch: u64,
+        counts: &[(String, u32)],
+        now_epoch: u64,
+    ) {
+        let mut state = self.login_failures.lock().unwrap();
+        state.advance_to(now_epoch);
+        if epoch < now_epoch || epoch > now_epoch.saturating_add(1) {
+            return;
+        }
+        if let Some((existing_epoch, _)) = state.peers.get(peer_id)
+            && *existing_epoch > epoch
+        {
+            return;
+        }
+        let map: HashMap<String, u32> = counts
+            .iter()
+            .filter(|(_, count)| *count > 0)
+            .map(|(ip, count)| (ip.clone(), *count))
+            .collect();
+        if map.is_empty() {
+            state.peers.remove(peer_id);
+        } else {
+            state.peers.insert(peer_id.to_string(), (epoch, map));
+        }
+    }
+
+    /// Drop any replicated login failure counts from a departed peer.
+    pub fn prune_peer_login_failures(&self, peer_id: &str) {
+        self.login_failures.lock().unwrap().peers.remove(peer_id);
     }
 }
 
@@ -169,7 +306,7 @@ pub fn cookie_value(headers: &HeaderMap, name: &str) -> Option<String> {
 /// Requests arriving via HTTPS (through Raahi or another TLS-terminating proxy)
 /// get `Secure` cookies; direct plain-HTTP access to the admin port does not, so
 /// local/loopback use keeps working.
-fn is_https(headers: &HeaderMap) -> bool {
+pub(crate) fn is_https(headers: &HeaderMap) -> bool {
     headers
         .get("x-forwarded-proto")
         .and_then(|h| h.to_str().ok())
@@ -750,5 +887,53 @@ mod tests {
         assert!(!session_cookie(&h, "t", 10).contains("Secure"));
         h.insert("x-forwarded-proto", "https".parse().unwrap());
         assert!(session_cookie(&h, "t", 10).ends_with("; Secure"));
+    }
+
+    #[test]
+    fn cluster_login_failure_sync_blocks_idempotently_and_rolls_over() {
+        let epoch = current_login_epoch();
+        let a = AuthState::new(None, false, None);
+        let b = AuthState::new(None, false, None);
+
+        for _ in 0..6 {
+            a.record_login_failure_at("1.2.3.4", epoch);
+        }
+        for _ in 0..4 {
+            b.record_login_failure_at("1.2.3.4", epoch);
+        }
+        assert!(!a.login_blocked_at("1.2.3.4", epoch));
+        assert!(!b.login_blocked_at("1.2.3.4", epoch));
+
+        let (exp_epoch, exp_counts) = b.export_login_failures_at(epoch);
+        assert_eq!(exp_epoch, epoch);
+
+        // Applying twice must be idempotent (6 + 4 = 10, not 6 + 4 + 4).
+        a.apply_peer_login_failures_at("node-b", exp_epoch, &exp_counts, epoch);
+        assert!(a.login_blocked_at("1.2.3.4", epoch));
+        a.apply_peer_login_failures_at("node-b", exp_epoch, &exp_counts, epoch);
+
+        // Reducing node-b's count replaces its previous snapshot and unblocks node-a.
+        a.apply_peer_login_failures_at("node-b", epoch, &[("1.2.3.4".into(), 3)], epoch);
+        assert!(!a.login_blocked_at("1.2.3.4", epoch));
+
+        // Applying a stale epoch is ignored.
+        a.apply_peer_login_failures_at("node-b", epoch - 1, &[("1.2.3.4".into(), 99)], epoch);
+        assert!(!a.login_blocked_at("1.2.3.4", epoch));
+
+        // Prune removes peer contribution cleanly.
+        a.apply_peer_login_failures_at("node-b", epoch, &[("1.2.3.4".into(), 5)], epoch);
+        assert!(a.login_blocked_at("1.2.3.4", epoch));
+        a.prune_peer_login_failures("node-b");
+        assert!(!a.login_blocked_at("1.2.3.4", epoch));
+
+        // Epoch rollover clears old counts.
+        a.apply_peer_login_failures_at("node-b", epoch, &[("1.2.3.4".into(), 5)], epoch);
+        assert!(!a.login_blocked_at("1.2.3.4", epoch + 1));
+        assert!(a.export_login_failures_at(epoch + 1).1.is_empty());
+
+        // Clear removes local failures only.
+        a.record_login_failure_at("5.6.7.8", epoch + 1);
+        a.clear_login_failures_at("5.6.7.8", epoch + 1);
+        assert!(a.export_login_failures_at(epoch + 1).1.is_empty());
     }
 }

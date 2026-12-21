@@ -1,15 +1,25 @@
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 
-#[derive(Clone, Debug)]
+use serde::{Deserialize, Serialize};
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AlpnChallengeCertificate {
     pub cert_pem: String,
     pub key_pem: String,
 }
 
+#[derive(Default)]
+struct RegistryState {
+    local: HashMap<String, AlpnChallengeCertificate>,
+    peers: HashMap<String, HashMap<String, AlpnChallengeCertificate>>,
+}
+
 #[derive(Clone, Default)]
 pub struct AlpnChallengeRegistry {
-    inner: Arc<RwLock<HashMap<String, AlpnChallengeCertificate>>>,
+    inner: Arc<RwLock<RegistryState>>,
+    local_version: Arc<AtomicU64>,
 }
 
 impl AlpnChallengeRegistry {
@@ -17,29 +27,79 @@ impl AlpnChallengeRegistry {
         self.inner
             .write()
             .expect("ACME challenge registry poisoned")
+            .local
             .insert(domain.to_ascii_lowercase(), certificate);
+        self.local_version.fetch_add(1, Ordering::Release);
     }
 
     pub fn get(&self, domain: &str) -> Option<AlpnChallengeCertificate> {
-        self.inner
-            .read()
-            .expect("ACME challenge registry poisoned")
-            .get(&domain.to_ascii_lowercase())
-            .cloned()
+        let key = domain.to_ascii_lowercase();
+        let state = self.inner.read().expect("ACME challenge registry poisoned");
+        if let Some(cert) = state.local.get(&key) {
+            return Some(cert.clone());
+        }
+        state
+            .peers
+            .values()
+            .find_map(|entries| entries.get(&key).cloned())
     }
 
     pub fn is_empty(&self) -> bool {
-        self.inner
-            .read()
-            .expect("ACME challenge registry poisoned")
-            .is_empty()
+        let state = self.inner.read().expect("ACME challenge registry poisoned");
+        state.local.is_empty() && state.peers.values().all(HashMap::is_empty)
     }
 
     pub fn remove(&self, domain: &str) {
+        let removed = self
+            .inner
+            .write()
+            .expect("ACME challenge registry poisoned")
+            .local
+            .remove(&domain.to_ascii_lowercase());
+        if removed.is_some() {
+            self.local_version.fetch_add(1, Ordering::Release);
+        }
+    }
+
+    /// Snapshot of locally-inserted challenges only (for gossip export without re-gossiping peers).
+    pub fn local_snapshot(&self) -> HashMap<String, AlpnChallengeCertificate> {
+        self.inner
+            .read()
+            .expect("ACME challenge registry poisoned")
+            .local
+            .clone()
+    }
+
+    /// Monotonic version bumped whenever local challenges change.
+    pub fn local_version(&self) -> u64 {
+        self.local_version.load(Ordering::Acquire)
+    }
+
+    /// Replace all replicated challenges associated with `peer_id`.
+    pub fn replace_peer_challenges(
+        &self,
+        peer_id: &str,
+        entries: HashMap<String, AlpnChallengeCertificate>,
+    ) {
+        let mut state = self.inner.write().expect("ACME challenge registry poisoned");
+        if entries.is_empty() {
+            state.peers.remove(peer_id);
+        } else {
+            let normalized = entries
+                .into_iter()
+                .map(|(domain, cert)| (domain.to_ascii_lowercase(), cert))
+                .collect();
+            state.peers.insert(peer_id.to_string(), normalized);
+        }
+    }
+
+    /// Remove all replicated challenges associated with `peer_id`.
+    pub fn remove_peer(&self, peer_id: &str) {
         self.inner
             .write()
             .expect("ACME challenge registry poisoned")
-            .remove(&domain.to_ascii_lowercase());
+            .peers
+            .remove(peer_id);
     }
 }
 
@@ -51,6 +111,7 @@ mod tests {
     #[test]
     fn challenge_domains_are_case_insensitive() {
         let registry = AlpnChallengeRegistry::default();
+        assert_eq!(registry.local_version(), 0);
         registry.insert(
             "Example.COM",
             AlpnChallengeCertificate {
@@ -58,10 +119,64 @@ mod tests {
                 key_pem: "key".into(),
             },
         );
-
+        assert_eq!(registry.local_version(), 1);
         assert_eq!(registry.get("example.com").unwrap().cert_pem, "cert");
+        assert!(!registry.is_empty());
+
+        registry.remove("missing.com");
+        assert_eq!(registry.local_version(), 1);
+
         registry.remove("EXAMPLE.com");
+        assert_eq!(registry.local_version(), 2);
         assert!(registry.get("example.com").is_none());
+        assert!(registry.is_empty());
+    }
+
+    #[test]
+    fn peer_challenges_are_isolated_from_local_snapshot_and_version() {
+        let registry = AlpnChallengeRegistry::default();
+        let peer_cert = AlpnChallengeCertificate {
+            cert_pem: "peer-cert".into(),
+            key_pem: "peer-key".into(),
+        };
+        let local_cert = AlpnChallengeCertificate {
+            cert_pem: "local-cert".into(),
+            key_pem: "local-key".into(),
+        };
+
+        let mut peer_entries = HashMap::new();
+        peer_entries.insert("Peer.Example.COM".into(), peer_cert.clone());
+        registry.replace_peer_challenges("node-b", peer_entries);
+
+        assert_eq!(registry.local_version(), 0);
+        assert!(registry.local_snapshot().is_empty());
+        assert!(!registry.is_empty());
+        assert_eq!(registry.get("peer.example.com"), Some(peer_cert.clone()));
+
+        // Local entries take precedence over peer entries for the same domain.
+        registry.insert("peer.example.com", local_cert.clone());
+        assert_eq!(registry.local_version(), 1);
+        assert_eq!(registry.get("peer.example.com"), Some(local_cert));
+        assert_eq!(registry.local_snapshot().len(), 1);
+
+        // Removing the local entry falls back to the peer entry.
+        registry.remove("peer.example.com");
+        assert_eq!(registry.local_version(), 2);
+        assert_eq!(registry.get("peer.example.com"), Some(peer_cert));
+
+        // Removing the peer clears it cleanly.
+        registry.remove_peer("node-b");
+        assert!(registry.get("peer.example.com").is_none());
+        assert!(registry.is_empty());
+
+        // Serde roundtrip for certificate.
+        let orig = AlpnChallengeCertificate {
+            cert_pem: "c".into(),
+            key_pem: "k".into(),
+        };
+        let json = serde_json::to_string(&orig).unwrap();
+        let back: AlpnChallengeCertificate = serde_json::from_str(&json).unwrap();
+        assert_eq!(back, orig);
     }
 
     #[test]
