@@ -1,0 +1,112 @@
+//! Compact, size-bounded encoding for Chitchat gossip key-value payloads.
+
+use serde::{Deserialize, Serialize};
+
+/// Default per-key payload budget so gossip datagrams stay well under UDP MTU limits.
+pub const MAX_KV_PAYLOAD_BYTES: usize = 4096;
+
+/// JSON payload for `alpn:<domain>` gossip keys.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct AlpnPayload {
+    pub cert_pem: String,
+    pub key_pem: String,
+}
+
+/// Encodes `(key, count)` pairs into a compact JSON array sorted descending by count,
+/// truncating entries so the resulting string does not exceed `max_bytes`
+/// (returning `"[]"` if even a single entry exceeds `max_bytes`).
+pub fn encode_counts(counts: &[(String, u32)], max_bytes: usize) -> String {
+    if counts.is_empty() {
+        return "[]".to_string();
+    }
+
+    let mut sorted: Vec<(&str, u32)> = counts.iter().map(|(k, v)| (k.as_str(), *v)).collect();
+    sorted.sort_unstable_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(b.0)));
+
+    let mut out = String::with_capacity(max_bytes.min(512));
+    out.push('[');
+    let mut first = true;
+
+    for (key, count) in sorted {
+        let entry = match serde_json::to_string(&(key, count)) {
+            Ok(s) => s,
+            Err(_) => continue,
+        };
+        let extra_len = entry.len() + usize::from(!first);
+        // Reserve 1 byte for closing ']'.
+        if out.len() + extra_len + 1 > max_bytes {
+            break;
+        }
+        if !first {
+            out.push(',');
+        }
+        out.push_str(&entry);
+        first = false;
+    }
+
+    out.push(']');
+    out
+}
+
+/// Decodes a payload produced by [`encode_counts`].
+pub fn decode_counts(payload: &str) -> Result<Vec<(String, u32)>, serde_json::Error> {
+    serde_json::from_str(payload)
+}
+
+/// Encodes an ALPN challenge certificate pair to JSON.
+pub fn encode_alpn(cert_pem: &str, key_pem: &str) -> Result<String, serde_json::Error> {
+    serde_json::to_string(&AlpnPayload {
+        cert_pem: cert_pem.to_string(),
+        key_pem: key_pem.to_string(),
+    })
+}
+
+/// Decodes an ALPN challenge certificate pair from JSON.
+pub fn decode_alpn(payload: &str) -> Result<AlpnPayload, serde_json::Error> {
+    serde_json::from_str(payload)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn counts_roundtrip_and_special_chars() {
+        let input = vec![
+            ("127.0.0.1".to_string(), 3),
+            ("hdr:a\tb\n\"c\"".to_string(), 10),
+        ];
+        let encoded = encode_counts(&input, MAX_KV_PAYLOAD_BYTES);
+        let decoded = decode_counts(&encoded).unwrap();
+        // Sorted descending by count.
+        assert_eq!(decoded[0], ("hdr:a\tb\n\"c\"".to_string(), 10));
+        assert_eq!(decoded[1], ("127.0.0.1".to_string(), 3));
+    }
+
+    #[test]
+    fn counts_truncates_keeping_hottest_within_budget() {
+        let input: Vec<(String, u32)> = (0..500)
+            .map(|i| (format!("client-key-{i:04}"), i))
+            .collect();
+        let encoded = encode_counts(&input, 256);
+        assert!(encoded.len() <= 256, "len={} > 256", encoded.len());
+        let decoded = decode_counts(&encoded).unwrap();
+        assert!(!decoded.is_empty());
+        assert_eq!(decoded[0].1, 499);
+        assert!(decoded.windows(2).all(|w| w[0].1 >= w[1].1));
+    }
+
+    #[test]
+    fn counts_empty() {
+        assert_eq!(encode_counts(&[], 128), "[]");
+        assert!(decode_counts("[]").unwrap().is_empty());
+    }
+
+    #[test]
+    fn alpn_roundtrip() {
+        let s = encode_alpn("CERT", "KEY").unwrap();
+        let p = decode_alpn(&s).unwrap();
+        assert_eq!(p.cert_pem, "CERT");
+        assert_eq!(p.key_pem, "KEY");
+    }
+}
