@@ -24,7 +24,8 @@ pub use metrics::{
     merge_recent,
 };
 pub use plugins::{
-    MAX_COMPRESSION_LEVEL, RateLimitBucketExport, purge_cache, validate_wasm, wat_to_wasm,
+    Action, Effects, MAX_COMPRESSION_LEVEL, PluginSet, RateLimitBucketExport, ReqInput, ShortResp,
+    purge_cache, validate_wasm, wat_to_wasm,
 };
 pub use proxy::{Ctx, RaahiProxy, alt_svc_header_for_addr};
 pub use runtime::{BackendRt, ConfigHandle, RuntimeConfig, ServiceRuntime};

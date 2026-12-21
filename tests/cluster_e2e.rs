@@ -1,0 +1,1182 @@
+//! End-to-end multi-node clustering integration tests wiring all real crates together:
+//! `raahi-core`, `raahi-store`, `raahi-proxy` (`pingora-limits`), `raahi-cluster` (Chitchat UDP +
+//! SnapshotSyncService + PeerClient), `raahi-api` (`build_router`), `raahi-acme`, `raahi-discovery`,
+//! and the concrete bridges from `src/cluster_bridges.rs`.
+
+#[path = "../src/cluster_bridges.rs"]
+mod cluster_bridges;
+
+use std::net::{SocketAddr, UdpSocket};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, RwLock};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use cluster_bridges::{
+    ApiLoginFailureBridge, CoreAlpnBridge, ProxyCachePurgeBridge, ProxyRateLimitBridge,
+    WorkerSnapshotApplier,
+};
+use http::HeaderMap;
+use pingora::tls::{CertificateDer, ClientConfig, RootCertStore, ServerName, TlsConnector};
+use raahi_acme::AcmeHandle;
+use raahi_api::{AppState, AuthState, build_router};
+use raahi_cluster::{
+    CLUSTER_SECRET_HEADER, CachePurgeBridge, ClusterBridges, ClusterConfig, ClusterHandle,
+    ClusterRole, ClusterService, PeerClient, SnapshotSyncService,
+};
+use raahi_core::{
+    AlpnChallengeCertificate, AlpnChallengeRegistry, ClusterSnapshot, Plugin, PluginScope,
+    PluginType, ProxyConfig,
+};
+use raahi_discovery::DiscoveryService;
+use raahi_proxy::{
+    Action, CertHandle, CertStore, ConfigHandle, Effects, Metrics, MetricsSnapshot, ReqInput,
+    RequestRecord, config_handle, install_crypto_provider, sni_tls_settings,
+};
+use raahi_store::Store;
+use rcgen::{CertificateParams, KeyPair};
+use rustls_pki_types::pem::PemObject;
+use serde_json::{Value, json};
+use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::{broadcast, watch};
+use tokio::task::JoinHandle;
+
+fn free_udp_addr() -> SocketAddr {
+    let sock = UdpSocket::bind("127.0.0.1:0").expect("bind ephemeral UDP port");
+    let addr = sock.local_addr().expect("udp local_addr");
+    drop(sock);
+    addr
+}
+
+async fn wait_until<F, Fut>(timeout: Duration, desc: &str, mut cond: F)
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = bool>,
+{
+    let deadline = tokio::time::Instant::now() + timeout;
+    loop {
+        if cond().await {
+            return;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out after {timeout:?} waiting for: {desc}"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+struct RunningCluster {
+    shutdown: watch::Sender<bool>,
+    task: JoinHandle<()>,
+    handle: ClusterHandle,
+}
+
+impl RunningCluster {
+    fn start(cfg: ClusterConfig, bridges: ClusterBridges) -> Self {
+        let (svc, handle) = ClusterService::new(cfg, bridges);
+        let (shutdown, rx) = watch::channel(false);
+        let task = tokio::spawn(async move {
+            let _ = svc.run(rx).await;
+        });
+        Self {
+            shutdown,
+            task,
+            handle,
+        }
+    }
+
+    async fn stop(self) {
+        let _ = self.shutdown.send(true);
+        let _ = self.task.await;
+    }
+}
+
+struct RunningApi {
+    url: String,
+    shutdown: watch::Sender<bool>,
+    task: JoinHandle<()>,
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn spawn_api(
+    db_url: String,
+    cluster: ClusterHandle,
+    cluster_secret: Option<String>,
+    primary_url: Option<String>,
+    config: ConfigHandle,
+    cert_handle: CertHandle,
+    metrics: Arc<Metrics>,
+    auth_slot: Arc<RwLock<Option<Arc<AuthState>>>>,
+) -> RunningApi {
+    let store = Store::connect(&db_url).await.expect("connect sqlite");
+    if cluster.role() != ClusterRole::Worker {
+        let snap = store.build_snapshot().await.expect("initial snapshot");
+        config.store(snap);
+    }
+    let (_, discovery_handle, publisher, discovery_registry) =
+        DiscoveryService::new(db_url, store.clone(), config.clone());
+    if cluster.role() != ClusterRole::Worker {
+        publisher.publish().await.expect("initial publish");
+        cluster.set_config_version(config.load().data.version);
+    }
+    let auth = Arc::new(AuthState::with_cluster_secret(
+        store.get_admin_token_hash().await.ok().flatten(),
+        store.count_users().await.unwrap_or(0) > 0,
+        store.get_sso_config().await.ok().flatten(),
+        cluster_secret.as_deref(),
+    ));
+    if let Ok(mut slot) = auth_slot.write() {
+        *slot = Some(auth.clone());
+    }
+    let (cluster_events_tx, _) = broadcast::channel(64);
+    let state = AppState {
+        store,
+        config,
+        metrics,
+        cert_handle,
+        acme_handle: AcmeHandle::default(),
+        discovery_handle,
+        discovery_registry,
+        publisher,
+        ui_dir: None,
+        auth,
+        cluster,
+        peer_client: PeerClient::default_with_secret(cluster_secret.clone()),
+        cluster_secret,
+        primary_url,
+        cert_version: Arc::new(AtomicU64::new(0)),
+        cluster_events_tx,
+    };
+    let app = build_router(state);
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind api");
+    let addr = listener.local_addr().expect("api addr");
+    let (shutdown, mut rx) = watch::channel(false);
+    let task = tokio::spawn(async move {
+        let _ = axum::serve(listener, app)
+            .with_graceful_shutdown(async move {
+                let _ = rx.changed().await;
+            })
+            .await;
+    });
+    RunningApi {
+        url: format!("http://{addr}"),
+        shutdown,
+        task,
+    }
+}
+
+impl RunningApi {
+    async fn stop(self) {
+        let _ = self.shutdown.send(true);
+        let _ = self.task.await;
+    }
+}
+
+fn rate_limit_config(limit: u32, window_secs: u64) -> ProxyConfig {
+    ProxyConfig {
+        version: 1,
+        plugins: vec![Plugin {
+            id: 101,
+            plugin_type: PluginType::RateLimit,
+            scope: PluginScope::Global,
+            service_id: None,
+            route_id: None,
+            config: json!({
+                "limit": limit,
+                "window_secs": window_secs,
+                "key": "ip",
+                "headers": true
+            }),
+            enabled: true,
+            ordering: 0,
+        }],
+        ..Default::default()
+    }
+}
+
+fn run_rate_limit(cfg: &ConfigHandle, ip: &str) -> (Action, Effects) {
+    let rt = cfg.load();
+    let plugin = rt.data.plugins.iter().find(|p| p.id == 101).expect("rl plugin");
+    let headers = HeaderMap::new();
+    let inp = ReqInput {
+        method: "GET",
+        path: "/",
+        query: None,
+        host: "example.test",
+        is_tls: false,
+        client_ip: Some(ip),
+        headers: &headers,
+        route_id: 1,
+        service_id: 1,
+        config_generation: rt.generation,
+    };
+    let mut fx = Effects::default();
+    let action = rt.plugins.run_request(plugin, &inp, &rt.data, &mut fx);
+    (action, fx)
+}
+
+async fn wait_for_live_peers(a: &ClusterHandle, b: &ClusterHandle, timeout: Duration) {
+    wait_until(timeout, "both peers live in Chitchat", || async {
+        let pa = a.peers().await;
+        let pb = b.peers().await;
+        pa.iter().any(|p| p.node_id == b.node_id() && p.live)
+            && pb.iter().any(|p| p.node_id == a.node_id() && p.live)
+    })
+    .await;
+}
+
+// ============================================================================
+// Test 1: Distributed pingora-limits + Chitchat rate limiting
+// ============================================================================
+#[tokio::test]
+async fn test_distributed_rate_limiting_via_chitchat() {
+    // Use a 1-hour window and avoid sitting right on the boundary so all requests
+    // land cleanly inside the same epoch with deterministic effective counts.
+    let window_secs = 3600u64;
+    let rem = window_secs
+        - (SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs()
+            % window_secs);
+    if rem <= 5 {
+        tokio::time::sleep(Duration::from_secs(rem + 1)).await;
+    }
+
+    let cfg_a = config_handle(rate_limit_config(6, window_secs));
+    let cfg_b = config_handle(rate_limit_config(6, window_secs));
+
+    let addr_a = free_udp_addr();
+    let addr_b = free_udp_addr();
+    let secret = "e2e-rl-secret".to_string();
+
+    let node_a = RunningCluster::start(
+        ClusterConfig {
+            role: ClusterRole::Standalone,
+            node_id: "rl-node-a".into(),
+            cluster_id: "e2e-rl".into(),
+            gossip_addr: Some(addr_a),
+            seeds: vec![addr_b.to_string()],
+            secret: Some(secret.clone()),
+            gossip_interval: Duration::from_millis(50),
+            ..Default::default()
+        },
+        ClusterBridges::default().with_rate_limit(Arc::new(ProxyRateLimitBridge(cfg_a.clone()))),
+    );
+    let node_b = RunningCluster::start(
+        ClusterConfig {
+            role: ClusterRole::Standalone,
+            node_id: "rl-node-b".into(),
+            cluster_id: "e2e-rl".into(),
+            gossip_addr: Some(addr_b),
+            seeds: vec![addr_a.to_string()],
+            secret: Some(secret),
+            gossip_interval: Duration::from_millis(50),
+            ..Default::default()
+        },
+        ClusterBridges::default().with_rate_limit(Arc::new(ProxyRateLimitBridge(cfg_b.clone()))),
+    );
+
+    wait_for_live_peers(&node_a.handle, &node_b.handle, Duration::from_secs(8)).await;
+
+    // Node A allows 4 requests from the client IP.
+    let client_ip = "203.0.113.10";
+    for expected_rem in [5, 4, 3, 2] {
+        let (action, fx) = run_rate_limit(&cfg_a, client_ip);
+        assert!(matches!(action, Action::Continue));
+        let rem = fx
+            .resp_add
+            .iter()
+            .find(|(k, _)| k == "ratelimit-remaining")
+            .map(|(_, v)| v.as_str());
+        assert_eq!(rem, Some(expected_rem.to_string().as_str()));
+    }
+
+    // Allow Chitchat gossip ticks to propagate Node A's count (4) to Node B.
+    tokio::time::sleep(Duration::from_millis(600)).await;
+
+    // Reload Node B with an unrelated config version bump and verify the live
+    // RateLimitState (including Node A's replicated count) is preserved.
+    let mut bumped = rate_limit_config(6, window_secs);
+    bumped.version = 2;
+    cfg_b.store(bumped);
+
+    // Node B should allow exactly 2 more requests (4 + 1 = 5 rem 1, 4 + 2 = 6 rem 0)...
+    for expected_rem in [1, 0] {
+        let (action, fx) = run_rate_limit(&cfg_b, client_ip);
+        assert!(matches!(action, Action::Continue));
+        let rem = fx
+            .resp_add
+            .iter()
+            .find(|(k, _)| k == "ratelimit-remaining")
+            .map(|(_, v)| v.as_str());
+        assert_eq!(rem, Some(expected_rem.to_string().as_str()));
+    }
+
+    // ...and reject the 3rd request on Node B with 429 + Retry-After + RateLimit-* headers.
+    let (action, _) = run_rate_limit(&cfg_b, client_ip);
+    match action {
+        Action::Respond(resp) => {
+            assert_eq!(resp.status, 429);
+            assert!(resp.headers.iter().any(|(k, _)| k == "retry-after"));
+            assert!(
+                resp.headers
+                    .iter()
+                    .any(|(k, v)| k == "ratelimit-limit" && v == "6")
+            );
+            assert!(
+                resp.headers
+                    .iter()
+                    .any(|(k, v)| k == "ratelimit-remaining" && v == "0")
+            );
+            assert!(resp.headers.iter().any(|(k, _)| k == "ratelimit-reset"));
+        }
+        Action::Continue => panic!("expected 429 on Node B's 3rd request"),
+    }
+
+    node_a.stop().await;
+    node_b.stop().await;
+}
+
+// ============================================================================
+// Test 2: Primary -> Worker snapshot sync, cert replication, disk cache & guard
+// ============================================================================
+#[tokio::test]
+async fn test_primary_worker_snapshot_sync_cert_replication_and_readonly_guard() {
+    install_crypto_provider();
+    let dir = tempfile::tempdir().unwrap();
+    let primary_db = format!("sqlite://{}", dir.path().join("primary.db").display());
+    let worker_db = format!("sqlite://{}", dir.path().join("worker.db").display());
+    let cache_path = dir.path().join("worker-snapshot.json");
+    let secret = "e2e-sync-secret".to_string();
+
+    let primary_gossip = free_udp_addr();
+    let worker_gossip = free_udp_addr();
+
+    let primary_cfg = config_handle(ProxyConfig::default());
+    let worker_cfg = config_handle(ProxyConfig::default());
+    let primary_certs = CertHandle::new(CertStore::from_certs(vec![], None));
+    let worker_certs = CertHandle::new(CertStore::from_certs(vec![], None));
+
+    let primary_cluster = RunningCluster::start(
+        ClusterConfig {
+            role: ClusterRole::Primary,
+            node_id: "primary-1".into(),
+            cluster_id: "e2e-sync".into(),
+            gossip_addr: Some(primary_gossip),
+            seeds: vec![],
+            secret: Some(secret.clone()),
+            gossip_interval: Duration::from_millis(50),
+            ..Default::default()
+        },
+        ClusterBridges::default().with_rate_limit(Arc::new(ProxyRateLimitBridge(
+            primary_cfg.clone(),
+        ))),
+    );
+    let worker_cluster = RunningCluster::start(
+        ClusterConfig {
+            role: ClusterRole::Worker,
+            node_id: "worker-1".into(),
+            cluster_id: "e2e-sync".into(),
+            gossip_addr: Some(worker_gossip),
+            seeds: vec![primary_gossip.to_string()],
+            secret: Some(secret.clone()),
+            gossip_interval: Duration::from_millis(50),
+            snapshot_cache_path: Some(cache_path.clone()),
+            ..Default::default()
+        },
+        ClusterBridges::default().with_rate_limit(Arc::new(ProxyRateLimitBridge(
+            worker_cfg.clone(),
+        ))),
+    );
+
+    let primary_api = spawn_api(
+        primary_db,
+        primary_cluster.handle.clone(),
+        Some(secret.clone()),
+        None,
+        primary_cfg,
+        primary_certs,
+        Arc::new(Metrics::new()),
+        Arc::new(RwLock::new(None)),
+    )
+    .await;
+
+    let worker_api = spawn_api(
+        worker_db,
+        worker_cluster.handle.clone(),
+        Some(secret.clone()),
+        Some(primary_api.url.clone()),
+        worker_cfg.clone(),
+        worker_certs.clone(),
+        Arc::new(Metrics::new()),
+        Arc::new(RwLock::new(None)),
+    )
+    .await;
+
+    let applier = Arc::new(WorkerSnapshotApplier {
+        config: worker_cfg.clone(),
+        cert_handle: worker_certs.clone(),
+    });
+    let sync_svc = SnapshotSyncService::new(
+        primary_api.url.clone(),
+        Some(secret.clone()),
+        Some(cache_path.clone()),
+        worker_cluster.handle.clone(),
+        applier,
+    );
+    let (sync_shutdown, sync_rx) = watch::channel(false);
+    let sync_task = tokio::spawn(async move {
+        sync_svc.run(sync_rx).await;
+    });
+
+    wait_for_live_peers(&primary_cluster.handle, &worker_cluster.handle, Duration::from_secs(8))
+        .await;
+
+    let client = reqwest::Client::new();
+
+    // Unauthenticated /internal/cluster/snapshot must fail with 401.
+    let unauth = client
+        .get(format!("{}/internal/cluster/snapshot", primary_api.url))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(unauth.status(), reqwest::StatusCode::UNAUTHORIZED);
+
+    // Create service, target, regex route, and TLS certificate on Primary via HTTP.
+    let svc: Value = client
+        .post(format!("{}/api/v1/services", primary_api.url))
+        .json(&json!({ "name": "backend-svc" }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let svc_id = svc["id"].as_i64().unwrap();
+
+    client
+        .post(format!("{}/api/v1/services/{svc_id}/targets", primary_api.url))
+        .json(&json!({ "host": "127.0.0.1", "port": 18080, "weight": 100 }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+
+    client
+        .post(format!("{}/api/v1/routes", primary_api.url))
+        .json(&json!({
+            "name": "worker-route",
+            "service_id": svc_id,
+            "hosts": ["worker-sync.example.test"],
+            "paths": ["~/api/v\\d+"],
+            "enabled": true
+        }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+
+    let key = KeyPair::generate().unwrap();
+    let cert = CertificateParams::new(vec!["worker-sync.example.test".into()])
+        .unwrap()
+        .self_signed(&key)
+        .unwrap();
+    let cert_pem = cert.pem();
+    let key_pem = key.serialize_pem();
+
+    client
+        .post(format!("{}/api/v1/certificates", primary_api.url))
+        .json(&json!({
+            "name": "sync-cert",
+            "sni": ["worker-sync.example.test"],
+            "cert_pem": cert_pem,
+            "key_pem": key_pem
+        }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+
+    // Wait for Worker's ConfigHandle and disk cache to reflect both the regex route and the cert.
+    wait_until(Duration::from_secs(10), "worker config + cert sync", || async {
+        let rt = worker_cfg.load();
+        let route_ok = rt
+            .data
+            .match_route("worker-sync.example.test", "/api/v2/items", "GET", &|_| None)
+            .is_some();
+        let cache_ok = std::fs::read(&cache_path)
+            .ok()
+            .and_then(|b| serde_json::from_slice::<ClusterSnapshot>(&b).ok())
+            .is_some_and(|s| s.certificates.len() == 1 && !s.certificates[0].key_pem.is_empty());
+        route_ok && cache_ok
+    })
+    .await;
+
+    // Prove the Worker's CertHandle actually serves a real TLS handshake using the
+    // replicated certificate (confirming `key_pem` survived serialization -> CertStore).
+    let acceptor = sni_tls_settings(worker_certs).build();
+    let tls_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let tls_addr = tls_listener.local_addr().unwrap();
+    let server_task = tokio::spawn(async move {
+        let (tcp, _) = tls_listener.accept().await.unwrap();
+        let stream = pingora::protocols::l4::stream::Stream::from(tcp);
+        acceptor.tls_handshake(stream).await.expect("worker TLS handshake");
+    });
+
+    let mut roots = RootCertStore::empty();
+    for der in CertificateDer::pem_slice_iter(cert_pem.as_bytes()) {
+        roots.add(der.unwrap()).unwrap();
+    }
+    let client_tls = ClientConfig::builder_with_provider(
+        pingora::tls::CryptoProvider::get_default().unwrap().clone(),
+    )
+    .with_safe_default_protocol_versions()
+    .unwrap()
+    .with_root_certificates(roots)
+    .with_no_client_auth();
+    let tcp = TcpStream::connect(tls_addr).await.unwrap();
+    let _tls = TlsConnector::from(Arc::new(client_tls))
+        .connect(
+            ServerName::try_from("worker-sync.example.test").unwrap(),
+            tcp,
+        )
+        .await
+        .expect("client verified replicated cert on worker");
+    server_task.await.unwrap();
+
+    // Verify Worker disk cache contains the service, route, and certificate private key.
+    let cached_bytes = std::fs::read(&cache_path).expect("read disk cache");
+    let cached: ClusterSnapshot = serde_json::from_slice(&cached_bytes).expect("decode cache");
+    assert_eq!(cached.config.services.len(), 1);
+    assert_eq!(cached.config.routes.len(), 1);
+    assert_eq!(cached.certificates.len(), 1);
+    assert_eq!(cached.certificates[0].key_pem, key_pem);
+
+    // Verify Worker's read-only guard returns 409 Conflict with `primary_url`.
+    let write_resp = client
+        .post(format!("{}/api/v1/services", worker_api.url))
+        .json(&json!({ "name": "should-fail" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(write_resp.status(), reqwest::StatusCode::CONFLICT);
+    let body: Value = write_resp.json().await.unwrap();
+    assert_eq!(body["primary_url"], primary_api.url);
+
+    // Also verify a Worker without --gossip-addr still enforces the read-only guard.
+    let (_, no_gossip_worker_handle) = ClusterService::new(
+        ClusterConfig {
+            role: ClusterRole::Worker,
+            node_id: "worker-no-gossip".into(),
+            gossip_addr: None,
+            primary_url: Some(primary_api.url.clone()),
+            ..Default::default()
+        },
+        ClusterBridges::default(),
+    );
+    assert!(!no_gossip_worker_handle.is_enabled());
+    assert_eq!(no_gossip_worker_handle.role(), ClusterRole::Worker);
+    let no_gossip_api = spawn_api(
+        format!("sqlite://{}", dir.path().join("worker2.db").display()),
+        no_gossip_worker_handle,
+        None,
+        Some(primary_api.url.clone()),
+        config_handle(ProxyConfig::default()),
+        CertHandle::new(CertStore::from_certs(vec![], None)),
+        Arc::new(Metrics::new()),
+        Arc::new(RwLock::new(None)),
+    )
+    .await;
+    let resp2 = client
+        .post(format!("{}/api/v1/services", no_gossip_api.url))
+        .json(&json!({ "name": "blocked-too" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp2.status(), reqwest::StatusCode::CONFLICT);
+
+    no_gossip_api.stop().await;
+    let _ = sync_shutdown.send(true);
+    let _ = sync_task.await;
+    worker_api.stop().await;
+    primary_api.stop().await;
+    worker_cluster.stop().await;
+    primary_cluster.stop().await;
+}
+
+// ============================================================================
+// Test 3: ACME TLS-ALPN-01 challenge & cache purge gossip
+// ============================================================================
+struct CountingCachePurgeBridge {
+    calls: Arc<AtomicUsize>,
+    inner: ProxyCachePurgeBridge,
+}
+
+impl CachePurgeBridge for CountingCachePurgeBridge {
+    fn purge_local(&self) -> usize {
+        self.calls.fetch_add(1, Ordering::AcqRel);
+        self.inner.purge_local()
+    }
+}
+
+#[tokio::test]
+async fn test_alpn_challenge_and_cache_purge_gossip() {
+    let dir = tempfile::tempdir().unwrap();
+    let db_a = format!("sqlite://{}", dir.path().join("a.db").display());
+
+    let alpn_a = AlpnChallengeRegistry::default();
+    let alpn_b = AlpnChallengeRegistry::default();
+    let purge_calls_b = Arc::new(AtomicUsize::new(0));
+
+    let addr_a = free_udp_addr();
+    let addr_b = free_udp_addr();
+    let secret = "e2e-alpn-secret".to_string();
+
+    let node_a = RunningCluster::start(
+        ClusterConfig {
+            role: ClusterRole::Primary,
+            node_id: "alpn-a".into(),
+            cluster_id: "e2e-alpn".into(),
+            gossip_addr: Some(addr_a),
+            seeds: vec![addr_b.to_string()],
+            secret: Some(secret.clone()),
+            gossip_interval: Duration::from_millis(50),
+            ..Default::default()
+        },
+        ClusterBridges::default()
+            .with_alpn(Arc::new(CoreAlpnBridge(alpn_a.clone())))
+            .with_cache_purge(Arc::new(ProxyCachePurgeBridge)),
+    );
+    let node_b = RunningCluster::start(
+        ClusterConfig {
+            role: ClusterRole::Worker,
+            node_id: "alpn-b".into(),
+            cluster_id: "e2e-alpn".into(),
+            gossip_addr: Some(addr_b),
+            seeds: vec![addr_a.to_string()],
+            secret: Some(secret.clone()),
+            gossip_interval: Duration::from_millis(50),
+            ..Default::default()
+        },
+        ClusterBridges::default()
+            .with_alpn(Arc::new(CoreAlpnBridge(alpn_b.clone())))
+            .with_cache_purge(Arc::new(CountingCachePurgeBridge {
+                calls: purge_calls_b.clone(),
+                inner: ProxyCachePurgeBridge,
+            })),
+    );
+
+    let api_a = spawn_api(
+        db_a,
+        node_a.handle.clone(),
+        Some(secret),
+        None,
+        config_handle(ProxyConfig::default()),
+        CertHandle::new(CertStore::from_certs(vec![], None)),
+        Arc::new(Metrics::new()),
+        Arc::new(RwLock::new(None)),
+    )
+    .await;
+
+    wait_for_live_peers(&node_a.handle, &node_b.handle, Duration::from_secs(8)).await;
+
+    // Insert ALPN challenge on Node A -> verify Node B serves it via Chitchat.
+    let challenge = AlpnChallengeCertificate {
+        cert_pem: "-----BEGIN CERTIFICATE-----\nALPN-CERT\n-----END CERTIFICATE-----\n".into(),
+        key_pem: "-----BEGIN PRIVATE KEY-----\nALPN-KEY\n-----END PRIVATE KEY-----\n".into(),
+    };
+    alpn_a.insert("Acme-Test.Example.COM", challenge.clone());
+
+    wait_until(Duration::from_secs(8), "ALPN challenge replicated to B", || async {
+        alpn_b.get("acme-test.example.com") == Some(challenge.clone())
+    })
+    .await;
+
+    // Remove ALPN challenge on Node A -> verify removed on Node B.
+    alpn_a.remove("acme-test.example.com");
+    wait_until(Duration::from_secs(8), "ALPN challenge removed on B", || async {
+        alpn_b.get("acme-test.example.com").is_none()
+    })
+    .await;
+
+    // Trigger cache purge via Node A's real HTTP API -> verify Node B's purge fires.
+    let resp = reqwest::Client::new()
+        .post(format!("{}/api/v1/cache/purge", api_a.url))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), reqwest::StatusCode::OK);
+    let body: Value = resp.json().await.unwrap();
+    assert_eq!(body["broadcast"], true);
+
+    wait_until(Duration::from_secs(8), "cache purge broadcast reached B", || async {
+        purge_calls_b.load(Ordering::Acquire) >= 1
+    })
+    .await;
+
+    api_a.stop().await;
+    node_a.stop().await;
+    node_b.stop().await;
+}
+
+// ============================================================================
+// Test 4: Cluster-wide metrics & requests scatter-gather
+// ============================================================================
+fn rec(
+    ts_ms: u64,
+    status: u16,
+    latency_ms: f64,
+    route_id: Option<i64>,
+    consumer: Option<&str>,
+) -> RequestRecord {
+    RequestRecord {
+        ts_ms,
+        method: "GET".into(),
+        host: "metrics.example.test".into(),
+        path: "/item".into(),
+        status,
+        latency_ms,
+        route_id,
+        service_id: Some(1),
+        upstream: Some("127.0.0.1:8080".into()),
+        consumer: consumer.map(str::to_string),
+    }
+}
+
+#[tokio::test]
+async fn test_cluster_metrics_and_requests_scatter_gather() {
+    let dir = tempfile::tempdir().unwrap();
+    let primary_db = format!("sqlite://{}", dir.path().join("p.db").display());
+    let worker_db = format!("sqlite://{}", dir.path().join("w.db").display());
+    let secret = "e2e-metrics-secret".to_string();
+
+    let primary_gossip = free_udp_addr();
+    let worker_gossip = free_udp_addr();
+    let primary_metrics = Arc::new(Metrics::new());
+    let worker_metrics = Arc::new(Metrics::new());
+
+    // Bind listeners first via spawn_api with standalone handles, no — create ClusterHandle
+    // after knowing API port? Even simpler: bind TcpListeners first, pass actual URL into
+    // ClusterConfig, then serve Axum on those listeners!
+    let primary_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let primary_admin_url = format!("http://{}", primary_listener.local_addr().unwrap());
+    let worker_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let worker_admin_url = format!("http://{}", worker_listener.local_addr().unwrap());
+
+    let primary_cluster = RunningCluster::start(
+        ClusterConfig {
+            role: ClusterRole::Primary,
+            node_id: "metrics-primary".into(),
+            cluster_id: "e2e-metrics".into(),
+            gossip_addr: Some(primary_gossip),
+            seeds: vec![worker_gossip.to_string()],
+            secret: Some(secret.clone()),
+            peer_admin_url: Some(primary_admin_url.clone()),
+            gossip_interval: Duration::from_millis(50),
+            ..Default::default()
+        },
+        ClusterBridges::default(),
+    );
+    let worker_cluster = RunningCluster::start(
+        ClusterConfig {
+            role: ClusterRole::Worker,
+            node_id: "metrics-worker".into(),
+            cluster_id: "e2e-metrics".into(),
+            gossip_addr: Some(worker_gossip),
+            seeds: vec![primary_gossip.to_string()],
+            secret: Some(secret.clone()),
+            peer_admin_url: Some(worker_admin_url.clone()),
+            gossip_interval: Duration::from_millis(50),
+            ..Default::default()
+        },
+        ClusterBridges::default(),
+    );
+
+    let build_and_serve = |db: String,
+                           cluster: ClusterHandle,
+                           secret: String,
+                           primary_url: Option<String>,
+                           metrics: Arc<Metrics>,
+                           listener: TcpListener| async move {
+        let store = Store::connect(&db).await.unwrap();
+        let config = config_handle(ProxyConfig::default());
+        let (_, discovery_handle, publisher, discovery_registry) =
+            DiscoveryService::new(db, store.clone(), config.clone());
+        let (tx, _) = broadcast::channel(16);
+        let state = AppState {
+            store,
+            config,
+            metrics,
+            cert_handle: CertHandle::new(CertStore::from_certs(vec![], None)),
+            acme_handle: AcmeHandle::default(),
+            discovery_handle,
+            discovery_registry,
+            publisher,
+            ui_dir: None,
+            auth: Arc::new(AuthState::with_cluster_secret(
+                None,
+                false,
+                None,
+                Some(secret.as_str()),
+            )),
+            cluster,
+            peer_client: PeerClient::new(Some(secret.clone()), Duration::from_secs(2)),
+            cluster_secret: Some(secret),
+            primary_url,
+            cert_version: Arc::new(AtomicU64::new(0)),
+            cluster_events_tx: tx,
+        };
+        let app = build_router(state);
+        let (shutdown, mut rx) = watch::channel(false);
+        let task = tokio::spawn(async move {
+            let _ = axum::serve(listener, app)
+                .with_graceful_shutdown(async move {
+                    let _ = rx.changed().await;
+                })
+                .await;
+        });
+        (shutdown, task)
+    };
+
+    let (p_shut, p_task) = build_and_serve(
+        primary_db,
+        primary_cluster.handle.clone(),
+        secret.clone(),
+        None,
+        primary_metrics.clone(),
+        primary_listener,
+    )
+    .await;
+    let (w_shut, w_task) = build_and_serve(
+        worker_db,
+        worker_cluster.handle.clone(),
+        secret.clone(),
+        Some(primary_admin_url.clone()),
+        worker_metrics.clone(),
+        worker_listener,
+    )
+    .await;
+
+    wait_until(Duration::from_secs(8), "peers advertise admin_url", || async {
+        let p_urls = primary_cluster.handle.peer_admin_urls().await;
+        let w_urls = worker_cluster.handle.peer_admin_urls().await;
+        p_urls == vec![worker_admin_url.clone()] && w_urls == vec![primary_admin_url.clone()]
+    })
+    .await;
+
+    // Record known traffic on Primary (22 total) and Worker (13 total).
+    for i in 0..20 {
+        primary_metrics.record(rec(1000 + i, 200, 10.0, Some(1), Some("alice")));
+    }
+    for i in 0..2 {
+        primary_metrics.record(rec(2000 + i, 500, 200.0, Some(2), Some("bob")));
+    }
+    for i in 0..10 {
+        worker_metrics.record(rec(1500 + i, 200, 20.0, Some(1), Some("alice")));
+    }
+    for i in 0..3 {
+        worker_metrics.record(rec(2500 + i, 404, 5.0, None, None));
+    }
+
+    let client = reqwest::Client::new();
+
+    // Local-only query on Primary.
+    let local: MetricsSnapshot = client
+        .get(format!("{primary_admin_url}/api/v1/metrics?local=true"))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(local.total, 22);
+    assert_eq!(local.class_2xx, 20);
+    assert_eq!(local.class_4xx, 0);
+    assert_eq!(local.class_5xx, 2);
+
+    // Merged cluster-wide metrics from Primary.
+    let merged: MetricsSnapshot = client
+        .get(format!("{primary_admin_url}/api/v1/metrics"))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(merged.total, 35);
+    assert_eq!(merged.class_2xx, 30);
+    assert_eq!(merged.class_4xx, 3);
+    assert_eq!(merged.class_5xx, 2);
+    assert_eq!(merged.no_route, 3);
+    let expected_sum_us = (20 * 10 + 2 * 200 + 10 * 20 + 3 * 5) * 1000;
+    assert_eq!(merged.latency_sum_us, expected_sum_us);
+    let expected_avg = expected_sum_us as f64 / 1000.0 / 35.0;
+    assert!((merged.avg_latency_ms - expected_avg).abs() < 1e-6);
+    assert!(merged.p50_latency_ms > 0.0);
+    assert!(merged.p50_latency_ms <= merged.p95_latency_ms);
+    assert!(merged.p95_latency_ms <= merged.p99_latency_ms);
+    assert_eq!(merged.top_routes[0].route_id, 1);
+    assert_eq!(merged.top_routes[0].count, 30);
+    assert_eq!(merged.top_routes[1].route_id, 2);
+    assert_eq!(merged.top_routes[1].errors, 2);
+    assert_eq!(merged.top_consumers[0].consumer, "alice");
+    assert_eq!(merged.top_consumers[0].count, 30);
+    assert_eq!(merged.top_consumers[1].consumer, "bob");
+    assert_eq!(merged.top_consumers[1].count, 2);
+
+    // Merged recent requests ordered newest-first across both nodes.
+    let recent: Vec<RequestRecord> = client
+        .get(format!("{primary_admin_url}/api/v1/requests?limit=5"))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let ts: Vec<u64> = recent.iter().map(|r| r.ts_ms).collect();
+    assert_eq!(ts, vec![2502, 2501, 2500, 2001, 2000]);
+
+    // Internal endpoint enforces secret auth.
+    let unauth = client
+        .get(format!("{worker_admin_url}/internal/cluster/metrics"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(unauth.status(), reqwest::StatusCode::UNAUTHORIZED);
+    let auth_ok = client
+        .get(format!("{worker_admin_url}/internal/cluster/metrics"))
+        .header(CLUSTER_SECRET_HEADER, &secret)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(auth_ok.status(), reqwest::StatusCode::OK);
+
+    // Cluster status shows both live peers.
+    let status: Value = client
+        .get(format!("{primary_admin_url}/api/v1/cluster/status"))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(status["role"], "primary");
+    assert_eq!(status["enabled"], true);
+    let peers = status["peers"].as_array().unwrap();
+    assert_eq!(peers.len(), 2);
+    assert!(peers.iter().all(|p| p["live"] == true));
+
+    let _ = p_shut.send(true);
+    let _ = w_shut.send(true);
+    let _ = p_task.await;
+    let _ = w_task.await;
+    primary_cluster.stop().await;
+    worker_cluster.stop().await;
+}
+
+// ============================================================================
+// Test 5: Cross-node login-failure throttling & clear propagation via Chitchat
+// ============================================================================
+#[tokio::test]
+async fn test_cross_node_login_failure_throttling_and_clear_via_chitchat() {
+    // Avoid sitting right on the 15-minute epoch boundary.
+    let window_secs = 15 * 60u64;
+    let rem = window_secs
+        - (SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs()
+            % window_secs);
+    if rem <= 5 {
+        tokio::time::sleep(Duration::from_secs(rem + 1)).await;
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let db_a = format!("sqlite://{}", dir.path().join("a.db").display());
+    let db_b = format!("sqlite://{}", dir.path().join("b.db").display());
+    let secret = "e2e-lf-secret".to_string();
+
+    let auth_slot_a: Arc<RwLock<Option<Arc<AuthState>>>> = Arc::new(RwLock::new(None));
+    let auth_slot_b: Arc<RwLock<Option<Arc<AuthState>>>> = Arc::new(RwLock::new(None));
+
+    let addr_a = free_udp_addr();
+    let addr_b = free_udp_addr();
+
+    let node_a = RunningCluster::start(
+        ClusterConfig {
+            role: ClusterRole::Standalone,
+            node_id: "lf-node-a".into(),
+            cluster_id: "e2e-lf".into(),
+            gossip_addr: Some(addr_a),
+            seeds: vec![addr_b.to_string()],
+            secret: Some(secret.clone()),
+            gossip_interval: Duration::from_millis(50),
+            ..Default::default()
+        },
+        ClusterBridges::default().with_login_failures(Arc::new(ApiLoginFailureBridge(
+            auth_slot_a.clone(),
+        ))),
+    );
+    let node_b = RunningCluster::start(
+        ClusterConfig {
+            role: ClusterRole::Standalone,
+            node_id: "lf-node-b".into(),
+            cluster_id: "e2e-lf".into(),
+            gossip_addr: Some(addr_b),
+            seeds: vec![addr_a.to_string()],
+            secret: Some(secret.clone()),
+            gossip_interval: Duration::from_millis(50),
+            ..Default::default()
+        },
+        ClusterBridges::default().with_login_failures(Arc::new(ApiLoginFailureBridge(
+            auth_slot_b.clone(),
+        ))),
+    );
+
+    let api_a = spawn_api(
+        db_a,
+        node_a.handle.clone(),
+        Some(secret.clone()),
+        None,
+        config_handle(ProxyConfig::default()),
+        CertHandle::new(CertStore::from_certs(vec![], None)),
+        Arc::new(Metrics::new()),
+        auth_slot_a,
+    )
+    .await;
+    let api_b = spawn_api(
+        db_b,
+        node_b.handle.clone(),
+        Some(secret),
+        None,
+        config_handle(ProxyConfig::default()),
+        CertHandle::new(CertStore::from_certs(vec![], None)),
+        Arc::new(Metrics::new()),
+        auth_slot_b,
+    )
+    .await;
+
+    wait_for_live_peers(&node_a.handle, &node_b.handle, Duration::from_secs(8)).await;
+
+    let client = reqwest::Client::new();
+
+    // Create the same admin user on both nodes (open mode allows creating the first user).
+    for url in [&api_a.url, &api_b.url] {
+        let resp = client
+            .post(format!("{url}/api/v1/users"))
+            .json(&json!({
+                "email": "alice@example.com",
+                "name": "Alice",
+                "role": "admin",
+                "password": "correct-password-123"
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), reqwest::StatusCode::OK);
+    }
+
+    // Phase 1: Clear-propagation test (regression test for vanished `lf:<epoch>` deletion).
+    // Fail 5 times on Node A for IP_CLEAR, wait for sync to B, then succeed on A to clear A's
+    // last failure in the epoch. Verify B drops A's count and allows 6 more failures (not 429).
+    let ip_clear = "198.51.100.88";
+    for _ in 0..5 {
+        let r = client
+            .post(format!("{}/api/v1/auth/login", api_a.url))
+            .header("x-forwarded-for", ip_clear)
+            .json(&json!({ "email": "alice@example.com", "password": "wrong-password" }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), reqwest::StatusCode::UNAUTHORIZED);
+    }
+    tokio::time::sleep(Duration::from_millis(500)).await;
+
+    // Valid login on Node A clears ip_clear and deletes `lf:<epoch>` from Chitchat.
+    let ok = client
+        .post(format!("{}/api/v1/auth/login", api_a.url))
+        .header("x-forwarded-for", ip_clear)
+        .json(&json!({ "email": "alice@example.com", "password": "correct-password-123" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(ok.status(), reqwest::StatusCode::OK);
+    tokio::time::sleep(Duration::from_millis(500)).await;
+
+    // Node B must allow 6 failures for ip_clear (if A's 5 hadn't been cleared, #6 would 429).
+    for i in 0..6 {
+        let r = client
+            .post(format!("{}/api/v1/auth/login", api_b.url))
+            .header("x-forwarded-for", ip_clear)
+            .json(&json!({ "email": "alice@example.com", "password": "wrong-password" }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(
+            r.status(),
+            reqwest::StatusCode::UNAUTHORIZED,
+            "failure #{i} on B should not be throttled after A cleared"
+        );
+    }
+
+    // Phase 2: Combined cross-node threshold throttling (6 on A + 4 on B -> 5th on B is 429).
+    let ip_block = "198.51.100.77";
+    for _ in 0..6 {
+        let r = client
+            .post(format!("{}/api/v1/auth/login", api_a.url))
+            .header("x-forwarded-for", ip_block)
+            .json(&json!({ "email": "alice@example.com", "password": "wrong-password" }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), reqwest::StatusCode::UNAUTHORIZED);
+    }
+
+    // Wait for Node A's failure snapshot (6) to replicate to Node B.
+    tokio::time::sleep(Duration::from_millis(500)).await;
+
+    // First 4 failures on Node B bring combined count to 10 (still 401)...
+    for i in 0..4 {
+        let r = client
+            .post(format!("{}/api/v1/auth/login", api_b.url))
+            .header("x-forwarded-for", ip_block)
+            .json(&json!({ "email": "alice@example.com", "password": "wrong-password" }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(
+            r.status(),
+            reqwest::StatusCode::UNAUTHORIZED,
+            "failure #{i} on B before threshold"
+        );
+    }
+
+    // ...5th attempt on Node B hits combined threshold >= 10 and returns 429.
+    let blocked = client
+        .post(format!("{}/api/v1/auth/login", api_b.url))
+        .header("x-forwarded-for", ip_block)
+        .json(&json!({ "email": "alice@example.com", "password": "wrong-password" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(blocked.status(), reqwest::StatusCode::TOO_MANY_REQUESTS);
+
+    api_a.stop().await;
+    api_b.stop().await;
+    node_a.stop().await;
+    node_b.stop().await;
+}

@@ -2829,7 +2829,9 @@ name = "raahi"
 version = "0.7.0"
 dependencies = [
  "anyhow",
+ "axum",
  "clap",
+ "http",
  "mimalloc",
  "pingora",
  "raahi-acme",
@@ -2839,8 +2841,11 @@ dependencies = [
  "raahi-discovery",
  "raahi-proxy",
  "raahi-store",
+ "rcgen",
  "reqwest",
+ "rustls-pki-types",
  "serde_json",
+ "tempfile",
  "tokio",
  "tracing",
  "tracing-subscriber",

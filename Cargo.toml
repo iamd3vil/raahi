@@ -36,6 +36,13 @@ reqwest = { version = "0.12", default-features = false, features = ["json", "rus
 # (profiled 2026-08; __lll_lock_*_private futex contention across workers).
 mimalloc = "0.1"
 
+[dev-dependencies]
+axum = { workspace = true }
+http = "1"
+rcgen = { workspace = true }
+rustls-pki-types = "1"
+tempfile = "3"
+
 [workspace]
 members = ["crates/*"]
 

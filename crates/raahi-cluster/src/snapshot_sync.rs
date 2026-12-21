@@ -196,7 +196,7 @@ impl SnapshotSyncService {
                 }
                 _ = poll_tick.tick() => {
                     match self.pull_and_apply().await {
-                        Ok(v) => applied = (applied.0.max(v.0), applied.1.max(v.1)),
+                        Ok(v) => applied = v,
                         Err(err) => debug!(error = %err, "periodic snapshot poll failed"),
                     }
                 }

@@ -653,9 +653,25 @@ async fn sync_once(
             }
 
             // Drop cached version entries for keys that have been deleted/removed on this peer.
-            state
-                .peer_kv_versions
-                .retain(|(p, k), _| p != &peer_id || active_keys.contains(k));
+            // When an `lf:<epoch>` key vanishes (e.g. a successful login cleared the peer's
+            // last failure in that epoch), push an empty snapshot so stale counts are cleared.
+            let mut vanished_lf_epochs = Vec::new();
+            state.peer_kv_versions.retain(|(p, k), _| {
+                if p != &peer_id || active_keys.contains(k) {
+                    return true;
+                }
+                if let Some(epoch) = parse_lf_key(k) {
+                    vanished_lf_epochs.push(epoch);
+                }
+                false
+            });
+            for epoch in vanished_lf_epochs {
+                actions.push(PeerAction::ApplyLoginFailures {
+                    peer_id: peer_id.clone(),
+                    epoch,
+                    payload: "[]".to_string(),
+                });
+            }
 
             // ALPN entries (`alpn:<domain>`).
             let mut current_alpn_versions = BTreeMap::new();
