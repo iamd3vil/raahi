@@ -548,9 +548,8 @@ fn external_account_key(credentials: &AcmeEabCredentials) -> Result<ExternalAcco
 }
 
 async fn reload_certificates(store: &Store, handle: &CertHandle) -> Result<(), AcmeError> {
-    let certs = store.list_certificates().await?;
-    let settings = store.get_settings().await?;
-    handle.store(CertStore::from_certs(certs, settings.active_certificate_id));
+    let (db_cert_ver, certs, active_id) = store.read_certificates_snapshot().await?;
+    handle.store_versioned(CertStore::from_certs(certs, active_id), db_cert_ver);
     Ok(())
 }
 

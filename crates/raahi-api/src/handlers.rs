@@ -1796,6 +1796,7 @@ mod settings_tests {
             published_cfg_version: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             published_cert_version: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             published_auth_version: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            committed_sync: Arc::new(crate::CommittedSyncState::default()),
             snapshot_builds: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             snapshot_notify: Arc::new(tokio::sync::Notify::new()),
             snapshot_dirty: Arc::new(std::sync::atomic::AtomicBool::new(false)),

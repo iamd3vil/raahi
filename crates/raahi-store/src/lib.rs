@@ -52,6 +52,15 @@ pub struct Store {
     database_dir: Option<std::sync::Arc<std::path::PathBuf>>,
 }
 
+/// Result of [`Store::build_cluster_snapshot`]: the coherent snapshot plus the exact
+/// committed SQLite generations read in that same read transaction (R5-1, R7-2, R7-3).
+pub struct ClusterSnapshotBuild {
+    pub snapshot: ClusterSnapshot,
+    pub db_config_version: u64,
+    pub db_cert_version: u64,
+    pub db_auth_version: u64,
+}
+
 /// What an import did — counts of restored entities plus anything skipped and why.
 #[derive(Debug, Default, Serialize)]
 pub struct ImportReport {
@@ -685,16 +694,55 @@ impl Store {
         Ok(cfg)
     }
 
+    /// Return the current committed `(config_version, cert_version, auth_version)` from
+    /// SQLite in a single indexed lookup (R5-1, R7-2, R7-3).
+    pub async fn committed_versions(&self) -> Result<(u64, u64, u64), StoreError> {
+        use sqlx::Row;
+        let row = sqlx::query(
+            "SELECT config_version, cert_version, auth_version FROM settings WHERE id = 1",
+        )
+        .fetch_one(&self.pool)
+        .await?;
+        Ok((
+            row.get::<i64, _>("config_version").max(0) as u64,
+            row.get::<i64, _>("cert_version").max(0) as u64,
+            row.get::<i64, _>("auth_version").max(0) as u64,
+        ))
+    }
+
+    /// Read `(cert_version, certificates, active_certificate_id)` atomically in a single
+    /// SQLite read transaction for version-ordered TLS reloads across API and ACME (R7-3).
+    pub async fn read_certificates_snapshot(
+        &self,
+    ) -> Result<(u64, Vec<raahi_core::Certificate>, Option<raahi_core::Id>), StoreError> {
+        use sqlx::Row;
+        let mut tx = self.pool.begin().await?;
+        let settings_row =
+            sqlx::query("SELECT cert_version, active_certificate_id FROM settings WHERE id = 1")
+                .fetch_one(&mut *tx)
+                .await?;
+        let cert_ver = settings_row.get::<i64, _>("cert_version").max(0) as u64;
+        let active_id: Option<raahi_core::Id> = settings_row.get("active_certificate_id");
+        let certs = sqlx::query("SELECT * FROM certificates ORDER BY id")
+            .fetch_all(&mut *tx)
+            .await?
+            .iter()
+            .map(crate::rows::map_certificate)
+            .collect();
+        tx.commit().await?;
+        Ok((cert_ver, certs, active_id))
+    }
+
     /// Build a complete, transactionally coherent [`ClusterSnapshot`] (routing config,
     /// certificates, settings, admin token hash, users, SSO config, and active sessions)
-    /// from a single SQLite read transaction, together with the committed `auth_version`
-    /// read in that exact same transaction (R5-1, R5-2).
+    /// from a single SQLite read transaction, together with the committed
+    /// `(config_version, cert_version, auth_version)` read in that exact same transaction (R5-1, R7-2).
     pub async fn build_cluster_snapshot(
         &self,
         primary_incarnation: &str,
         config_version: u64,
         cert_version: u64,
-    ) -> Result<(ClusterSnapshot, u64), StoreError> {
+    ) -> Result<ClusterSnapshotBuild, StoreError> {
         use sqlx::Row;
 
         let mut tx = self.pool.begin().await?;
@@ -745,7 +793,9 @@ impl Store {
             .await?;
         let settings = crate::rows::map_settings(&settings_row);
         let admin_token_hash: Option<String> = settings_row.get("admin_token_hash");
-        let auth_version = settings_row.get::<i64, _>("auth_version").max(0) as u64;
+        let db_config_version = settings_row.get::<i64, _>("config_version").max(0) as u64;
+        let db_cert_version = settings_row.get::<i64, _>("cert_version").max(0) as u64;
+        let db_auth_version = settings_row.get::<i64, _>("auth_version").max(0) as u64;
         let sso: Option<SsoConfig> = settings_row
             .get::<Option<String>, _>("sso_config")
             .and_then(|s| serde_json::from_str(&s).ok());
@@ -836,9 +886,14 @@ impl Store {
             }
         }
 
+        let effective_cfg_version = config_version.max(db_config_version);
+        let effective_cert_version = cert_version
+            .saturating_add(db_cert_version)
+            .saturating_add(db_auth_version);
+
         let active_certificate_id = settings.active_certificate_id;
         let mut config = ProxyConfig {
-            version: config_version,
+            version: effective_cfg_version,
             routes,
             stream_routes,
             services,
@@ -856,8 +911,8 @@ impl Store {
 
         let mut snap = ClusterSnapshot {
             primary_incarnation: primary_incarnation.to_string(),
-            version: config_version,
-            cert_version: cert_version.saturating_add(auth_version),
+            version: effective_cfg_version,
+            cert_version: effective_cert_version,
             config_hash: String::new(),
             cert_hash: String::new(),
             config,
@@ -872,6 +927,11 @@ impl Store {
             }),
         };
         snap.compute_hashes();
-        Ok((snap, auth_version))
+        Ok(ClusterSnapshotBuild {
+            snapshot: snap,
+            db_config_version,
+            db_cert_version,
+            db_auth_version,
+        })
     }
 }

@@ -427,7 +427,7 @@ fn main() -> anyhow::Result<()> {
             // receiving an authoritative snapshot (from Primary or validated cache).
             return Ok::<_, anyhow::Error>((
                 ProxyConfig::default(),
-                CertStore::from_certs(vec![], None),
+                CertHandle::new(CertStore::from_certs(vec![], None)),
                 store,
             ));
         }
@@ -435,15 +435,16 @@ fn main() -> anyhow::Result<()> {
             seed(&store).await?;
         }
         let snapshot = store.build_snapshot().await?;
-        let certs = store.list_certificates().await?;
-        let cert_store = CertStore::from_certs(certs, snapshot.settings.active_certificate_id);
-        Ok::<_, anyhow::Error>((snapshot, cert_store, store))
+        let (db_cert_ver, certs, active_cert_id) = store.read_certificates_snapshot().await?;
+        let cert_handle = CertHandle::new(CertStore::from_certs(vec![], None));
+        cert_handle.store_versioned(CertStore::from_certs(certs, active_cert_id), db_cert_ver);
+        Ok::<_, anyhow::Error>((snapshot, cert_handle, store))
     })?;
 
     let config = config_handle(initial_snapshot);
     let metrics = Arc::new(Metrics::new());
-    let mut cert_count = initial_cert_store.len();
-    let cert_handle = CertHandle::new(initial_cert_store);
+    let mut cert_count = initial_cert_store.load().len();
+    let cert_handle = initial_cert_store;
     let alpn_challenges = AlpnChallengeRegistry::default();
     let acme_handle = AcmeHandle::default();
     let (discovery, discovery_handle, publisher, discovery_registry) =

@@ -98,6 +98,16 @@ pub(crate) fn compute_readiness(s: &AppState) -> ReadinessReport {
     }
 }
 
+/// Tracks committed SQLite `config_version` and `cert_version` watermarks applied to
+/// Primary's live proxy/TLS state and published into `cluster_snapshot` so interrupted
+/// configuration or certificate mutations always recover automatically (R7-2, R7-3).
+#[derive(Default)]
+pub struct CommittedSyncState {
+    pub applied_db_cfg_version: AtomicU64,
+    pub published_db_cfg_version: AtomicU64,
+    pub published_db_cert_version: AtomicU64,
+}
+
 /// Shared state for all handlers. Cheap to clone.
 #[derive(Clone)]
 pub struct AppState {
@@ -136,6 +146,8 @@ pub struct AppState {
     /// Highest committed SQLite `settings.auth_version` successfully published into
     /// `cluster_snapshot` (eliminates pre-commit publication races, R5-1).
     pub published_auth_version: Arc<AtomicU64>,
+    /// Committed SQLite `config_version` / `cert_version` recovery watermarks (R7-2, R7-3).
+    pub committed_sync: Arc<CommittedSyncState>,
     /// Count of completed Primary snapshot builds (for observability and coalescing tests, R5-9).
     pub snapshot_builds: Arc<AtomicU64>,
     /// Wakes Primary's background publication watcher immediately on mutations (R4-1).
@@ -160,9 +172,9 @@ pub struct AppState {
 }
 
 /// Whether Primary's published `cluster_snapshot` is behind authoritative config,
-/// certificate, or committed SQLite `settings.auth_version` revisions, or previously
-/// failed to build (R3-3, R5-1). Returns `Err` if SQLite cannot be queried so callers
-/// fail closed (`503`) rather than serving stale `304` responses.
+/// certificate, or committed SQLite `(config_version, cert_version, auth_version)`
+/// revisions, or previously failed to build (R3-3, R5-1, R7-2). Returns `Err` if
+/// SQLite cannot be queried so callers fail closed (`503`) rather than serving stale `304`.
 pub async fn snapshot_needs_publish(state: &AppState) -> ApiResult<bool> {
     if state.cluster.role() != ClusterRole::Primary {
         return Ok(false);
@@ -175,16 +187,52 @@ pub async fn snapshot_needs_publish(state: &AppState) -> ApiResult<bool> {
     {
         return Ok(true);
     }
-    let db_auth_ver = state.store.auth_version().await?;
-    Ok(db_auth_ver > state.published_auth_version.load(Ordering::Acquire))
+    let (db_cfg, db_cert, db_auth) = state.store.committed_versions().await?;
+    Ok(db_cfg > state.committed_sync.published_db_cfg_version.load(Ordering::Acquire)
+        || db_cert > state.committed_sync.published_db_cert_version.load(Ordering::Acquire)
+        || db_auth > state.published_auth_version.load(Ordering::Acquire))
+}
+
+/// Reconcile Primary/Standalone live proxy config, live TLS certificate store,
+/// in-memory auth state, and (on Primary) published cluster snapshot against
+/// committed SQLite generations so interrupted mutations always recover (R7-2, R7-3).
+pub async fn reconcile_committed_state(state: &AppState) -> ApiResult<()> {
+    if state.cluster.role() == ClusterRole::Worker {
+        return Ok(());
+    }
+    let (db_cfg, db_cert, db_auth) = state.store.committed_versions().await?;
+    if db_cfg > state.committed_sync.applied_db_cfg_version.load(Ordering::Acquire) {
+        state
+            .publisher
+            .publish()
+            .await
+            .map_err(|e| ApiError::Internal(e.to_string()))?;
+        state
+            .committed_sync
+            .applied_db_cfg_version
+            .fetch_max(db_cfg, Ordering::AcqRel);
+    }
+    if db_cert > state.cert_handle.applied_version() {
+        let (ver, certs, active_id) = state.store.read_certificates_snapshot().await?;
+        state
+            .cert_handle
+            .store_versioned(CertStore::from_certs(certs, active_id), ver);
+    }
+    if db_auth > state.auth.primary_auth_version() {
+        auth::reconcile_primary_auth_if_stale(state).await?;
+    }
+    if state.cluster.role() == ClusterRole::Primary && snapshot_needs_publish(state).await? {
+        publish_cluster_snapshot(state, true, true).await?;
+    }
+    Ok(())
 }
 
 /// Internal snapshot build executed while holding `state.snapshot_build_lock`.
 /// Coalesces redundant concurrent builds when the already-published snapshot covers
-/// the latest config, certificate, and committed SQLite `auth_version` (R5-9).
+/// the latest config, certificate, and committed SQLite generations (R5-9, R7-2).
 /// Re-checks live `(config_version, cert_version)` after the SQLite read transaction,
 /// retries up to 3 times on concurrent bumps, REJECTS a final inconsistent attempt
-/// (R4-6), and reconciles Primary's in-memory `AuthState` from committed state (R5-2).
+/// (R4-6), and reconciles Primary's in-memory `AuthState` & `CertHandle` (R5-2, R7-3).
 /// Returns `(snapshot, rebuilt)`.
 async fn build_and_store_snapshot_locked(
     state: &AppState,
@@ -196,8 +244,10 @@ async fn build_and_store_snapshot_locked(
         if cfg_now == state.published_cfg_version.load(Ordering::Acquire)
             && cert_now == state.published_cert_version.load(Ordering::Acquire)
             && let Some(existing) = state.cluster_snapshot.load_full().as_ref().clone()
-            && let Ok(db_auth_ver) = state.store.auth_version().await
-            && db_auth_ver == state.published_auth_version.load(Ordering::Acquire)
+            && let Ok((db_cfg, db_cert, db_auth)) = state.store.committed_versions().await
+            && db_cfg == state.committed_sync.published_db_cfg_version.load(Ordering::Acquire)
+            && db_cert == state.committed_sync.published_db_cert_version.load(Ordering::Acquire)
+            && db_auth == state.published_auth_version.load(Ordering::Acquire)
         {
             return Ok((existing, false));
         }
@@ -206,12 +256,12 @@ async fn build_and_store_snapshot_locked(
     for attempt in 0..3 {
         let cfg_before = state.config.load().data.version;
         let cert_before = state.cert_version.load(Ordering::Acquire);
-        let (snap, auth_ver) = match state
+        let built = match state
             .store
             .build_cluster_snapshot(&state.primary_incarnation, cfg_before, cert_before)
             .await
         {
-            Ok(pair) => pair,
+            Ok(b) => b,
             Err(e) => {
                 state.snapshot_dirty.store(true, Ordering::Release);
                 state
@@ -235,7 +285,7 @@ async fn build_and_store_snapshot_locked(
             state.snapshot_notify.notify_one();
             return Err(ApiError::Internal(msg));
         }
-        let serialized = match serde_json::to_vec(&snap) {
+        let serialized = match serde_json::to_vec(&built.snapshot) {
             Ok(b) => b,
             Err(e) => {
                 state.snapshot_dirty.store(true, Ordering::Release);
@@ -255,12 +305,23 @@ async fn build_and_store_snapshot_locked(
             state.sync_status.record_failure(&msg);
             return Err(ApiError::Internal(msg));
         }
-        if let Some(auth_snap) = snap.auth.as_ref() {
+        if let Some(auth_snap) = built.snapshot.auth.as_ref() {
             state
                 .auth
-                .reconcile_primary_auth_snapshot(auth_snap, auth_ver);
+                .reconcile_primary_auth_snapshot(auth_snap, built.db_auth_version);
         }
-        let arc = Arc::new(snap);
+        // Keep Primary's live TLS certificate store strictly in sync with the snapshot
+        // using version-ordered replacement (never downgrades a newer cert store, R7-3).
+        if built.db_cert_version > state.cert_handle.applied_version() {
+            state.cert_handle.store_versioned(
+                CertStore::from_certs(
+                    built.snapshot.certificates.clone(),
+                    built.snapshot.active_certificate_id,
+                ),
+                built.db_cert_version,
+            );
+        }
+        let arc = Arc::new(built.snapshot);
         state.cluster_snapshot.store(Arc::new(Some(arc.clone())));
         state.applied_state.store(Arc::new(AppliedClusterState {
             incarnation: arc.primary_incarnation.clone(),
@@ -275,7 +336,15 @@ async fn build_and_store_snapshot_locked(
             .store(cert_before, Ordering::Release);
         state
             .published_auth_version
-            .store(auth_ver, Ordering::Release);
+            .store(built.db_auth_version, Ordering::Release);
+        state
+            .committed_sync
+            .published_db_cfg_version
+            .store(built.db_config_version, Ordering::Release);
+        state
+            .committed_sync
+            .published_db_cert_version
+            .store(built.db_cert_version, Ordering::Release);
         state.snapshot_dirty.store(false, Ordering::Release);
         state.snapshot_builds.fetch_add(1, Ordering::AcqRel);
         state.sync_status.record_success(serialized.len());
@@ -352,11 +421,16 @@ pub async fn notify_auth_changed(state: &AppState) -> ApiResult<u64> {
 
 /// Rebuild the config snapshot from the store and atomically swap it into the proxy.
 pub async fn reload(state: &AppState) -> ApiResult<()> {
+    let (db_cfg_before, _, _) = state.store.committed_versions().await?;
     state
         .publisher
         .publish()
         .await
         .map_err(|error| ApiError::Internal(error.to_string()))?;
+    state
+        .committed_sync
+        .applied_db_cfg_version
+        .fetch_max(db_cfg_before, Ordering::AcqRel);
     if state.cluster.role() == ClusterRole::Primary {
         publish_cluster_snapshot(state, true, false).await?;
     } else {
@@ -373,15 +447,14 @@ pub async fn reload(state: &AppState) -> ApiResult<()> {
     Ok(())
 }
 
-/// Rebuild the in-memory certificate store from the DB and swap it into the live TLS
-/// handle — applies certificate add/remove/replace and default changes with no restart
-/// (provided the HTTPS listener is already bound).
+/// Rebuild the in-memory certificate store from the DB inside a single read transaction
+/// and swap it into the live TLS handle with strict version ordering (preventing
+/// overlapping API/ACME reloads from downgrading certificates, R7-3).
 pub async fn reload_certs(state: &AppState) -> ApiResult<()> {
-    let certs = state.store.list_certificates().await?;
-    let settings = state.store.get_settings().await?;
+    let (db_cert_ver, certs, active_id) = state.store.read_certificates_snapshot().await?;
     state
         .cert_handle
-        .store(CertStore::from_certs(certs, settings.active_certificate_id));
+        .store_versioned(CertStore::from_certs(certs, active_id), db_cert_ver);
     let cert_ver = state.cert_version.fetch_add(1, Ordering::AcqRel) + 1;
     if state.cluster.role() == ClusterRole::Primary {
         publish_cluster_snapshot(state, false, true).await?;
@@ -781,6 +854,7 @@ impl BackgroundService for ApiService {
             published_cfg_version: Arc::new(AtomicU64::new(0)),
             published_cert_version: Arc::new(AtomicU64::new(0)),
             published_auth_version: Arc::new(AtomicU64::new(0)),
+            committed_sync: Arc::new(CommittedSyncState::default()),
             snapshot_builds: Arc::new(AtomicU64::new(0)),
             snapshot_notify: Arc::new(Notify::new()),
             snapshot_dirty: Arc::new(AtomicBool::new(false)),
@@ -792,6 +866,15 @@ impl BackgroundService for ApiService {
             shutdown_rx: shutdown.clone(),
         };
 
+        if self.cluster.role() != ClusterRole::Worker
+            && let Ok((db_cfg, _, _)) = state.store.committed_versions().await
+        {
+            state
+                .committed_sync
+                .applied_db_cfg_version
+                .store(db_cfg, Ordering::Release);
+        }
+
         if self.cluster.role() == ClusterRole::Primary
             && let Err(err) = publish_cluster_snapshot(&state, true, true).await
         {
@@ -799,7 +882,7 @@ impl BackgroundService for ApiService {
         }
 
         // Propagate Discovery config publishes, ACME cert renewals, committed SQLite
-        // auth updates (R5-1, R5-2), and dirty snapshot retries to cluster metadata + SSE.
+        // config/cert/auth updates (R5-1, R5-2, R7-2, R7-3), and dirty snapshot retries.
         let watch_state = state.clone();
         let mut watch_shutdown = shutdown.clone();
         let watcher = tokio::spawn(async move {
@@ -838,18 +921,10 @@ impl BackgroundService for ApiService {
                         }
                     }
                     _ = watch_state.snapshot_notify.notified() => {
-                        if watch_state.cluster.role() == ClusterRole::Primary
-                            && snapshot_needs_publish(&watch_state).await.unwrap_or(true)
-                        {
-                            let _ = publish_cluster_snapshot(&watch_state, true, true).await;
-                        }
+                        let _ = reconcile_committed_state(&watch_state).await;
                     }
                     _ = retry_tick.tick() => {
-                        if watch_state.cluster.role() == ClusterRole::Primary
-                            && snapshot_needs_publish(&watch_state).await.unwrap_or(true)
-                        {
-                            let _ = publish_cluster_snapshot(&watch_state, true, true).await;
-                        }
+                        let _ = reconcile_committed_state(&watch_state).await;
                     }
                     _ = watch_shutdown.changed() => break,
                 }

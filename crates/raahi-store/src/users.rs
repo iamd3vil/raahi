@@ -852,6 +852,11 @@ mod tests {
             1,
             "exactly one concurrent admin deletion should succeed: r1={r1:?}, r2={r2:?}"
         );
+        let losing_del = if r1.is_err() { &r1 } else { &r2 };
+        assert!(
+            matches!(losing_del, Err(StoreError::Invalid(_))),
+            "losing concurrent deletion must return StoreError::Invalid, got {losing_del:?}"
+        );
         assert_eq!(store.count_admins().await.unwrap(), 1);
 
         // Add a second admin back and race a demotion against a deletion!
@@ -881,6 +886,10 @@ mod tests {
             usize::from(d1.is_ok()) + usize::from(d2.is_ok()),
             1,
             "exactly one of concurrent demotion vs deletion should succeed: d1={d1:?}, d2={d2:?}"
+        );
+        assert!(
+            matches!(d1, Err(StoreError::Invalid(_))) || matches!(d2, Err(StoreError::Invalid(_))),
+            "losing concurrent demotion/deletion must return StoreError::Invalid: d1={d1:?}, d2={d2:?}"
         );
         assert_eq!(store.count_admins().await.unwrap(), 1);
         drop(store);

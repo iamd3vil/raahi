@@ -1385,15 +1385,31 @@ pub struct MintedClusterSession {
     pub cert_version: u64,
 }
 
+/// Distinguishes session issuance requested directly on Primary/Standalone from
+/// sessions delegated by a Worker over internal RPC (R6-4, R7-1).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SessionAudience {
+    /// Direct Primary/Standalone login or SSO callback: validated directly against
+    /// Primary SQLite, so a persistent cluster snapshot publication failure MUST NOT
+    /// lock administrators out from signing into Primary to repair the failure (R7-1).
+    PrimaryLocal,
+    /// Worker-delegated login or SSO RPC: Workers require replicated publication to
+    /// validate the session, so publication failure deletes the session and returns 503 (R6-4).
+    WorkerDelegated,
+}
+
 /// Conditionally mint a durable password-authenticated session ONLY if
 /// `users.password_hash` still equals `expected_hash` inside a single SQLite
 /// transaction (R3-2), sealing the cluster cookie AFTER the transaction with the
-/// authoritative returned `live_user` (R6-6), and returning `503` (cleaning up the
-/// session) if cluster publication fails on Primary (R6-4).
+/// authoritative returned `live_user` (R6-6). For [`SessionAudience::WorkerDelegated`],
+/// cleans up the session and returns `503` on publication failure (R6-4); for
+/// [`SessionAudience::PrimaryLocal`], keeps the authoritative local session so admins
+/// can still sign into Primary to repair an oversized/dirty snapshot (R7-1).
 pub(crate) async fn mint_authoritative_session_if_password_matches(
     state: &AppState,
     user: &User,
     expected_hash: &str,
+    audience: SessionAudience,
 ) -> ApiResult<Option<MintedClusterSession>> {
     if state.cluster.role() == ClusterRole::Worker {
         return Err(ApiError::Internal(
@@ -1427,7 +1443,9 @@ pub(crate) async fn mint_authoritative_session_if_password_matches(
             .auth
             .seal_cluster_session_with_sid(&live_user, sid, exp_unix)
         else {
-            let _ = state.store.delete_session(&sid_hash).await;
+            if let Err(del_err) = state.store.delete_session(&sid_hash).await {
+                tracing::warn!("failed to clean up unsealed session: {del_err}");
+            }
             return Err(ApiError::Internal("failed to seal cluster session".into()));
         };
         cookie
@@ -1438,12 +1456,22 @@ pub(crate) async fn mint_authoritative_session_if_password_matches(
     let cert_version = if state.cluster.role() == ClusterRole::Primary {
         match crate::notify_auth_changed(state).await {
             Ok(ver) => ver,
-            Err(err) => {
-                // Clean up the unpublishable session so repeated login attempts cannot
-                // bloat an oversized snapshot, and return 503 instead of 200 (R6-4).
-                let _ = state.store.delete_session(&sid_hash).await;
-                return Err(err);
-            }
+            Err(err) => match audience {
+                SessionAudience::WorkerDelegated => {
+                    if let Err(del_err) = state.store.delete_session(&sid_hash).await {
+                        tracing::warn!(
+                            "failed to clean up unpublishable delegated session: {del_err}"
+                        );
+                    }
+                    return Err(err);
+                }
+                SessionAudience::PrimaryLocal => {
+                    tracing::warn!(
+                        "primary-local login succeeded while cluster snapshot publication failed ({err:?}); keeping authoritative local session for repair"
+                    );
+                    0
+                }
+            },
         }
     } else {
         0
@@ -1468,6 +1496,7 @@ pub(crate) async fn mint_sso_session_atomic(
     name: &str,
     expected_digest: &str,
     role_cap: Option<Role>,
+    audience: SessionAudience,
 ) -> ApiResult<Result<MintedClusterSession, String>> {
     if state.cluster.role() == ClusterRole::Worker {
         return Err(ApiError::Internal(
@@ -1536,10 +1565,22 @@ pub(crate) async fn mint_sso_session_atomic(
     let cert_version = if state.cluster.role() == ClusterRole::Primary {
         match crate::notify_auth_changed(state).await {
             Ok(ver) => ver,
-            Err(err) => {
-                let _ = state.store.delete_session(&sid_hash).await;
-                return Err(err);
-            }
+            Err(err) => match audience {
+                SessionAudience::WorkerDelegated => {
+                    if let Err(del_err) = state.store.delete_session(&sid_hash).await {
+                        tracing::warn!(
+                            "failed to clean up unpublishable delegated SSO session: {del_err}"
+                        );
+                    }
+                    return Err(err);
+                }
+                SessionAudience::PrimaryLocal => {
+                    tracing::warn!(
+                        "primary-local SSO login succeeded while cluster snapshot publication failed ({err:?}); keeping authoritative local session for repair"
+                    );
+                    0
+                }
+            },
         }
     } else {
         0
@@ -1564,6 +1605,7 @@ pub(crate) async fn verify_credentials_and_mint(
     email: &str,
     password: String,
     ip: &str,
+    audience: SessionAudience,
 ) -> ApiResult<Result<MintedClusterSession, StatusCode>> {
     let Ok(_queue_permit) = s.auth.login_queue_sem.try_acquire() else {
         return Ok(Err(StatusCode::TOO_MANY_REQUESTS));
@@ -1597,7 +1639,7 @@ pub(crate) async fn verify_credentials_and_mint(
         return Ok(Err(StatusCode::UNAUTHORIZED));
     };
     let Some(minted) =
-        mint_authoritative_session_if_password_matches(s, &user, &expected_hash).await?
+        mint_authoritative_session_if_password_matches(s, &user, &expected_hash, audience).await?
     else {
         // Password was reset or user deleted while bcrypt verification was in flight (R3-2).
         return Ok(Err(StatusCode::UNAUTHORIZED));
@@ -1650,6 +1692,15 @@ pub async fn login(
     }
 
     if s.cluster.role() == ClusterRole::Worker {
+        // R7-4: Refuse Worker login while authorization state is stale rather than returning
+        // 200 OK with a cookie that /api/v1/auth/me would immediately reject with 503.
+        if s.auth.is_auth_stale() {
+            return Ok((
+                StatusCode::SERVICE_UNAVAILABLE,
+                Json(json!({ "error": "worker authorization state is stale; sign in again once synchronized" })),
+            )
+                .into_response());
+        }
         // Bound Worker outbound login forwarding concurrency and per-IP bursts (R4-11).
         let Ok(_queue_permit) = s.auth.login_queue_sem.try_acquire() else {
             return Ok((
@@ -1732,7 +1783,15 @@ pub async fn login(
             .into_response());
     }
 
-    match verify_credentials_and_mint(&s, &body.email, body.password, &ip).await? {
+    match verify_credentials_and_mint(
+        &s,
+        &body.email,
+        body.password,
+        &ip,
+        SessionAudience::PrimaryLocal,
+    )
+    .await?
+    {
         Ok(minted) => {
             let cookie = session_cookie(&headers, &minted.session_token, SESSION_TTL_SECS);
             Ok((
@@ -2448,6 +2507,7 @@ mod tests {
             published_cfg_version: Arc::new(AtomicU64::new(0)),
             published_cert_version: Arc::new(AtomicU64::new(0)),
             published_auth_version: Arc::new(AtomicU64::new(0)),
+            committed_sync: Arc::new(crate::CommittedSyncState::default()),
             snapshot_builds: Arc::new(AtomicU64::new(0)),
             snapshot_notify: Arc::new(tokio::sync::Notify::new()),
             sync_status: Arc::new(raahi_cluster::SnapshotSyncStatus::default()),

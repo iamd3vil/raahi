@@ -231,6 +231,7 @@ async fn spawn_api_ext(
         published_cfg_version: Arc::new(AtomicU64::new(0)),
         published_cert_version: Arc::new(AtomicU64::new(0)),
         published_auth_version: Arc::new(AtomicU64::new(0)),
+        committed_sync: Arc::new(raahi_api::CommittedSyncState::default()),
         snapshot_builds: Arc::new(AtomicU64::new(0)),
         snapshot_notify: Arc::new(tokio::sync::Notify::new()),
         sync_status: Arc::new(SnapshotSyncStatus::default()),
@@ -1118,6 +1119,7 @@ async fn test_cluster_metrics_and_requests_scatter_gather() {
             published_cfg_version: Arc::new(AtomicU64::new(0)),
             published_cert_version: Arc::new(AtomicU64::new(0)),
             published_auth_version: Arc::new(AtomicU64::new(0)),
+            committed_sync: Arc::new(raahi_api::CommittedSyncState::default()),
             snapshot_builds: Arc::new(AtomicU64::new(0)),
             snapshot_notify: Arc::new(tokio::sync::Notify::new()),
             sync_status: Arc::new(SnapshotSyncStatus::default()),
@@ -2402,6 +2404,7 @@ async fn test_r3_dirty_snapshot_503_listener_drift_and_auth_staleness() {
             published_cfg_version: Arc::new(AtomicU64::new(0)),
             published_cert_version: Arc::new(AtomicU64::new(0)),
             published_auth_version: Arc::new(AtomicU64::new(0)),
+            committed_sync: Arc::new(raahi_api::CommittedSyncState::default()),
             snapshot_builds: Arc::new(AtomicU64::new(0)),
             snapshot_notify: Arc::new(tokio::sync::Notify::new()),
             sync_status: Arc::new(SnapshotSyncStatus::default()),
@@ -2577,6 +2580,7 @@ async fn test_r3_dirty_snapshot_503_listener_drift_and_auth_staleness() {
             published_cfg_version: Arc::new(AtomicU64::new(0)),
             published_cert_version: Arc::new(AtomicU64::new(0)),
             published_auth_version: Arc::new(AtomicU64::new(0)),
+            committed_sync: Arc::new(raahi_api::CommittedSyncState::default()),
             snapshot_builds: Arc::new(AtomicU64::new(0)),
             snapshot_notify: Arc::new(tokio::sync::Notify::new()),
             sync_status: Arc::new(SnapshotSyncStatus::default()),
@@ -2708,6 +2712,7 @@ async fn test_r4_publication_recovery_sse_revocation_http3_bind_and_alpn_gating(
             published_cfg_version: Arc::new(AtomicU64::new(0)),
             published_cert_version: Arc::new(AtomicU64::new(0)),
             published_auth_version: Arc::new(AtomicU64::new(0)),
+            committed_sync: Arc::new(raahi_api::CommittedSyncState::default()),
             snapshot_builds: Arc::new(AtomicU64::new(0)),
             snapshot_notify: Arc::new(tokio::sync::Notify::new()),
             sync_status: Arc::new(SnapshotSyncStatus::default()),
@@ -3029,6 +3034,7 @@ async fn test_r5_committed_auth_version_primary_reconcile_and_coalescing() {
         published_cfg_version: Arc::new(AtomicU64::new(0)),
         published_cert_version: Arc::new(AtomicU64::new(0)),
         published_auth_version: Arc::new(AtomicU64::new(0)),
+        committed_sync: Arc::new(raahi_api::CommittedSyncState::default()),
         snapshot_builds: snapshot_builds.clone(),
         snapshot_notify: Arc::new(tokio::sync::Notify::new()),
         sync_status: Arc::new(SnapshotSyncStatus::default()),
@@ -3350,6 +3356,7 @@ async fn test_r6_versioned_primary_auth_mixed_coalescing_pub_failure_and_status_
             published_cfg_version: Arc::new(AtomicU64::new(0)),
             published_cert_version: Arc::new(AtomicU64::new(0)),
             published_auth_version: Arc::new(AtomicU64::new(0)),
+            committed_sync: Arc::new(raahi_api::CommittedSyncState::default()),
             snapshot_builds: Arc::new(AtomicU64::new(0)),
             snapshot_notify: Arc::new(tokio::sync::Notify::new()),
             sync_status: Arc::new(SnapshotSyncStatus::default()),
@@ -3494,20 +3501,342 @@ async fn test_r6_versioned_primary_auth_mixed_coalescing_pub_failure_and_status_
             "R6-4: delegated SSO login must return 503 when cluster publication fails"
         );
 
-        // Remove the oversized blob and verify snapshot has 0 leaked active_sessions!
-        let mods = store.list_wasm_modules().await.unwrap();
-        for m in mods {
-            store.delete_wasm_module(m.id).await.unwrap();
-        }
-        let clean_snap = raahi_api::refresh_cluster_snapshot(&state_for_test)
+        // R7-1: Direct Primary login MUST STILL SUCCEED while snapshot publication is failing
+        // so password-only administrators (with no admin token) can sign into Primary and
+        // delete the oversized WASM module through the protected HTTP API!
+        let direct_login = client
+            .post(format!("http://{addr}/api/v1/auth/login"))
+            .json(&json!({
+                "email": "r6-admin@example.com",
+                "password": "r6-valid-password"
+            }))
+            .send()
             .await
             .unwrap();
-        assert!(
-            clean_snap.auth.as_ref().unwrap().active_sessions.is_empty(),
-            "R6-4: failed login publications must clean up their newly inserted sessions"
+        assert_eq!(
+            direct_login.status(),
+            reqwest::StatusCode::OK,
+            "R7-1: direct Primary login must remain available to repair oversized snapshot"
+        );
+        let admin_cookie = direct_login
+            .headers()
+            .get(reqwest::header::SET_COOKIE)
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .split(';')
+            .next()
+            .unwrap()
+            .to_string();
+
+        // Use the Primary-local session through the protected HTTP API to delete the oversized module!
+        let mods_list: Value = client
+            .get(format!("http://{addr}/api/v1/wasm-modules"))
+            .header(reqwest::header::COOKIE, &admin_cookie)
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let mod_id = mods_list.as_array().unwrap()[0]["id"].as_i64().unwrap();
+        let del_resp = client
+            .delete(format!("http://{addr}/api/v1/wasm-modules/{mod_id}"))
+            .header(reqwest::header::COOKIE, &admin_cookie)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(del_resp.status(), reqwest::StatusCode::OK);
+
+        // Publication now recovers cleanly AND active_sessions contains ONLY the Primary-local
+        // admin repair session (zero leaked sessions from the two 503 delegated attempts!).
+        let recovered_snap_resp = client
+            .get(format!("http://{addr}/internal/cluster/snapshot"))
+            .header(CLUSTER_SECRET_HEADER, &rpc_token)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(recovered_snap_resp.status(), reqwest::StatusCode::OK);
+        let clean_snap: ClusterSnapshot = recovered_snap_resp.json().await.unwrap();
+        assert_eq!(
+            clean_snap.auth.as_ref().unwrap().active_sessions.len(),
+            1,
+            "R6-4/R7-1: only the direct Primary repair session should exist (delegated 503 sessions cleaned up)"
         );
 
         srv.abort();
         primary_cluster.stop().await;
+    }
+}
+
+// ============================================================================
+// Test 12: Round 7 Regressions (R7-2 interrupted config/cert mutation recovery,
+//          R7-3 version-ordered CertHandle against stale concurrent reload,
+//          R7-4 stale Worker rejecting login & SSO start with 503)
+// ============================================================================
+#[tokio::test]
+async fn test_r7_committed_config_cert_recovery_versioned_certs_and_stale_worker_login() {
+    install_crypto_provider();
+    let secret = "r7-secret".to_string();
+    let cluster_id = "r7-checks";
+    let rpc_token = derive_rpc_token(cluster_id, &secret);
+
+    // 1. R7-2 & R7-3: Interrupted consumer credential deletion, interrupted cert replacement,
+    //    and out-of-order concurrent certificate reload protection.
+    {
+        let store = Store::connect("sqlite::memory:").await.unwrap();
+        let config = config_handle(store.build_snapshot().await.unwrap());
+        let (_, discovery_handle, publisher, discovery_registry) =
+            DiscoveryService::new("sqlite::memory:".into(), store.clone(), config.clone());
+        let cert_handle = CertHandle::new(CertStore::from_certs(vec![], None));
+        let (_, primary_handle) = ClusterService::new(
+            ClusterConfig {
+                role: ClusterRole::Primary,
+                node_id: "r7-primary".into(),
+                cluster_id: cluster_id.into(),
+                secret: Some(secret.clone()),
+                ..Default::default()
+            },
+            ClusterBridges::default(),
+        );
+        let (tx, _) = broadcast::channel(16);
+        let (_sd_tx, sd_rx) = watch::channel(false);
+        let state = AppState {
+            store: store.clone(),
+            config: config.clone(),
+            metrics: Arc::new(Metrics::new()),
+            cert_handle: cert_handle.clone(),
+            acme_handle: AcmeHandle::default(),
+            discovery_handle,
+            discovery_registry,
+            publisher,
+            ui_dir: None,
+            auth: Arc::new(AuthState::with_cluster_secret(
+                None,
+                false,
+                None,
+                cluster_id,
+                Some(secret.as_str()),
+            )),
+            cluster: primary_handle,
+            peer_client: PeerClient::default_with_secret(None),
+            cluster_rpc_token: Some(rpc_token.clone()),
+            cluster_telemetry_token: Some(derive_telemetry_token(cluster_id, &secret)),
+            primary_incarnation: "inc-r7".into(),
+            primary_url: None,
+            cert_version: Arc::new(AtomicU64::new(0)),
+            cluster_events_tx: tx,
+            cluster_snapshot: Arc::new(ArcSwap::from_pointee(None)),
+            applied_state: Arc::new(ArcSwap::from_pointee(AppliedClusterState::default())),
+            snapshot_build_lock: Arc::new(tokio::sync::Mutex::new(())),
+            snapshot_dirty: Arc::new(AtomicBool::new(false)),
+            published_cfg_version: Arc::new(AtomicU64::new(0)),
+            published_cert_version: Arc::new(AtomicU64::new(0)),
+            published_auth_version: Arc::new(AtomicU64::new(0)),
+            committed_sync: Arc::new(raahi_api::CommittedSyncState::default()),
+            snapshot_builds: Arc::new(AtomicU64::new(0)),
+            snapshot_notify: Arc::new(tokio::sync::Notify::new()),
+            sync_status: Arc::new(SnapshotSyncStatus::default()),
+            listener_restart_required: Arc::new(AtomicBool::new(false)),
+            listener_drift_reasons: Arc::new(RwLock::new(Vec::new())),
+            http3_bind_failed: Arc::new(AtomicBool::new(false)),
+            ready: Arc::new(AtomicBool::new(true)),
+            shutdown_rx: sd_rx,
+        };
+
+        // Create a consumer + API key and reload normally so Primary & snapshot both have it.
+        let consumer = store
+            .create_consumer(&raahi_core::ConsumerSpec {
+                username: "revoked-client".into(),
+                groups: vec![],
+            })
+            .await
+            .unwrap();
+        let cred = store
+            .create_credential(
+                consumer.id,
+                raahi_core::CredentialType::KeyAuth,
+                "secret-api-key-1",
+                None,
+            )
+            .await
+            .unwrap();
+        raahi_api::reload(&state).await.unwrap();
+        assert!(config.load().data.key_index.contains_key("secret-api-key-1"));
+        let etag_before = state
+            .cluster_snapshot
+            .load()
+            .as_ref()
+            .as_ref()
+            .unwrap()
+            .etag();
+
+        // R7-2: Delete credential directly in SQLite (simulating handler cancellation before
+        // `reload()`). Running `reconcile_committed_state` (invoked by watcher & snapshot
+        // endpoint) MUST remove it from BOTH Primary's live ConfigHandle AND the snapshot!
+        assert!(store.delete_credential(cred.id).await.unwrap());
+        assert!(
+            raahi_api::snapshot_needs_publish(&state).await.unwrap(),
+            "R7-2: committed credential deletion must mark snapshot needing publish"
+        );
+        raahi_api::reconcile_committed_state(&state).await.unwrap();
+        assert!(
+            !config.load().data.key_index.contains_key("secret-api-key-1"),
+            "R7-2: Primary live proxy config must drop deleted credential after reconciliation"
+        );
+        let snap_after = state.cluster_snapshot.load_full().as_ref().clone().unwrap();
+        assert_ne!(snap_after.etag(), etag_before);
+        assert!(!snap_after.config.key_index.contains_key("secret-api-key-1"));
+
+        // R7-2 & R7-3: Create cert A, capture suspended reload at version v1, replace with cert B
+        // (version v2 > v1), reconcile -> live CertHandle serves cert B; resuming stale reload
+        // at v1 MUST be rejected and NEVER downgrade Primary to cert A!
+        let key_a = KeyPair::generate().unwrap();
+        let cert_a = CertificateParams::new(vec!["cert-a.example.test".into()])
+            .unwrap()
+            .self_signed(&key_a)
+            .unwrap();
+        let stored_a = store
+            .create_certificate(&raahi_core::CertificateSpec {
+                name: "cert-a".into(),
+                sni: vec!["cert-a.example.test".into()],
+                cert_pem: cert_a.pem(),
+                key_pem: key_a.serialize_pem(),
+                acme_config: None,
+            })
+            .await
+            .unwrap();
+        // Capture suspended reload A before cert B is installed!
+        let (v1, certs_v1, active_v1) = store.read_certificates_snapshot().await.unwrap();
+
+        // Delete cert A and install cert B directly in SQLite WITHOUT calling reload_certs!
+        store.delete_certificate(stored_a.id).await.unwrap();
+        let key_b = KeyPair::generate().unwrap();
+        let cert_b = CertificateParams::new(vec!["cert-b.example.test".into()])
+            .unwrap()
+            .self_signed(&key_b)
+            .unwrap();
+        store
+            .create_certificate(&raahi_core::CertificateSpec {
+                name: "cert-b".into(),
+                sni: vec!["cert-b.example.test".into()],
+                cert_pem: cert_b.pem(),
+                key_pem: key_b.serialize_pem(),
+                acme_config: None,
+            })
+            .await
+            .unwrap();
+
+        // Reconcile recovers cert B onto both Primary's live CertHandle and cluster snapshot (R7-2).
+        raahi_api::reconcile_committed_state(&state).await.unwrap();
+        assert!(cert_handle.applied_version() > v1);
+        assert!(cert_handle.load().pick(Some("cert-b.example.test")).is_some());
+        assert!(cert_handle.load().len() == 1);
+
+        // Now resume suspended older reload A -> store_versioned MUST reject it (R7-3)!
+        let applied_stale =
+            cert_handle.store_versioned(CertStore::from_certs(certs_v1, active_v1), v1);
+        assert!(
+            !applied_stale,
+            "R7-3: suspended older certificate reload must not overwrite newer CertStore"
+        );
+        assert!(
+            cert_handle
+                .load()
+                .pick(Some("cert-b.example.test"))
+                .is_some_and(|e| e.sni.iter().any(|s| s == "cert-b.example.test")),
+            "R7-3: Primary live CertHandle must still serve cert B"
+        );
+    }
+
+    // 2. R7-4: Stale Worker rejects POST /api/v1/auth/login and GET /api/v1/auth/sso/start with 503.
+    {
+        let worker_cfg = config_handle(ProxyConfig::default());
+        let worker_auth = Arc::new(
+            AuthState::new_worker(cluster_id, Some(secret.as_str()))
+                .with_worker_auth_max_staleness(2),
+        );
+        // Apply a 10-second-old cached auth snapshot so the Worker is stale (`is_auth_stale() == true`).
+        let old_ts = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs()
+            .saturating_sub(10);
+        worker_auth.apply_cluster_auth_with_source(
+            &raahi_core::ClusterAuthSnapshot {
+                admin_token_hash: None,
+                has_users: true,
+                sso: Some(raahi_core::SsoConfig {
+                    issuer: "https://idp.r7.example".into(),
+                    client_id: "cid".into(),
+                    client_secret: "csec".into(),
+                    label: "IdP".into(),
+                    auto_provision_role: None,
+                    allowed_domains: vec![],
+                }),
+                users: vec![],
+                active_sessions: vec![],
+            },
+            "inc-r7",
+            1,
+            old_ts,
+            true,
+        );
+        assert!(worker_auth.is_auth_stale());
+
+        let (_, worker_handle) = ClusterService::new(
+            ClusterConfig {
+                role: ClusterRole::Worker,
+                node_id: "r7-stale-worker".into(),
+                cluster_id: cluster_id.into(),
+                secret: Some(secret.clone()),
+                ..Default::default()
+            },
+            ClusterBridges::default(),
+        );
+        let worker_api = spawn_api(
+            "sqlite::memory:".into(),
+            worker_handle,
+            cluster_id,
+            Some(secret),
+            Some("http://127.0.0.1:9".into()),
+            worker_cfg,
+            CertHandle::new(CertStore::from_certs(vec![], None)),
+            Arc::new(Metrics::new()),
+            Arc::new(RwLock::new(Some(worker_auth))),
+            Arc::new(AtomicU64::new(0)),
+            Arc::new(AtomicBool::new(true)),
+            Arc::new(ArcSwap::from_pointee(None)),
+        )
+        .await;
+
+        let client = reqwest::Client::new();
+        let stale_login = client
+            .post(format!("{}/api/v1/auth/login", worker_api.url))
+            .json(&json!({
+                "email": "anyone@example.com",
+                "password": "any-password"
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(
+            stale_login.status(),
+            reqwest::StatusCode::SERVICE_UNAVAILABLE,
+            "R7-4: stale Worker must reject login with 503"
+        );
+        let stale_sso = client
+            .get(format!("{}/api/v1/auth/sso/start", worker_api.url))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(
+            stale_sso.status(),
+            reqwest::StatusCode::SERVICE_UNAVAILABLE,
+            "R7-4: stale Worker must reject SSO start with 503"
+        );
+        worker_api.stop().await;
     }
 }

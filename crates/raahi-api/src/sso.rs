@@ -18,8 +18,8 @@ use raahi_core::SsoConfig;
 use serde::{Deserialize, Serialize};
 
 use crate::auth::{
-    MintedClusterSession, SESSION_TTL_SECS, cookie_value, is_https, mint_sso_session_atomic,
-    random_hex, reconcile_primary_auth_if_stale, session_cookie,
+    MintedClusterSession, SESSION_TTL_SECS, SessionAudience, cookie_value, is_https,
+    mint_sso_session_atomic, random_hex, reconcile_primary_auth_if_stale, session_cookie,
 };
 use crate::error::{ApiError, ApiResult};
 use crate::{AppState, digest_eq};
@@ -205,6 +205,11 @@ fn ui_error(msg: &str) -> Response {
 
 /// Begin the login: stash state/nonce/PKCE and redirect to the provider.
 pub async fn start(State(s): State<AppState>, headers: HeaderMap) -> ApiResult<Response> {
+    if s.cluster.role() == raahi_cluster::ClusterRole::Worker && s.auth.is_auth_stale() {
+        return Err(ApiError::ServiceUnavailable(
+            "worker authorization state is stale; sign in again once synchronized".into(),
+        ));
+    }
     reconcile_primary_auth_if_stale(&s).await?;
     let cfg = s
         .auth
@@ -412,7 +417,16 @@ async fn resolve_and_start_session(
         .clone()
         .or_else(|| claims.preferred_username.clone())
         .unwrap_or_default();
-    match mint_sso_session_atomic(s, email, &name, &expected_digest, None).await {
+    match mint_sso_session_atomic(
+        s,
+        email,
+        &name,
+        &expected_digest,
+        None,
+        SessionAudience::PrimaryLocal,
+    )
+    .await
+    {
         Ok(Ok(minted)) => Ok(session_cookie(
             headers,
             &minted.session_token,
@@ -434,6 +448,9 @@ pub async fn callback(
 }
 
 async fn callback_inner(s: &AppState, headers: &HeaderMap, q: CallbackQuery) -> Response {
+    if s.cluster.role() == raahi_cluster::ClusterRole::Worker && s.auth.is_auth_stale() {
+        return ui_error("worker authorization state is stale; try again once synchronized");
+    }
     if let Some(err) = q.error {
         let desc = q.error_description.unwrap_or_default();
         return ui_error(format!("sign-in cancelled by provider: {err} {desc}").trim());
@@ -800,6 +817,7 @@ mod tests {
             published_cfg_version: Arc::new(AtomicU64::new(0)),
             published_cert_version: Arc::new(AtomicU64::new(0)),
             published_auth_version: Arc::new(AtomicU64::new(0)),
+            committed_sync: Arc::new(crate::CommittedSyncState::default()),
             snapshot_builds: Arc::new(AtomicU64::new(0)),
             snapshot_notify: Arc::new(Notify::new()),
             sync_status: Arc::new(raahi_cluster::SnapshotSyncStatus::default()),

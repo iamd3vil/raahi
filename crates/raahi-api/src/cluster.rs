@@ -24,8 +24,8 @@ use tokio_stream::wrappers::BroadcastStream;
 
 use crate::AppState;
 use crate::auth::{
-    MintedClusterSession, mint_sso_session_atomic, reconcile_primary_auth_if_stale,
-    verify_credentials_and_mint,
+    MintedClusterSession, SessionAudience, mint_sso_session_atomic,
+    reconcile_primary_auth_if_stale, verify_credentials_and_mint,
 };
 use crate::error::{ApiError, ApiResult};
 
@@ -149,17 +149,29 @@ pub async fn snapshot(State(s): State<AppState>, headers: HeaderMap) -> ApiResul
         }
     };
     let snap = if needs_publish {
-        match crate::publish_cluster_snapshot(&s, true, true).await {
-            Ok(fresh) => fresh,
-            Err(err) => {
-                tracing::warn!(
-                    "refusing stale snapshot while primary publication is pending/dirty: {err:?}"
-                );
+        // Reconcile Primary's live config & TLS store alongside publishing the snapshot
+        // so interrupted mutations converge on both Primary and Workers (R7-2, R7-3).
+        if let Err(err) = crate::reconcile_committed_state(&s).await {
+            tracing::warn!(
+                "refusing stale snapshot while primary reconciliation/publication failed: {err:?}"
+            );
+            return Ok((
+                StatusCode::SERVICE_UNAVAILABLE,
+                [(CACHE_CONTROL, "no-store")],
+                Json(json!({
+                    "error": "authoritative cluster snapshot is dirty and could not be published"
+                })),
+            )
+                .into_response());
+        }
+        match s.cluster_snapshot.load_full().as_ref().clone() {
+            Some(fresh) => fresh,
+            None => {
                 return Ok((
                     StatusCode::SERVICE_UNAVAILABLE,
                     [(CACHE_CONTROL, "no-store")],
                     Json(json!({
-                        "error": "authoritative cluster snapshot is dirty and could not be published"
+                        "error": "authoritative cluster snapshot is unavailable"
                     })),
                 )
                     .into_response());
@@ -320,7 +332,16 @@ pub async fn sso_resolve(
             "SSO configuration has changed or been disabled; restart sign-in".into(),
         ));
     }
-    match mint_sso_session_atomic(&s, email, &body.name, &expected_digest, Some(body.role)).await? {
+    match mint_sso_session_atomic(
+        &s,
+        email,
+        &body.name,
+        &expected_digest,
+        Some(body.role),
+        SessionAudience::WorkerDelegated,
+    )
+    .await?
+    {
         Ok(minted) => Ok(Json(minted)),
         Err(reason) => {
             if reason.contains("changed or was disabled") {
@@ -351,7 +372,15 @@ pub async fn auth_login(
     } else {
         body.client_ip.trim()
     };
-    match verify_credentials_and_mint(&s, &body.email, body.password, ip).await? {
+    match verify_credentials_and_mint(
+        &s,
+        &body.email,
+        body.password,
+        ip,
+        SessionAudience::WorkerDelegated,
+    )
+    .await?
+    {
         Ok(minted) => Ok((StatusCode::OK, Json(minted)).into_response()),
         Err(StatusCode::TOO_MANY_REQUESTS) => Ok((
             StatusCode::TOO_MANY_REQUESTS,

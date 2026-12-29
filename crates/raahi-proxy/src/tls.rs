@@ -137,7 +137,7 @@ impl CertStore {
     }
 
     /// Pick the certificate matching `sni` (exact or `*.wildcard`), else the default.
-    fn pick(&self, sni: Option<&str>) -> Option<&CertEntry> {
+    pub fn pick(&self, sni: Option<&str>) -> Option<&CertEntry> {
         if self.entries.is_empty() {
             return None;
         }
@@ -154,16 +154,19 @@ impl CertStore {
 }
 
 /// A cheaply-cloneable handle to the live certificate store. The certificate resolver
-/// reads it per handshake; the admin side swaps it via [`store`](CertHandle::store).
+/// reads it per handshake; the admin side and ACME swap it via [`store_versioned`](CertHandle::store_versioned)
+/// so concurrent reloads can never overwrite newer certificates with stale material (R7-3).
 #[derive(Clone)]
 pub struct CertHandle {
     inner: Arc<ArcSwap<CertStore>>,
+    applied_version: Arc<std::sync::Mutex<u64>>,
 }
 
 impl CertHandle {
     pub fn new(store: CertStore) -> Self {
         CertHandle {
             inner: Arc::new(ArcSwap::from_pointee(store)),
+            applied_version: Arc::new(std::sync::Mutex::new(0)),
         }
     }
 
@@ -171,9 +174,27 @@ impl CertHandle {
         self.inner.load()
     }
 
-    /// Atomically replace the certificate store (live, no restart).
+    /// Atomically replace the certificate store unconditionally (used by Worker snapshot apply).
     pub fn store(&self, store: CertStore) {
         self.inner.store(Arc::new(store));
+    }
+
+    /// Highest committed SQLite `settings.cert_version` installed in this handle (R7-2, R7-3).
+    pub fn applied_version(&self) -> u64 {
+        *self.applied_version.lock().unwrap()
+    }
+
+    /// Atomically replace the certificate store ONLY if `version >= applied_version`
+    /// under a shared lock, preventing overlapping API and ACME reloads from installing
+    /// superseded certificate material (R7-3). Returns `true` if installed.
+    pub fn store_versioned(&self, store: CertStore, version: u64) -> bool {
+        let mut guard = self.applied_version.lock().unwrap();
+        if version < *guard {
+            return false;
+        }
+        self.inner.store(Arc::new(store));
+        *guard = version;
+        true
     }
 
     fn current(&self) -> Arc<CertStore> {
