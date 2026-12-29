@@ -14,6 +14,9 @@ info:
     or a `raahi_session` cookie from password or SSO sign-in. Roles: `viewer` may GET,
     `editor` may mutate gateway configuration, `admin` may also manage users, SSO, the
     admin token, listener settings, and imports. Insufficient role returns 403.
+
+    On read-only cluster Worker nodes, configuration writes (except cache purges and
+    logout) and Primary-only database reads return 409 Conflict with `primary_url`.
   license:
     name: GPL-3.0-only
     url: https://www.gnu.org/licenses/gpl-3.0.html
@@ -53,6 +56,8 @@ tags:
     description: Uploaded, validated user plugin modules.
   - name: Observability
     description: Traffic metrics, request events, health, and route diagnostics.
+  - name: Cluster
+    description: Multi-instance cluster membership, readiness, and snapshot sync status.
   - name: Configuration
     description: Full configuration backup and restore.
 security:
@@ -164,6 +169,24 @@ paths:
           content:
             text/plain:
               schema: {type: string, enum: [ok]}
+  /readyz:
+    get:
+      tags: [System]
+      summary: Check whether the node is ready to serve traffic
+      description: Returns 200 when ready, or 503 when a Worker has not loaded its initial snapshot, gossip is unhealthy, startup listeners drifted from Primary, HTTP/3 failed to bind, snapshot sync is failing, or Worker auth is stale.
+      operationId: getReadyz
+      security: []
+      responses:
+        '200':
+          description: Node is ready.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/ReadinessStatus'}
+        '503':
+          description: Node is not ready.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/ReadinessStatus'}
   /metrics:
     get:
       tags: [System]
@@ -1091,29 +1114,59 @@ paths:
     get:
       tags: [Observability]
       summary: Get JSON traffic metrics
+      description: In a cluster, scatter-gathers and merges metrics across live peers unless `local=true`. Partial peer failures are reported in the `x-raahi-cluster-peers-failed` response header.
       operationId: getMetrics
+      parameters:
+        - name: local
+          in: query
+          description: When true, return metrics from this node only instead of aggregating cluster peers.
+          schema: {type: boolean, default: false}
       responses:
         '200':
           description: In-memory metrics snapshot.
+          headers:
+            x-raahi-cluster-peers-failed:
+              description: Present when one or more cluster peers failed during scatter-gather; contains the failed peer count.
+              schema: {type: integer, minimum: 1}
           content: {application/json: {schema: {$ref: '#/components/schemas/MetricsSnapshot'}}}
         '401': {$ref: '#/components/responses/Unauthorized'}
   /api/v1/requests:
     get:
       tags: [Observability]
       summary: List recent completed requests
-      description: Newest first from an in-memory ring buffer containing at most 500 records.
+      description: Newest first from an in-memory ring buffer containing at most 500 records. In a cluster, merges recent requests across live peers unless `local=true`.
       operationId: listRecentRequests
       parameters:
         - name: limit
           in: query
           description: Requested record count. Values over 500 are clamped to 500.
           schema: {type: integer, minimum: 0, maximum: 500, default: 100}
+        - name: local
+          in: query
+          description: When true, return requests from this node only instead of aggregating cluster peers.
+          schema: {type: boolean, default: false}
       responses:
         '200':
           description: Recent requests.
+          headers:
+            x-raahi-cluster-peers-failed:
+              description: Present when one or more cluster peers failed during scatter-gather; contains the failed peer count.
+              schema: {type: integer, minimum: 1}
           content:
             application/json:
               schema: {type: array, items: {$ref: '#/components/schemas/RequestRecord'}}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+  /api/v1/cluster/status:
+    get:
+      tags: [Cluster]
+      summary: Get cluster node role, readiness, peer membership, and snapshot sync status
+      operationId: getClusterStatus
+      responses:
+        '200':
+          description: Cluster status for this node.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/ClusterStatus'}
         '401': {$ref: '#/components/responses/Unauthorized'}
   /api/v1/events:
     get:
@@ -2050,6 +2103,65 @@ components:
       required: [purged]
       properties:
         purged: {type: integer, format: int64, minimum: 0}
+        broadcast:
+          type: boolean
+          description: Present and true when the purge generation was broadcast to gossip peers.
+    ReadinessStatus:
+      type: object
+      required: [ready, snapshot_ready, gossip_healthy, listener_restart_required, listener_drift_reasons, http3_bind_failed, consecutive_sync_failures, auth_stale]
+      properties:
+        ready: {type: boolean}
+        snapshot_ready: {type: boolean}
+        gossip_healthy: {type: boolean}
+        listener_restart_required: {type: boolean}
+        listener_drift_reasons: {type: array, items: {type: string}}
+        http3_bind_failed: {type: boolean}
+        consecutive_sync_failures: {type: integer, format: int64, minimum: 0}
+        auth_stale: {type: boolean}
+    ClusterPeer:
+      type: object
+      required: [node_id, role, gossip_addr, is_self, live, config_version, cert_version]
+      properties:
+        node_id: {type: string}
+        role: {type: string, enum: [standalone, primary, worker]}
+        gossip_addr: {type: string}
+        admin_url: {type: string, nullable: true}
+        is_self: {type: boolean}
+        live: {type: boolean}
+        config_version: {type: integer, format: int64, minimum: 0}
+        cert_version: {type: integer, format: int64, minimum: 0}
+    SnapshotSyncStatus:
+      type: object
+      required: [consecutive_failures, last_sync_unix, last_snapshot_bytes]
+      properties:
+        consecutive_failures: {type: integer, format: int64, minimum: 0}
+        last_sync_unix: {type: integer, format: int64, minimum: 0}
+        last_snapshot_bytes: {type: integer, format: int64, minimum: 0}
+        last_error: {type: string, nullable: true}
+    ClusterStatus:
+      type: object
+      required: [node_id, role, enabled, gossip_healthy, gossip_dropped_oversized_packets, ready, snapshot_ready, auth_stale, auth_confirmed_unix, listener_restart_required, listener_drift_reasons, http3_bind_failed, snapshot_dirty, incarnation, config_version, cert_version, runtime_generation, snapshot_sync, peers]
+      properties:
+        node_id: {type: string}
+        role: {type: string, enum: [standalone, primary, worker]}
+        enabled: {type: boolean}
+        gossip_healthy: {type: boolean}
+        gossip_dropped_oversized_packets: {type: integer, format: int64, minimum: 0}
+        ready: {type: boolean}
+        snapshot_ready: {type: boolean}
+        auth_stale: {type: boolean}
+        auth_confirmed_unix: {type: integer, format: int64, minimum: 0}
+        listener_restart_required: {type: boolean}
+        listener_drift_reasons: {type: array, items: {type: string}}
+        http3_bind_failed: {type: boolean}
+        snapshot_dirty: {type: boolean}
+        incarnation: {type: string}
+        primary_url: {type: string, nullable: true}
+        config_version: {type: integer, format: int64, minimum: 0}
+        cert_version: {type: integer, format: int64, minimum: 0}
+        runtime_generation: {type: integer, format: int64, minimum: 0}
+        snapshot_sync: {$ref: '#/components/schemas/SnapshotSyncStatus'}
+        peers: {type: array, items: {$ref: '#/components/schemas/ClusterPeer'}}
     RouteHit:
       type: object
       required: [route_id, count, errors, avg_latency_ms]

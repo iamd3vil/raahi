@@ -26,7 +26,8 @@ A running instance publishes:
 | Consumers and credentials | Identify clients that use proxied APIs |
 | Certificates and ACME | Serve HTTPS and renew certificates |
 | Users, SSO, and admin token | Protect management access |
-| Metrics, health, and requests | Inspect live traffic and target state |
+| Metrics, health, and requests | Inspect live traffic, target state, and cluster-wide rollups |
+| Cluster | Inspect node role, readiness, gossip peers, and snapshot sync state |
 | Config files | Apply a YAML, HUML, or JSON config file, or dump the current state as one |
 | Export and import | Back up or replace configuration |
 
@@ -38,6 +39,7 @@ A running instance publishes:
 - PUT replaces the complete resource. Missing fields return to their defaults.
 - Collections are not paginated. `/requests` is the exception and accepts `limit` up to 500.
 - A successful mutation updates the running proxy before the API response returns.
+- On read-only cluster Workers, configuration mutations and Primary-only database reads return `409 Conflict` with `{"error": "...", "primary_url": "..."}`. Send writes to the Primary.
 
 ## Create a service
 

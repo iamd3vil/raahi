@@ -66,10 +66,11 @@ Raahi prevents deletion or demotion of the last admin.
 Raahi does not require authentication for:
 
 - `/healthz`
+- `/readyz`
 - `/metrics`
 - `/openapi.yaml`
 - `/docs`
 - `/api/v1/admin/status`
 - Login, SSO start, and SSO callback endpoints
 
-Keep network restrictions around the management listener even after enabling application authentication.
+Keep network restrictions around the management listener even after enabling application authentication. When placing the admin listener behind a reverse proxy, pass `--trusted-proxies` (`RAAHI_TRUSTED_PROXIES`) so login rate limiting only honors `X-Forwarded-For` from trusted hops.

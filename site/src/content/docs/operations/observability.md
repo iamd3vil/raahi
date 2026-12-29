@@ -31,7 +31,26 @@ curl 'http://127.0.0.1:9080/api/v1/requests?limit=200' \
   -H "Authorization: Bearer $RAAHI_TOKEN"
 ```
 
+In a [cluster](/guides/clustering/), `/api/v1/metrics` and `/api/v1/requests` automatically scatter-gather across live peers with an advertised `--peer-admin-url` and merge the results. Pass `?local=true` to query only the local node. If any peer fails to respond, the response includes the `x-raahi-cluster-peers-failed` header with the count of unreachable peers.
+
 Latency percentiles use this bounded recent-request window. They are not calculated from an unbounded historical histogram.
+
+## Readiness and cluster status
+
+Every node exposes an unauthenticated readiness probe at `/readyz`:
+
+```bash
+curl http://127.0.0.1:9080/readyz
+```
+
+It returns `200 OK` when ready, or `503 Service Unavailable` when a Worker has not yet loaded its initial snapshot, gossip is unhealthy, startup listeners drifted from the Primary, HTTP/3 failed to bind its UDP socket, snapshot sync failed five or more times consecutively, or Worker authorization state is stale.
+
+For full cluster membership, applied revisions, and sync diagnostics, query:
+
+```bash
+curl http://127.0.0.1:9080/api/v1/cluster/status \
+  -H "Authorization: Bearer $RAAHI_TOKEN"
+```
 
 ## Prometheus metrics
 

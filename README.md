@@ -25,6 +25,7 @@ Raahi routes requests to healthy upstreams and handles TLS, load balancing, stat
 - **Automatic TLS.** Pick certificates by SNI and swap them without dropping traffic. Issue and renew certificates through Let's Encrypt, ZeroSSL, or a custom ACME provider, including wildcards over Cloudflare DNS-01.
 - **Load balancing and rollouts.** Route across healthy targets with round-robin, weighted, random, or client-IP hashing. Send a controlled share of traffic to a canary service with traffic splits.
 - **Built-in traffic policy.** API keys, Basic auth, JWT, JWKS, ACLs, IP rules, rate limits, request size limits, redirects, CORS, caching, compression, request IDs, and header or body transforms.
+- **Multi-instance clustering (optional).** Run standalone with zero extra config, or scale horizontally with encrypted UDP gossip (`chitchat`), lock-free distributed rate limiting (`pingora-limits`), Primary-to-Worker config/TLS/WASM snapshot sync, ACME TLS-ALPN-01 propagation barriers, and cluster-wide metrics — with no shared database. See the [clustering guide](https://raahi.sarat.dev/guides/clustering/).
 - **Custom WASM plugins.** Run request and response hooks inside a per-call fuel limit.
 - **Live observability and backups.** Inspect recent requests, latency percentiles, and target health in the UI, scrape Prometheus at `/metrics`, and export or restore the full config as JSON.
 
@@ -65,7 +66,7 @@ The proxy and management API share one binary, backed by SQLite. Each successful
 Configure Raahi however fits your workflow:
 
 - **Web UI** at `http://127.0.0.1:9080` for day-to-day changes and live inspection.
-- **REST API** under `/api/v1`, with `/docs`, `/openapi.yaml`, `/healthz`, and `/metrics` served by every instance. See the [API guide](https://raahi.sarat.dev/api/overview/) and [OpenAPI spec](docs/openapi.yaml).
+- **REST API** under `/api/v1`, with `/docs`, `/openapi.yaml`, `/healthz`, `/readyz`, and `/metrics` served by every instance. See the [API guide](https://raahi.sarat.dev/api/overview/) and [OpenAPI spec](docs/openapi.yaml).
 - **Config files** in YAML, HUML, or JSON, applied with `raahi apply -f raahi.yaml` and exported with `raahi dump`. See the [config files guide](https://raahi.sarat.dev/guides/config-files/).
 
 ```yaml
@@ -91,7 +92,7 @@ Run `raahi --help` or check the [configuration reference](https://raahi.sarat.de
 
 ## Current limits
 
-- Runs as a single node backed by a local SQLite database, with no multi-node config sync.
+- Multi-instance clustering uses a static Primary role for configuration writes (no automatic leader election or Primary failover).
 - Does not proxy gRPC traffic yet.
 - Adding, removing, or rebinding a TCP stream listener requires a restart. Retargeting an existing listener applies live.
 

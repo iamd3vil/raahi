@@ -69,8 +69,9 @@ request -> route -> policy -> load balancer -> healthy target
   <LinkCard title="Publish an application" href="/guides/add-an-application/" description="Create an upstream, domain route, HTTPS redirect, and access rules together." />
   <LinkCard title="Understand route matching" href="/concepts/routes-and-matching/" description="See how hostnames, paths, methods, headers, and priorities select a route." />
   <LinkCard title="Configure production" href="/operations/configuration/" description="Set listener addresses, worker threads, logging, backups, and restart boundaries." />
+  <LinkCard title="Run a multi-instance cluster" href="/guides/clustering/" description="Share rate limits, sync config and certificates to Workers, and scale without a shared database." />
 </CardGrid>
 
 :::note[Current limits]
-Raahi runs as a single node with a local configuration database. It does not provide multi-node configuration sync or gRPC proxying.
+Raahi does not proxy gRPC traffic yet. Multi-instance clustering uses a static Primary role for configuration writes without automatic leader failover.
 :::

@@ -19,6 +19,30 @@ Routes, upstreams, plugins, users, and certificates live in the Raahi database. 
 | `--admin-addr <ADDR>` | | Override the stored management listener |
 | `--ui-dir <DIR>` | `RAAHI_UI_DIR` | Built admin UI directory. Default: `ui/build` |
 | `--threads <N>` | `RAAHI_THREADS` | Proxy worker threads. Default: available CPU cores |
+| `--trusted-proxies <IPS>` | `RAAHI_TRUSTED_PROXIES` | Comma-separated or repeated reverse-proxy IPs trusted to supply `X-Forwarded-For` on admin auth throttling |
+
+## Clustering options
+
+All clustering options are optional. Leave them unset to run a standard standalone instance. See the [multi-instance clustering guide](/guides/clustering/) for topologies and examples.
+
+| Option | Environment variable | Purpose |
+| --- | --- | --- |
+| `--cluster-role <ROLE>` | `RAAHI_CLUSTER_ROLE` | Node role: `standalone`, `primary`, or `worker`. Defaults to `worker` when `--primary-url` is set, otherwise `standalone` |
+| `--cluster-node-id <ID>` | `RAAHI_CLUSTER_NODE_ID` | Unique node identifier within the cluster |
+| `--cluster-id <ID>` | `RAAHI_CLUSTER_ID` | Logical cluster name for Chitchat gossip membership. Default: `raahi` |
+| `--gossip-addr <ADDR>` | `RAAHI_GOSSIP_ADDR` | UDP bind address for encrypted Chitchat gossip |
+| `--gossip-advertise-addr <ADDR>` | `RAAHI_GOSSIP_ADVERTISE_ADDR` | Advertised UDP gossip address. Defaults to `--gossip-addr` |
+| `--cluster-seed <ADDR>` | `RAAHI_CLUSTER_SEEDS` | Comma-separated or repeated gossip seed addresses |
+| `--cluster-secret <SECRET>` | `RAAHI_CLUSTER_SECRET` | Shared cluster secret (required whenever clustering or gossip is enabled) |
+| `--cluster-secret-file <PATH>` | `RAAHI_CLUSTER_SECRET_FILE` | File containing the shared cluster secret (preferred over `--cluster-secret`) |
+| `--primary-url <URL>` | `RAAHI_PRIMARY_URL` | Primary admin base URL (required for workers; must use `https://` unless loopback or `--allow-insecure-cluster-http`) |
+| `--peer-admin-url <URL>` | `RAAHI_PEER_ADMIN_URL` | Reachable admin URL advertised to peers for scatter-gather metrics and requests |
+| `--snapshot-cache <PATH>` | `RAAHI_SNAPSHOT_CACHE` | AEAD-encrypted disk cache (`0600`) for Worker snapshots |
+| `--snapshot-cache-max-age-secs <N>` | `RAAHI_SNAPSHOT_CACHE_MAX_AGE_SECS` | Maximum accepted age for an offline Worker snapshot cache. Default: `86400` |
+| `--worker-auth-max-staleness-secs <N>` | `RAAHI_WORKER_AUTH_MAX_STALENESS_SECS` | Maximum age before Worker admin auth fails closed (`0` disables age expiry). Default: `300` |
+| `--allow-insecure-cluster-http` | `RAAHI_ALLOW_INSECURE_CLUSTER_HTTP` | Allow plaintext `http://` for non-loopback cluster URLs. Default: `false` |
+| `--acme-alpn-min-peers <N>` | `RAAHI_ACME_ALPN_MIN_PEERS` | Minimum live gossip peers that must acknowledge an ACME TLS-ALPN-01 challenge before CA validation (`0` waits for all live peers). Requires `--gossip-addr` when `> 0` |
+| `--gossip-interval-ms <N>` | `RAAHI_GOSSIP_INTERVAL_MS` | Chitchat gossip sync interval in milliseconds. Default: `200` |
 
 ## Client commands
 

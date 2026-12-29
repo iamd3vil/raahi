@@ -70,4 +70,13 @@ Protect the database and any export created with `include_secrets=true`.
 
 Raahi uses Pingora for proxying and Axum for the management API. An atomic pointer replaces the active configuration when settings change. The web UI is built with Svelte.
 
+## Multi-instance clustering
+
+Raahi runs standalone by default, or in a cluster without requiring an external database:
+
+- **Primary + Workers:** One Primary node owns SQLite, runs service discovery and ACME renewals, and publishes coherent snapshots (routes, targets, plugins, TLS certificates, WASM modules, and auth state) over HTTPS + SSE to read-only Worker nodes. Workers can persist an AEAD-encrypted offline cache to survive Primary restarts.
+- **Encrypted UDP gossip:** Nodes exchange rate-limit deltas (`pingora-limits` exact counters and Count-Min Sketch), proxy-cache purge generations, ACME TLS-ALPN-01 validation certificates, session revocations, and peer metadata over AEAD-encrypted Chitchat UDP gossip. The request hot path stays completely local.
+
+See the [multi-instance clustering guide](/guides/clustering/) for setup and topologies.
+
 These details are useful when changing Raahi itself. Operators use the same routes, policies, and settings regardless of the implementation.

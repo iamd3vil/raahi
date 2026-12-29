@@ -48,7 +48,7 @@ docker run --rm \
   --http3
 ```
 
-When HTTP/3 is active, HTTPS responses advertise `Alt-Svc: h3=":<port>"; ma=86400` so clients can upgrade. The QUIC listener runs on `rustls` and shares the live SNI certificate store with the HTTPS listener, so certificate updates apply without a restart. Toggling `http3_enabled` itself requires a restart.
+When HTTP/3 is active, HTTPS responses advertise `Alt-Svc: h3=":<port>"; ma=86400` so clients can upgrade. If the HTTP/3 UDP socket fails to bind, Raahi suppresses the `Alt-Svc` header and reports `http3_bind_failed: true` on `/readyz` and `/api/v1/cluster/status`. The QUIC listener runs on `rustls` and shares the live SNI certificate store with the HTTPS listener, so certificate updates apply without a restart. Toggling `http3_enabled` itself requires a restart.
 
 ## Select a certificate by hostname
 
@@ -96,6 +96,8 @@ ZeroSSL requires External Account Binding credentials and uses DNS-01 in Raahi. 
 ## Renewal schedule
 
 Raahi tries to issue missing certificates when it starts. It then checks every six hours and renews certificates with fewer than 30 days left. The HTTPS listener uses the new certificate without restarting.
+
+In a [multi-instance cluster](/guides/clustering/), only the Primary runs ACME issuance and renewal. For `tls-alpn-01` challenges, Primary replicates the temporary validation certificate to gossip peers and waits for peer acknowledgments (at least `--acme-alpn-min-peers` when set) before asking the CA to validate, so any node behind a load balancer can answer the challenge. Every peer answering TLS-ALPN-01 challenges must have HTTPS enabled. Once issued, the renewed certificate propagates to all Workers via snapshot sync.
 
 ## Protect certificate secrets
 

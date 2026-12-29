@@ -60,7 +60,7 @@ mod tests {
             }
         }
         assert_eq!(
-            operations, 85,
+            operations, 87,
             "contract must cover every registered operation"
         );
     }

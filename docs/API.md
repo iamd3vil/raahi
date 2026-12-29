@@ -50,8 +50,30 @@ set, unknown users whose email domain is in `allowed_domains` are created on fir
 The redirect URI is derived from `X-Forwarded-Proto`/`X-Forwarded-Host` (or `Host`), so it
 matches whatever hostname the UI is served from.
 
-`/healthz`, `/metrics`, `/openapi.yaml`, `/docs`, `/api/v1/admin/status`, and the
+`/healthz`, `/readyz`, `/metrics`, `/openapi.yaml`, `/docs`, `/api/v1/admin/status`, and the
 login/SSO endpoints are always open.
+
+## Multi-instance clustering
+
+Raahi runs standalone by default, or in a cluster (Primary + read-only Workers, or peer-only
+gossip) using `--cluster-role`, `--gossip-addr`, `--primary-url`, and `--cluster-secret-file`.
+
+- `GET /readyz` (unauthenticated) returns `200 OK` when ready or `503 Service Unavailable`
+  with readiness fields (`ready`, `snapshot_ready`, `gossip_healthy`, `listener_restart_required`,
+  `listener_drift_reasons`, `http3_bind_failed`, `consecutive_sync_failures`, `auth_stale`).
+- `GET /api/v1/cluster/status` returns node role, cluster readiness, gossip peer membership,
+  applied config/certificate versions, and snapshot sync state.
+- `GET /api/v1/metrics` and `GET /api/v1/requests` aggregate across live peers with an
+  advertised `--peer-admin-url`; pass `?local=true` for the queried node only. Partial peer
+  failures are reported via the `x-raahi-cluster-peers-failed` response header.
+- `POST /api/v1/cache/purge` broadcasts a cluster-wide purge generation when gossip is enabled
+  (returning `"broadcast": true`).
+- Read-only Workers reject configuration writes (other than `/api/v1/cache/purge` and
+  `/api/v1/auth/logout`) and Primary-only database reads (`/users`, `/export`, `/config/current`,
+  `/acme/*`, `/discovery-sources`, `*/credentials`, `/wasm-modules`) with `409 Conflict` and
+  `{"error": "...", "primary_url": "..."}`.
+- Internal `/internal/cluster/*` replication and telemetry endpoints are mounted only when
+  clustering or gossip is enabled and require tokens derived from the shared cluster secret.
 
 ## ACME providers and registration
 
@@ -214,7 +236,7 @@ discovery configs.
 ## Operational details
 
 - Successful creates, updates, and deletes return `200`. Deletes return `{"deleted":true}`.
-- Application errors use `{"error":"message"}` with `400`, `401`, `403`, `404`, `429`, or `500`.
+- Application errors use `{"error":"message"}` with `400`, `401`, `403`, `404`, `409`, `429`, `500`, or `503`.
 - Collection endpoints are currently unpaginated. `/requests` alone accepts `limit`, defaulting
   to 100 and capped at 500.
 - Basic/JWT credential secrets, certificate private keys, and WASM bytes are never returned by
