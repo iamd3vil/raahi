@@ -13,11 +13,11 @@
 //! Service handlers additionally require `admin` for writes involving static
 //! services, because choosing a root grants read access to host files.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use arc_swap::ArcSwap;
@@ -52,8 +52,17 @@ const MAX_LOGIN_FAILURE_IPS: usize = 4096;
 const MAX_REVOKED_SESSIONS: usize = 4096;
 /// Cap on in-flight Worker-local minted session cache entries awaiting next snapshot.
 const MAX_LOCAL_MINTED_SESSIONS: usize = 4096;
+/// Maximum reconciliation lifetime (seconds) for a newly minted Worker-local session
+/// awaiting Primary snapshot propagation (never retained for 7 days, R3-1).
+const LOCAL_MINTED_SESSION_TTL_SECS: u64 = 15;
+/// Maximum retained superseded Primary incarnations tracked for stale RPC rejection.
+const MAX_SUPERSEDED_INCARNATIONS: usize = 64;
 /// Maximum concurrent bcrypt password verifications per node (bounds CPU / blocking pool).
 const MAX_CONCURRENT_BCRYPT: usize = 8;
+/// Maximum total admitted + queued password login verifications per node (R3-9).
+const MAX_QUEUED_LOGINS: usize = 32;
+/// Default Worker administrative authorization freshness limit in seconds (5 minutes, R3-10).
+pub const DEFAULT_WORKER_AUTH_MAX_STALENESS_SECS: u64 = 300;
 /// bcrypt hash of an unguessable string; verified against when the email is
 /// unknown so a login attempt costs the same either way.
 const DUMMY_HASH: &str = "$2b$12$C6UzMDM.H6dfI/f/IKxGhuRl0Zdk1o0yZ9Yq0N3v5pC1eWq3PQjJa";
@@ -95,10 +104,13 @@ pub(crate) struct ClusterSessionClaims {
 struct LocalMintedSession {
     user_id: Id,
     exp_unix: u64,
+    /// Short explicit reconciliation deadline (R3-1): pending entries never outlive this.
+    deadline_unix: u64,
     user: User,
     /// Primary incarnation + snapshot `cert_version` at which Primary persisted this
-    /// session; once the Worker applies a snapshot from the SAME incarnation with
-    /// `cert_version >= min_cert_version`, `replicated_sessions` becomes strictly authoritative.
+    /// session; once the Worker applies a snapshot from a NEW incarnation OR from the
+    /// SAME incarnation with `cert_version >= min_cert_version`, `replicated_sessions`
+    /// becomes strictly authoritative.
     incarnation: String,
     min_cert_version: u64,
 }
@@ -107,15 +119,35 @@ struct LocalMintedSession {
 struct LocalMintedState {
     applied_incarnation: String,
     applied_cert_version: u64,
+    /// Incarnations already superseded by a newer Primary incarnation (R3-1).
+    superseded_incarnations: HashSet<String>,
     sessions: HashMap<String, LocalMintedSession>,
 }
+
+/// Immutable atomic snapshot of Worker replicated auth state (prevents torn reads
+/// across token/user/SSO/session transitions, Section 5).
+#[derive(Clone, Default)]
+struct WorkerAuthView {
+    fail_closed: bool,
+    admin_token_hash: Option<String>,
+    has_users: bool,
+    sso: Option<SsoConfig>,
+    users: Vec<User>,
+    sessions: HashMap<String, (Id, u64)>,
+}
+
+/// Per-IP `(reset_gen, count)` map for one login-failure epoch.
+type LoginCountMap = HashMap<String, (u32, u32)>;
 
 #[derive(Default)]
 struct LoginFailuresState {
     local_epoch: u64,
-    local: HashMap<String, u32>,
-    /// Replicated peer login failure snapshots: peer_id -> (epoch, ip -> count).
-    peers: HashMap<String, (u64, HashMap<String, u32>)>,
+    /// Local per-IP `(reset_gen, count)` in `local_epoch` (R3-17).
+    local: LoginCountMap,
+    /// In-flight uncompleted login verifications per IP (R3-9).
+    in_flight: HashMap<String, u32>,
+    /// Replicated peer login failure snapshots: peer_id -> (epoch, ip -> (reset_gen, count)).
+    peers: HashMap<String, (u64, LoginCountMap)>,
 }
 
 impl LoginFailuresState {
@@ -129,6 +161,33 @@ impl LoginFailuresState {
         self.peers
             .retain(|_, (epoch, _)| *epoch >= min_epoch && *epoch <= max_epoch);
     }
+
+    fn recorded_failures(&self, ip: &str) -> u32 {
+        let mut total = self.local.get(ip).map_or(0, |(_, c)| *c);
+        for (_, counts) in self.peers.values() {
+            total = total.saturating_add(counts.get(ip).map_or(0, |(_, c)| *c));
+        }
+        total
+    }
+}
+
+/// RAII reservation decrementing `in_flight[ip]` on completion or cancellation (R3-9).
+pub(crate) struct LoginAttemptGuard {
+    auth: Arc<AuthState>,
+    ip: String,
+}
+
+impl Drop for LoginAttemptGuard {
+    fn drop(&mut self) {
+        if let Ok(mut state) = self.auth.login_failures.lock()
+            && let Some(n) = state.in_flight.get_mut(&self.ip)
+        {
+            *n = n.saturating_sub(1);
+            if *n == 0 {
+                state.in_flight.remove(&self.ip);
+            }
+        }
+    }
 }
 
 /// Live auth configuration shared by the guard middleware and the handlers that
@@ -136,22 +195,24 @@ impl LoginFailuresState {
 pub struct AuthState {
     /// Logical cluster ID scoping derived session/SSO keys and claims (R2-11).
     pub cluster_id: String,
+    /// `true` when running on a Worker node (uses atomic `worker_view` + freshness).
+    worker_mode: bool,
     /// SHA-256 hex of the admin token; `None` = token auth off.
     pub admin_hash: ArcSwap<Option<String>>,
     /// Whether any user rows exist (auth is enforced iff token or users).
     pub has_users: AtomicBool,
-    /// When `true` (Worker before receiving authoritative Primary auth snapshot),
-    /// auth fails closed and never falls back to open admin access.
-    worker_fail_closed: AtomicBool,
     pub sso: ArcSwap<Option<SsoConfig>>,
-    /// Replicated user directory on Workers (updated from Primary's `ClusterSnapshot`).
-    replicated_users: ArcSwap<Vec<User>>,
-    /// Replicated active session table on Workers (`sid_hash -> (user_id, expires_at_unix)`).
-    replicated_sessions: ArcSwap<HashMap<String, (Id, u64)>>,
+    /// Atomic replicated auth view on Workers (single ArcSwap swap on update).
+    worker_view: ArcSwap<WorkerAuthView>,
+    /// Unix timestamp of the last authoritative confirmation from Primary (or cached
+    /// snapshot's authenticated `saved_at_unix`, R3-10).
+    auth_confirmed_unix: AtomicU64,
+    /// Maximum tolerated staleness (seconds) for Worker admin authorization (0 = disabled).
+    worker_auth_max_staleness_secs: u64,
     /// Short-lived cache on Workers for sessions just minted by Primary via internal RPC
     /// before the snapshot carrying `(incarnation, min_cert_version)` arrives.
     local_minted_sessions: Mutex<LocalMintedState>,
-    /// Epoch-aligned failed password logins (local + peer-replicated).
+    /// Epoch-aligned failed password logins (local + peer-replicated + in-flight).
     login_failures: Mutex<LoginFailuresState>,
     /// 256-bit AEAD key used to seal stateless OIDC login-flow cookies.
     sso_cookie_key: [u8; 32],
@@ -159,10 +220,12 @@ pub struct AuthState {
     cluster_session_key: Option<[u8; 32]>,
     /// Revoked cluster session IDs (`sid -> exp_unix`), replicated via gossip for fast convergence.
     revoked_sessions: Mutex<HashMap<String, u64>>,
-    /// Trusted proxy peer IPs allowed to supply `X-Forwarded-For` for login throttling (R2-10).
+    /// Trusted proxy peer IPs allowed to supply `X-Forwarded-For` for login throttling (R2-10, R3-11).
     trusted_proxies: Arc<Vec<IpAddr>>,
-    /// Bounds concurrent bcrypt verifications to protect Tokio's blocking pool (R2-10).
+    /// Bounds concurrent bcrypt verifications (owned permits moved into blocking closures, R3-9).
     bcrypt_sem: Arc<Semaphore>,
+    /// Bounds total admitted + queued login verification requests (R3-9).
+    login_queue_sem: Arc<Semaphore>,
     /// Cached OIDC discovery document for the configured issuer.
     pub(crate) discovery: Mutex<Option<crate::sso::Discovery>>,
     pub(crate) http: reqwest::Client,
@@ -185,12 +248,13 @@ impl AuthState {
             .map(|s| derive_session_key(cluster_id, s));
         AuthState {
             cluster_id: cluster_id.to_string(),
+            worker_mode: false,
             admin_hash: ArcSwap::from_pointee(admin_hash),
             has_users: AtomicBool::new(has_users),
-            worker_fail_closed: AtomicBool::new(false),
             sso: ArcSwap::from_pointee(sso),
-            replicated_users: ArcSwap::from_pointee(Vec::new()),
-            replicated_sessions: ArcSwap::from_pointee(HashMap::new()),
+            worker_view: ArcSwap::from_pointee(WorkerAuthView::default()),
+            auth_confirmed_unix: AtomicU64::new(0),
+            worker_auth_max_staleness_secs: DEFAULT_WORKER_AUTH_MAX_STALENESS_SECS,
             local_minted_sessions: Mutex::new(LocalMintedState::default()),
             login_failures: Mutex::new(LoginFailuresState {
                 local_epoch: current_login_epoch(),
@@ -201,6 +265,7 @@ impl AuthState {
             revoked_sessions: Mutex::new(HashMap::new()),
             trusted_proxies: Arc::new(Vec::new()),
             bcrypt_sem: Arc::new(Semaphore::new(MAX_CONCURRENT_BCRYPT)),
+            login_queue_sem: Arc::new(Semaphore::new(MAX_QUEUED_LOGINS)),
             discovery: Mutex::new(None),
             http: reqwest::Client::builder()
                 .timeout(Duration::from_secs(10))
@@ -213,8 +278,12 @@ impl AuthState {
     /// Construct a Worker `AuthState` that fails closed until Primary's authoritative
     /// `ClusterAuthSnapshot` is applied via [`Self::apply_cluster_auth`].
     pub fn new_worker(cluster_id: &str, cluster_secret: Option<&str>) -> Self {
-        let st = Self::with_cluster_secret(None, false, None, cluster_id, cluster_secret);
-        st.worker_fail_closed.store(true, Ordering::Release);
+        let mut st = Self::with_cluster_secret(None, false, None, cluster_id, cluster_secret);
+        st.worker_mode = true;
+        st.worker_view.store(Arc::new(WorkerAuthView {
+            fail_closed: true,
+            ..Default::default()
+        }));
         st
     }
 
@@ -224,24 +293,52 @@ impl AuthState {
         self
     }
 
+    /// Override the maximum age (seconds) of Worker authorization state before
+    /// admin requests fail closed with `503` (0 disables staleness expiry, R3-10).
+    pub fn with_worker_auth_max_staleness(mut self, max_staleness_secs: u64) -> Self {
+        self.worker_auth_max_staleness_secs = max_staleness_secs;
+        self
+    }
+
     pub fn is_trusted_proxy(&self, ip: IpAddr) -> bool {
         self.trusted_proxies.contains(&ip)
     }
 
-    /// Apply authoritative Primary auth state onto a Worker.
+    /// Record authoritative freshness confirmation from Primary (`200 OK` or `304`, R3-10).
+    pub fn confirm_auth_freshness(&self, confirmed_at_unix: u64) {
+        self.auth_confirmed_unix
+            .fetch_max(confirmed_at_unix, Ordering::AcqRel);
+    }
+
+    pub fn auth_confirmed_unix(&self) -> u64 {
+        self.auth_confirmed_unix.load(Ordering::Acquire)
+    }
+
+    /// Whether a Worker's administrative authorization state has exceeded its freshness
+    /// deadline (R3-10). Standalone/Primary nodes are always authoritative (never stale).
+    pub fn is_auth_stale(&self) -> bool {
+        if !self.worker_mode || self.worker_auth_max_staleness_secs == 0 {
+            return false;
+        }
+        let view = self.worker_view.load();
+        if view.fail_closed {
+            return false;
+        }
+        let confirmed = self.auth_confirmed_unix.load(Ordering::Acquire);
+        if confirmed == 0 {
+            return true;
+        }
+        now_unix_secs().saturating_sub(confirmed) > self.worker_auth_max_staleness_secs
+    }
+
+    /// Apply authoritative Primary auth state onto a Worker atomically (R3-1, R3-10, Section 5).
     pub fn apply_cluster_auth(
         &self,
         auth: &ClusterAuthSnapshot,
         snapshot_incarnation: &str,
         snapshot_cert_version: u64,
+        confirmed_at_unix: u64,
     ) {
-        self.admin_hash.store(Arc::new(auth.admin_token_hash.clone()));
-        self.has_users.store(auth.has_users, Ordering::Release);
-        let prev_sso = self.sso.load();
-        if prev_sso.as_ref() != &auth.sso {
-            self.set_sso(auth.sso.clone());
-        }
-        self.replicated_users.store(Arc::new(auth.users.clone()));
         let now = now_unix_secs();
         let sess_map: HashMap<String, (Id, u64)> = auth
             .active_sessions
@@ -249,27 +346,67 @@ impl AuthState {
             .filter(|s| s.expires_at_unix > now)
             .map(|s| (s.sid_hash.clone(), (s.user_id, s.expires_at_unix)))
             .collect();
-        self.replicated_sessions.store(Arc::new(sess_map));
+        let prev_sso = self.sso.load();
+        let sso_changed = prev_sso.as_ref() != &auth.sso;
+        let new_view = WorkerAuthView {
+            fail_closed: false,
+            admin_token_hash: auth.admin_token_hash.clone(),
+            has_users: auth.has_users,
+            sso: auth.sso.clone(),
+            users: auth.users.clone(),
+            sessions: sess_map,
+        };
+        // Atomically swap the complete Worker auth view first.
+        self.worker_view.store(Arc::new(new_view));
+        // Mirror legacy fields used by status / SSO discovery cache.
+        self.admin_hash.store(Arc::new(auth.admin_token_hash.clone()));
+        self.has_users.store(auth.has_users, Ordering::Release);
+        if sso_changed {
+            self.set_sso(auth.sso.clone());
+        }
+        if confirmed_at_unix > 0 {
+            self.confirm_auth_freshness(confirmed_at_unix);
+        }
         self.advance_auth_watermark(snapshot_incarnation, snapshot_cert_version);
-        self.worker_fail_closed.store(false, Ordering::Release);
     }
 
     /// Advance the applied `(incarnation, cert_version)` watermark on a Worker and
-    /// prune any locally cached newly-minted sessions now superseded by the snapshot.
+    /// immediately invalidate pending sessions from superseded incarnations or
+    /// covered revisions (R3-1).
     pub fn advance_auth_watermark(&self, snapshot_incarnation: &str, snapshot_cert_version: u64) {
         let now = now_unix_secs();
         let mut local = self.local_minted_sessions.lock().unwrap();
-        local.applied_incarnation = snapshot_incarnation.to_string();
+        let incarnation_changed = !snapshot_incarnation.is_empty()
+            && !local.applied_incarnation.is_empty()
+            && local.applied_incarnation != snapshot_incarnation;
+        if incarnation_changed {
+            let old = std::mem::take(&mut local.applied_incarnation);
+            if local.superseded_incarnations.len() >= MAX_SUPERSEDED_INCARNATIONS {
+                local.superseded_incarnations.clear();
+            }
+            local.superseded_incarnations.insert(old);
+            // Any pending session from an older incarnation is now superseded by the new
+            // authoritative Primary snapshot (R3-1).
+            local
+                .sessions
+                .retain(|_, entry| entry.incarnation == snapshot_incarnation);
+        }
+        if !snapshot_incarnation.is_empty() {
+            local.applied_incarnation = snapshot_incarnation.to_string();
+        }
         local.applied_cert_version = snapshot_cert_version;
+        let applied_inc = local.applied_incarnation.clone();
         local.sessions.retain(|_, entry| {
             entry.exp_unix > now
-                && (entry.incarnation != snapshot_incarnation
+                && entry.deadline_unix > now
+                && (entry.incarnation != applied_inc
                     || entry.min_cert_version > snapshot_cert_version)
         });
     }
 
-    /// Cache a session just minted by Primary via internal RPC on a Worker so it works
-    /// immediately before the snapshot carrying `(incarnation, min_cert_version)` arrives.
+    /// Cache a session just minted by Primary via internal RPC on a Worker for a short
+    /// bounded reconciliation window (15s) until the snapshot carrying
+    /// `(incarnation, min_cert_version)` arrives. Refuses obsolete incarnations (R3-1).
     pub(crate) fn register_local_cluster_session(
         &self,
         sid_hash: String,
@@ -280,25 +417,38 @@ impl AuthState {
         min_cert_version: u64,
     ) {
         let now = now_unix_secs();
-        if exp_unix <= now {
+        if exp_unix <= now || incarnation.is_empty() {
             return;
         }
         let mut local = self.local_minted_sessions.lock().unwrap();
-        local.sessions.retain(|_, entry| entry.exp_unix > now);
+        // Reject delayed RPC responses from an already-superseded incarnation or revision (R3-1).
+        if local.superseded_incarnations.contains(&incarnation) {
+            return;
+        }
+        if incarnation == local.applied_incarnation
+            && min_cert_version <= local.applied_cert_version
+        {
+            return;
+        }
+        local
+            .sessions
+            .retain(|_, entry| entry.exp_unix > now && entry.deadline_unix > now);
         if local.sessions.len() >= MAX_LOCAL_MINTED_SESSIONS
             && let Some(oldest) = local
                 .sessions
                 .iter()
-                .min_by_key(|(_, e)| e.exp_unix)
+                .min_by_key(|(_, e)| e.deadline_unix)
                 .map(|(k, _)| k.clone())
         {
             local.sessions.remove(&oldest);
         }
+        let deadline_unix = exp_unix.min(now.saturating_add(LOCAL_MINTED_SESSION_TTL_SECS));
         local.sessions.insert(
             sid_hash,
             LocalMintedSession {
                 user_id,
                 exp_unix,
+                deadline_unix,
                 user,
                 incarnation,
                 min_cert_version,
@@ -321,22 +471,36 @@ impl AuthState {
     ) -> Option<User> {
         let now = now_unix_secs();
         let norm_claim_email = raahi_store::normalize_email(&claims.email);
-        if let Some(&(uid, exp)) = self.replicated_sessions.load().get(sid_hash)
+        let view = self.worker_view.load();
+        if view.fail_closed {
+            return None;
+        }
+        if let Some(&(uid, exp)) = view.sessions.get(sid_hash)
             && uid == claims.user_id
             && exp > now
-            && let Some(user) = self.find_replicated_user_by_id(uid)
+            && let Some(user) = view.users.iter().find(|u| u.id == uid)
             && raahi_store::normalize_email(&user.email) == norm_claim_email
         {
-            return Some(user);
+            return Some(user.clone());
         }
         let local = self.local_minted_sessions.lock().unwrap();
         if let Some(entry) = local.sessions.get(sid_hash)
+            && entry.exp_unix > now
+            && entry.deadline_unix > now
+            && !local.superseded_incarnations.contains(&entry.incarnation)
             && (entry.incarnation != local.applied_incarnation
                 || entry.min_cert_version > local.applied_cert_version)
             && entry.user_id == claims.user_id
-            && entry.exp_unix > now
             && raahi_store::normalize_email(&entry.user.email) == norm_claim_email
         {
+            // Prefer live replicated user record (never return a stale elevated role)
+            // when the same incarnation's directory already contains this user (R3-1).
+            if entry.incarnation == local.applied_incarnation
+                && let Some(live) = view.users.iter().find(|u| u.id == entry.user_id)
+                && raahi_store::normalize_email(&live.email) == norm_claim_email
+            {
+                return Some(live.clone());
+            }
             return Some(entry.user.clone());
         }
         None
@@ -344,16 +508,18 @@ impl AuthState {
 
     pub fn find_replicated_user_by_email(&self, email: &str) -> Option<User> {
         let norm = raahi_store::normalize_email(email);
-        self.replicated_users
+        self.worker_view
             .load()
+            .users
             .iter()
             .find(|u| raahi_store::normalize_email(&u.email) == norm)
             .cloned()
     }
 
     pub fn find_replicated_user_by_id(&self, id: Id) -> Option<User> {
-        self.replicated_users
+        self.worker_view
             .load()
+            .users
             .iter()
             .find(|u| u.id == id)
             .cloned()
@@ -364,9 +530,27 @@ impl AuthState {
     }
 
     pub fn enabled(&self) -> bool {
-        self.worker_fail_closed.load(Ordering::Acquire)
-            || self.admin_hash.load().is_some()
-            || self.has_users.load(Ordering::Relaxed)
+        if self.worker_mode {
+            let view = self.worker_view.load();
+            return view.fail_closed || view.admin_token_hash.is_some() || view.has_users;
+        }
+        self.admin_hash.load().is_some() || self.has_users.load(Ordering::Relaxed)
+    }
+
+    pub fn admin_token_hash(&self) -> Option<String> {
+        if self.worker_mode {
+            self.worker_view.load().admin_token_hash.clone()
+        } else {
+            self.admin_hash.load().as_ref().clone()
+        }
+    }
+
+    pub fn current_sso(&self) -> Option<SsoConfig> {
+        if self.worker_mode {
+            self.worker_view.load().sso.clone()
+        } else {
+            self.sso.load().as_ref().clone()
+        }
     }
 
     pub fn set_sso(&self, cfg: Option<SsoConfig>) {
@@ -484,11 +668,35 @@ impl AuthState {
     fn login_blocked_at(&self, ip: &str, now_epoch: u64) -> bool {
         let mut state = self.login_failures.lock().unwrap();
         state.advance_to(now_epoch);
-        let mut total = state.local.get(ip).copied().unwrap_or(0);
-        for (_, counts) in state.peers.values() {
-            total = total.saturating_add(counts.get(ip).copied().unwrap_or(0));
+        let in_flight = state.in_flight.get(ip).copied().unwrap_or(0);
+        state.recorded_failures(ip).saturating_add(in_flight) >= LOGIN_MAX_FAILURES
+    }
+
+    /// Atomically reserve an in-flight login attempt for `ip` if `(recorded + in_flight) < LOGIN_MAX_FAILURES` (R3-9).
+    pub(crate) fn try_reserve_login_attempt(
+        self: &Arc<Self>,
+        ip: &str,
+    ) -> Option<LoginAttemptGuard> {
+        let now_epoch = current_login_epoch();
+        let mut state = self.login_failures.lock().unwrap();
+        state.advance_to(now_epoch);
+        let in_flight = state.in_flight.get(ip).copied().unwrap_or(0);
+        if state.recorded_failures(ip).saturating_add(in_flight) >= LOGIN_MAX_FAILURES {
+            return None;
         }
-        total >= LOGIN_MAX_FAILURES
+        *state.in_flight.entry(ip.to_string()).or_insert(0) += 1;
+        Some(LoginAttemptGuard {
+            auth: self.clone(),
+            ip: ip.to_string(),
+        })
+    }
+
+    /// Check recorded failures only (used after acquiring a bcrypt permit while holding a reservation).
+    fn recorded_login_blocked(&self, ip: &str) -> bool {
+        let now_epoch = current_login_epoch();
+        let mut state = self.login_failures.lock().unwrap();
+        state.advance_to(now_epoch);
+        state.recorded_failures(ip) >= LOGIN_MAX_FAILURES
     }
 
     pub(crate) fn record_login_failure(&self, ip: &str) {
@@ -503,12 +711,12 @@ impl AuthState {
             && let Some(coldest) = state
                 .local
                 .iter()
-                .min_by_key(|(_, c)| **c)
+                .min_by_key(|(_, (_, c))| *c)
                 .map(|(k, _)| k.clone())
         {
             state.local.remove(&coldest);
         }
-        let count = state.local.entry(ip.to_string()).or_insert(0);
+        let (_, count) = state.local.entry(ip.to_string()).or_insert((0, 0));
         *count = count.saturating_add(1);
     }
 
@@ -519,10 +727,16 @@ impl AuthState {
     fn clear_login_failures_at(&self, ip: &str, now_epoch: u64) {
         let mut state = self.login_failures.lock().unwrap();
         state.advance_to(now_epoch);
-        state.local.remove(ip);
+        if let Some((rgen, count)) = state.local.get_mut(ip) {
+            // Bump per-IP reset generation and set count=0 so peers clear THIS IP
+            // even while other IPs still have failures in this epoch (R3-17).
+            *rgen = rgen.saturating_add(1);
+            *count = 0;
+        }
     }
 
-    /// Export current epoch and local per-IP login failure counts for cluster gossip.
+    /// Export current epoch and local per-IP login failure counts (with reset generations)
+    /// for cluster gossip (R3-17).
     pub fn export_login_failures(&self) -> (u64, Vec<(String, u32)>) {
         self.export_login_failures_at(current_login_epoch())
     }
@@ -530,19 +744,32 @@ impl AuthState {
     fn export_login_failures_at(&self, now_epoch: u64) -> (u64, Vec<(String, u32)>) {
         let mut state = self.login_failures.lock().unwrap();
         state.advance_to(now_epoch);
+        // If no IP has active failures left in this epoch, return empty so `lf:<epoch>`
+        // vanishes cleanly (zero wire cost and clears all entries on peers).
+        if !state.local.values().any(|(_, c)| *c > 0) {
+            return (state.local_epoch, Vec::new());
+        }
         let counts = state
             .local
             .iter()
-            .map(|(ip, &count)| (ip.clone(), count))
+            .filter(|(_, (rgen, count))| *count > 0 || *rgen > 0)
+            .map(|(ip, &(rgen, count))| {
+                let key = if rgen == 0 {
+                    ip.clone()
+                } else {
+                    format!("{ip}#{rgen}")
+                };
+                (key, count)
+            })
             .collect();
         (state.local_epoch, counts)
     }
 
     /// Idempotently apply a peer's login failure snapshot for `epoch`.
     ///
-    /// Within the same epoch, non-empty updates merge monotonically via `max` so
-    /// truncated gossip payloads can never erase failure counts for other IPs (R2-20).
-    /// An empty `counts` slice (from a vanished `lf:<epoch>` key) clears the peer's entries.
+    /// Uses per-IP `(reset_gen, count)` so truncated gossip payloads never erase counts
+    /// (monotonic `max` within same `reset_gen`), while intentional per-IP clears
+    /// (higher `reset_gen` with `count == 0`) propagate even when other IPs remain (R3-17).
     pub fn apply_peer_login_failures(
         &self,
         peer_id: &str,
@@ -578,31 +805,46 @@ impl AuthState {
             state.peers.insert(peer_id.to_string(), (epoch, HashMap::new()));
             return;
         }
-        let filtered: Vec<(String, u32)> = counts
+        let parsed: Vec<(String, u32, u32)> = counts
             .iter()
-            .filter(|(ip, count)| *count > 0 && is_valid_login_key(ip))
+            .filter_map(|(raw_key, count)| {
+                let (ip, rgen) = parse_login_key_with_gen(raw_key)?;
+                if *count == 0 && rgen == 0 {
+                    return None;
+                }
+                Some((ip, rgen, *count))
+            })
             .take(MAX_LOGIN_FAILURE_IPS)
-            .map(|(ip, count)| (ip.clone(), *count))
             .collect();
-        if filtered.is_empty() {
+        if parsed.is_empty() {
             state.peers.insert(peer_id.to_string(), (epoch, HashMap::new()));
             return;
         }
         match state.peers.get_mut(peer_id) {
             Some((existing_epoch, existing_map)) if *existing_epoch == epoch => {
-                for (ip, count) in filtered {
+                for (ip, rgen, count) in parsed {
                     if !existing_map.contains_key(&ip) && existing_map.len() >= MAX_LOGIN_FAILURE_IPS
                     {
                         continue;
                     }
                     existing_map
                         .entry(ip)
-                        .and_modify(|c| *c = (*c).max(count))
-                        .or_insert(count);
+                        .and_modify(|(cur_gen, cur_count)| {
+                            if rgen > *cur_gen {
+                                *cur_gen = rgen;
+                                *cur_count = count;
+                            } else if rgen == *cur_gen {
+                                *cur_count = (*cur_count).max(count);
+                            }
+                        })
+                        .or_insert((rgen, count));
                 }
             }
             _ => {
-                let map: HashMap<String, u32> = filtered.into_iter().collect();
+                let mut map = HashMap::with_capacity(parsed.len());
+                for (ip, rgen, count) in parsed {
+                    map.insert(ip, (rgen, count));
+                }
                 state.peers.insert(peer_id.to_string(), (epoch, map));
             }
         }
@@ -616,6 +858,22 @@ impl AuthState {
 
 fn is_valid_login_key(key: &str) -> bool {
     key == "direct" || key.parse::<IpAddr>().is_ok()
+}
+
+fn parse_login_key_with_gen(raw: &str) -> Option<(String, u32)> {
+    if let Some((ip, gen_s)) = raw.rsplit_once('#') {
+        if is_valid_login_key(ip)
+            && let Ok(rgen) = gen_s.parse::<u32>()
+        {
+            return Some((ip.to_string(), rgen));
+        }
+        return None;
+    }
+    if is_valid_login_key(raw) {
+        Some((raw.to_string(), 0))
+    } else {
+        None
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -732,6 +990,14 @@ async fn authenticate(
     headers: &HeaderMap,
     query: Option<&str>,
 ) -> Result<Principal, Response> {
+    if state.cluster.role() == ClusterRole::Worker && state.auth.is_auth_stale() {
+        return Err((
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({ "error": "worker authorization state is stale; primary unreachable" })),
+        )
+            .into_response());
+    }
+
     if !state.auth.enabled() {
         return Ok(Principal {
             role: Role::Admin,
@@ -741,8 +1007,8 @@ async fn authenticate(
     }
 
     if let Some(token) = presented_token(headers, query) {
-        let expected = state.auth.admin_hash.load();
-        return match expected.as_ref() {
+        let expected = state.auth.admin_token_hash();
+        return match expected.as_deref() {
             Some(h) if digest_eq(&sha256_hex(&token), h) => Ok(Principal {
                 role: Role::Admin,
                 method: AuthMethod::Token,
@@ -825,19 +1091,30 @@ pub async fn guard(State(state): State<AppState>, mut req: Request, next: Next) 
 }
 
 /// Derive the client IP for login throttling: only honor `X-Forwarded-For` when the
-/// direct TCP peer is explicitly listed in `auth.trusted_proxies` (R2-10).
+/// direct TCP peer is explicitly listed in `auth.trusted_proxies`. Walks the chain
+/// right-to-left, stripping trusted proxy hops to pick the first untrusted client IP (R2-10, R3-11).
 fn client_ip(auth: &AuthState, peer: Option<SocketAddr>, headers: &HeaderMap) -> String {
     match peer {
         Some(addr) => {
-            if auth.is_trusted_proxy(addr.ip())
-                && let Some(forwarded) = headers
-                    .get("x-forwarded-for")
-                    .and_then(|h| h.to_str().ok())
-                    .and_then(|v| v.split(',').next())
+            if auth.is_trusted_proxy(addr.ip()) {
+                let chain: Vec<IpAddr> = headers
+                    .get_all("x-forwarded-for")
+                    .iter()
+                    .filter_map(|h| h.to_str().ok())
+                    .flat_map(|v| v.split(','))
                     .map(str::trim)
-                    .and_then(|s| s.parse::<IpAddr>().ok())
-            {
-                return forwarded.to_string();
+                    .filter_map(|s| s.parse::<IpAddr>().ok())
+                    .collect();
+                if let Some(untrusted) = chain
+                    .iter()
+                    .rev()
+                    .find(|ip| !auth.is_trusted_proxy(**ip))
+                {
+                    return untrusted.to_string();
+                }
+                if let Some(first) = chain.first() {
+                    return first.to_string();
+                }
             }
             addr.ip().to_string()
         }
@@ -859,13 +1136,18 @@ async fn hash_password(password: String) -> ApiResult<String> {
         .map_err(|e| ApiError::Internal(e.to_string()))
 }
 
+/// Run bcrypt verification holding an owned semaphore permit inside the blocking
+/// closure so cancelling the async future never releases concurrency early (R3-9).
 pub(crate) async fn verify_password(auth: &AuthState, password: String, hash: String) -> bool {
-    let Ok(_permit) = auth.bcrypt_sem.acquire().await else {
+    let Ok(permit) = auth.bcrypt_sem.clone().acquire_owned().await else {
         return false;
     };
-    tokio::task::spawn_blocking(move || bcrypt::verify(password, &hash).unwrap_or(false))
-        .await
-        .unwrap_or(false)
+    tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        bcrypt::verify(password, &hash).unwrap_or(false)
+    })
+    .await
+    .unwrap_or(false)
 }
 
 fn validate_password(p: &str) -> ApiResult<()> {
@@ -952,6 +1234,68 @@ pub async fn mint_authoritative_session(
     })
 }
 
+/// Conditionally mint a durable password-authenticated session ONLY if
+/// `users.password_hash` still equals `expected_hash` inside a single SQLite
+/// transaction (eliminates concurrent password-reset race, R3-2).
+pub(crate) async fn mint_authoritative_session_if_password_matches(
+    state: &AppState,
+    user: &User,
+    expected_hash: &str,
+) -> ApiResult<Option<MintedClusterSession>> {
+    if state.cluster.role() == ClusterRole::Worker {
+        return Err(ApiError::Internal(
+            "worker nodes must not mint sessions locally".into(),
+        ));
+    }
+    if let Some((token, sid_hash, exp_unix)) = state.auth.seal_cluster_session(user) {
+        let Some(live_user) = state
+            .store
+            .create_session_if_password_matches(
+                &sid_hash,
+                user.id,
+                expected_hash,
+                chrono::Duration::seconds(SESSION_TTL_SECS),
+            )
+            .await?
+        else {
+            return Ok(None);
+        };
+        let cert_version = crate::notify_auth_changed(state).await;
+        return Ok(Some(MintedClusterSession {
+            user: live_user,
+            session_token: token,
+            sid_hash,
+            expires_at_unix: exp_unix,
+            primary_incarnation: state.primary_incarnation.clone(),
+            cert_version,
+        }));
+    }
+
+    let token = random_hex(32);
+    let sid_hash = sha256_hex(&token);
+    let exp_unix = now_unix_secs().saturating_add(SESSION_TTL_SECS as u64);
+    let Some(live_user) = state
+        .store
+        .create_session_if_password_matches(
+            &sid_hash,
+            user.id,
+            expected_hash,
+            chrono::Duration::seconds(SESSION_TTL_SECS),
+        )
+        .await?
+    else {
+        return Ok(None);
+    };
+    Ok(Some(MintedClusterSession {
+        user: live_user,
+        session_token: token,
+        sid_hash,
+        expires_at_unix: exp_unix,
+        primary_incarnation: state.primary_incarnation.clone(),
+        cert_version: 0,
+    }))
+}
+
 /// Create a session for `user` on Primary/Standalone and produce the matching `Set-Cookie` value.
 pub async fn start_session(
     state: &AppState,
@@ -963,35 +1307,53 @@ pub async fn start_session(
 }
 
 /// Verify credentials against Primary's SQLite database and mint a durable session.
-/// Used both by direct Primary login and Primary's `/internal/cluster/auth/login` RPC.
+/// Reserves an in-flight login slot, bounds the admission queue, moves the bcrypt
+/// permit into the blocking task, re-checks failure budget, and conditionally inserts
+/// the session only if the verified password hash is still current (R3-2, R3-9).
 pub(crate) async fn verify_credentials_and_mint(
     s: &AppState,
     email: &str,
     password: String,
     ip: &str,
 ) -> ApiResult<Result<MintedClusterSession, StatusCode>> {
-    if s.auth.login_blocked(ip) {
+    let Ok(_queue_permit) = s.auth.login_queue_sem.try_acquire() else {
+        return Ok(Err(StatusCode::TOO_MANY_REQUESTS));
+    };
+    let Some(_attempt_guard) = s.auth.try_reserve_login_attempt(ip) else {
+        return Ok(Err(StatusCode::TOO_MANY_REQUESTS));
+    };
+    let Ok(bcrypt_permit) = s.auth.bcrypt_sem.clone().acquire_owned().await else {
+        return Ok(Err(StatusCode::SERVICE_UNAVAILABLE));
+    };
+    if s.auth.recorded_login_blocked(ip) {
         return Ok(Err(StatusCode::TOO_MANY_REQUESTS));
     }
+
     let user = s.store.get_user_by_email(email).await?;
     let hash = match &user {
         Some(u) => s.store.get_user_password_hash(u.id).await?,
         None => None,
     };
-    let ok = verify_password(
-        &s.auth,
-        password,
-        hash.clone().unwrap_or_else(|| DUMMY_HASH.into()),
-    )
+    let verify_hash = hash.clone().unwrap_or_else(|| DUMMY_HASH.into());
+    let ok = tokio::task::spawn_blocking(move || {
+        let _permit = bcrypt_permit;
+        bcrypt::verify(password, &verify_hash).unwrap_or(false)
+    })
     .await
+    .unwrap_or(false)
         && hash.is_some();
 
-    let Some(user) = user.filter(|_| ok) else {
+    let Some((user, expected_hash)) = user.zip(hash).filter(|_| ok) else {
         s.auth.record_login_failure(ip);
         return Ok(Err(StatusCode::UNAUTHORIZED));
     };
+    let Some(minted) =
+        mint_authoritative_session_if_password_matches(s, &user, &expected_hash).await?
+    else {
+        // Password was reset or user deleted while bcrypt verification was in flight (R3-2).
+        return Ok(Err(StatusCode::UNAUTHORIZED));
+    };
     s.auth.clear_login_failures(ip);
-    let minted = mint_authoritative_session(s, &user).await?;
     Ok(Ok(minted))
 }
 
@@ -999,14 +1361,14 @@ pub(crate) async fn verify_credentials_and_mint(
 
 /// Auth status for the UI's login screen (unauthenticated).
 pub async fn status(State(s): State<AppState>) -> Json<Value> {
-    let sso = s.auth.sso.load();
+    let sso = s.auth.current_sso();
     Json(json!({
         "auth_enabled": s.auth.enabled(),
-        "token_enabled": s.auth.admin_hash.load().is_some(),
+        "token_enabled": s.auth.admin_token_hash().is_some(),
         "users_exist": s.auth.has_users.load(Ordering::Relaxed),
         "sso": {
             "enabled": sso.is_some(),
-            "label": sso.as_ref().as_ref().map(|c| c.label.clone()).filter(|l| !l.is_empty()).unwrap_or_else(|| "SSO".into()),
+            "label": sso.as_ref().map(|c| c.label.clone()).filter(|l| !l.is_empty()).unwrap_or_else(|| "SSO".into()),
         },
     }))
 }
@@ -1285,7 +1647,7 @@ pub async fn update_user(
     };
     let user = s
         .store
-        .update_user(
+        .update_user_and_clear_sessions(
             id,
             &spec.email,
             spec.name.trim(),
@@ -1294,10 +1656,6 @@ pub async fn update_user(
         )
         .await?
         .ok_or(ApiError::NotFound)?;
-    if hash.is_some() {
-        // A reset password signs that user out everywhere.
-        s.store.delete_user_sessions(id).await?;
-    }
     crate::notify_auth_changed(&s).await;
     Ok(Json(user))
 }
@@ -1353,8 +1711,8 @@ fn redact(cfg: &SsoConfig) -> Value {
 }
 
 pub async fn get_sso_config(State(s): State<AppState>) -> Json<Value> {
-    match s.auth.sso.load().as_ref() {
-        Some(cfg) => Json(json!({ "enabled": true, "config": redact(cfg) })),
+    match s.auth.current_sso() {
+        Some(cfg) => Json(json!({ "enabled": true, "config": redact(&cfg) })),
         None => Json(json!({ "enabled": false, "config": Value::Null })),
     }
 }
@@ -1562,6 +1920,18 @@ mod tests {
         a.apply_peer_login_failures_at("node-b", epoch, &[("9.9.9.9".into(), 2)], epoch);
         assert!(a.login_blocked_at("1.2.3.4", epoch));
 
+        // R3-17: Per-IP clear on node-b (while another IP 9.9.9.9 still has failures)
+        // MUST clear 1.2.3.4 on node-a while keeping 9.9.9.9 intact.
+        b.record_login_failure_at("9.9.9.9", epoch);
+        b.clear_login_failures_at("1.2.3.4", epoch);
+        let (clr_epoch, clr_counts) = b.export_login_failures_at(epoch);
+        assert!(!clr_counts.is_empty());
+        a.apply_peer_login_failures_at("node-b", clr_epoch, &clr_counts, epoch);
+        assert!(
+            !a.login_blocked_at("1.2.3.4", epoch),
+            "per-IP clear tombstone must unblock 1.2.3.4 even while 9.9.9.9 remains"
+        );
+
         // Explicit empty snapshot (vanished `lf:<epoch>` key) clears peer entries and unblocks.
         a.apply_peer_login_failures_at("node-b", epoch, &[], epoch);
         assert!(!a.login_blocked_at("1.2.3.4", epoch));
@@ -1613,10 +1983,99 @@ mod tests {
         assert_eq!(client_ip(&a, Some(untrusted_peer), &h), "198.51.100.9");
 
         let trusted_state = AuthState::new(None, false, None)
-            .with_trusted_proxies(vec!["198.51.100.9".parse().unwrap()]);
+            .with_trusted_proxies(vec![
+                "198.51.100.9".parse().unwrap(),
+                "198.51.100.10".parse().unwrap(),
+            ]);
         assert_eq!(
             client_ip(&trusted_state, Some(untrusted_peer), &h),
             "203.0.113.5"
+        );
+
+        // R3-11: Appending reverse proxy chain: client spoofs leftmost 1.1.1.1,
+        // edge proxy appends real client 203.0.113.77, internal trusted hop appends 198.51.100.10.
+        // Walking right-to-left over trusted proxies must select 203.0.113.77!
+        let mut h_chain = HeaderMap::new();
+        h_chain.insert(
+            "x-forwarded-for",
+            "1.1.1.1, 203.0.113.77, 198.51.100.10".parse().unwrap(),
+        );
+        assert_eq!(
+            client_ip(&trusted_state, Some(untrusted_peer), &h_chain),
+            "203.0.113.77"
+        );
+    }
+
+    #[test]
+    fn worker_pending_sessions_invalidated_on_incarnation_change_and_stale_rpc_rejected() {
+        // R3-1: Worker caches a pending session from incarnation A, then Primary restarts
+        // to incarnation B (which excludes that session). Worker MUST reject the pending
+        // session AND reject delayed RPC responses from superseded incarnation A.
+        let worker = AuthState::new_worker("c1", Some("sec"));
+        let admin = User {
+            id: 1,
+            email: "admin@example.com".into(),
+            name: "Admin".into(),
+            role: Role::Admin,
+            has_password: true,
+            created_at: chrono::Utc::now(),
+            last_login_at: None,
+        };
+        let (cookie, sid_hash, exp) = worker.seal_cluster_session(&admin).unwrap();
+        let claims = worker.open_cluster_session(&cookie).unwrap();
+
+        worker.apply_cluster_auth(
+            &ClusterAuthSnapshot {
+                admin_token_hash: None,
+                has_users: true,
+                sso: None,
+                users: vec![admin.clone()],
+                active_sessions: vec![],
+            },
+            "inc-A",
+            5,
+            now_unix_secs(),
+        );
+        worker.register_local_cluster_session(
+            sid_hash.clone(),
+            admin.id,
+            exp,
+            admin.clone(),
+            "inc-A".into(),
+            6,
+        );
+        assert!(worker.verify_worker_session(&sid_hash, &claims).is_some());
+
+        // Primary restarts to inc-B and deletes admin's sessions.
+        worker.apply_cluster_auth(
+            &ClusterAuthSnapshot {
+                admin_token_hash: None,
+                has_users: true,
+                sso: None,
+                users: vec![admin.clone()],
+                active_sessions: vec![],
+            },
+            "inc-B",
+            1,
+            now_unix_secs(),
+        );
+        assert!(
+            worker.verify_worker_session(&sid_hash, &claims).is_none(),
+            "R3-1: pending session from old inc-A must be rejected after inc-B snapshot"
+        );
+
+        // Delayed RPC response from superseded inc-A cannot re-install a pending session!
+        worker.register_local_cluster_session(
+            sid_hash.clone(),
+            admin.id,
+            exp,
+            admin,
+            "inc-A".into(),
+            7,
+        );
+        assert!(
+            worker.verify_worker_session(&sid_hash, &claims).is_none(),
+            "R3-1: delayed RPC from superseded inc-A must not install pending session"
         );
     }
 }

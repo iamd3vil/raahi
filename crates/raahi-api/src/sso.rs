@@ -24,6 +24,33 @@ use crate::auth::{
 use crate::error::{ApiError, ApiResult};
 use crate::{AppState, digest_eq};
 
+/// Deterministic digest binding a delegated Worker SSO resolution to the exact
+/// active SSO policy on Primary (prevents stale/disabled SSO sessions, R3-5).
+pub fn sso_policy_digest(cfg: &SsoConfig) -> String {
+    use sha2::{Digest, Sha256};
+    let mut h = Sha256::new();
+    h.update(cfg.issuer.as_bytes());
+    h.update(b"\0");
+    h.update(cfg.client_id.as_bytes());
+    h.update(b"\0");
+    h.update(cfg.client_secret.as_bytes());
+    h.update(b"\0");
+    if let Some(role) = cfg.auto_provision_role {
+        h.update(role.as_str().as_bytes());
+    }
+    h.update(b"\0");
+    let mut domains = cfg.allowed_domains.clone();
+    domains.sort();
+    for d in domains {
+        h.update(d.as_bytes());
+        h.update(b"\0");
+    }
+    h.finalize()
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
+}
+
 pub const SSO_FLOW_COOKIE: &str = "raahi_sso_flow";
 const FLOW_TTL_SECS: i64 = 10 * 60;
 const CALLBACK_PATH: &str = "/api/v1/auth/sso/callback";
@@ -153,10 +180,7 @@ fn ui_error(msg: &str) -> Response {
 pub async fn start(State(s): State<AppState>, headers: HeaderMap) -> ApiResult<Response> {
     let cfg = s
         .auth
-        .sso
-        .load()
-        .as_ref()
-        .clone()
+        .current_sso()
         .ok_or_else(|| ApiError::BadRequest("SSO is not configured".into()))?;
     let disc = discover(&s, &cfg).await?;
 
@@ -318,6 +342,9 @@ async fn resolve_and_start_session(
             "email": email,
             "name": name.trim(),
             "role": cfg.auto_provision_role.unwrap_or(raahi_core::Role::Viewer),
+            "issuer": cfg.issuer,
+            "client_id": cfg.client_id,
+            "policy_digest": sso_policy_digest(cfg),
         }));
         if let Some(token) = s.cluster_rpc_token.as_deref() {
             req = req.header(raahi_cluster::CLUSTER_SECRET_HEADER, token);
@@ -417,7 +444,7 @@ async fn callback_inner(s: &AppState, headers: &HeaderMap, q: CallbackQuery) -> 
     if !digest_eq(&flow.state, &state) {
         return ui_error("sign-in expired or state mismatch; try again");
     }
-    let Some(cfg) = s.auth.sso.load().as_ref().clone() else {
+    let Some(cfg) = s.auth.current_sso() else {
         return ui_error("SSO is not configured");
     };
 

@@ -9,6 +9,10 @@ use serde::{Deserialize, Serialize};
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct RateLimitExport {
     pub plugin_id: i64,
+    /// Sender-side monotonic state generation (changes if sender replaces its
+    /// rate-limit state mid-epoch, preventing watermark suppression, R3-14).
+    #[serde(default)]
+    pub instance_id: u64,
     pub window_secs: u64,
     pub epoch: u64,
     pub counts: Vec<(String, u32)>,
@@ -52,6 +56,11 @@ pub trait CachePurgeBridge: Send + Sync + 'static {
 pub trait AlpnBridge: Send + Sync + 'static {
     fn local_version(&self) -> u64;
     fn local_entries(&self) -> HashMap<String, (String, String)>;
+    /// Validate that a received TLS-ALPN-01 challenge certificate/key pair is
+    /// parseable and usable before installing and acknowledging it (R3-8).
+    fn validate_challenge(&self, cert_pem: &str, key_pem: &str) -> bool {
+        !cert_pem.trim().is_empty() && !key_pem.trim().is_empty()
+    }
     fn replace_peer(&self, peer_id: &str, entries: HashMap<String, (String, String)>);
     fn remove_peer(&self, peer_id: &str);
 }

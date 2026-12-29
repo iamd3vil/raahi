@@ -81,6 +81,7 @@ struct ClusterHandleInner {
     primary_versions_tx: watch::Sender<PrimaryVersionSignal>,
     chitchat: RwLock<Option<Arc<Mutex<Chitchat>>>>,
     started: AtomicBool,
+    dropped_oversized: Arc<AtomicU64>,
 }
 
 /// Cheaply cloneable handle for interacting with the cluster gossip layer.
@@ -110,6 +111,7 @@ impl ClusterHandle {
                 primary_versions_tx,
                 chitchat: RwLock::new(None),
                 started: AtomicBool::new(false),
+                dropped_oversized: Arc::new(AtomicU64::new(0)),
             }),
         }
     }
@@ -134,6 +136,7 @@ impl ClusterHandle {
                 primary_versions_tx,
                 chitchat: RwLock::new(None),
                 started: AtomicBool::new(false),
+                dropped_oversized: Arc::new(AtomicU64::new(0)),
             }),
         }
     }
@@ -158,6 +161,10 @@ impl ClusterHandle {
 
     pub fn is_started(&self) -> bool {
         self.inner.started.load(Ordering::Acquire)
+    }
+
+    pub fn dropped_oversized_packets(&self) -> u64 {
+        self.inner.dropped_oversized.load(Ordering::Relaxed)
     }
 
     pub fn set_incarnation(&self, incarnation: impl Into<String>) {
@@ -195,21 +202,25 @@ impl ClusterHandle {
     }
 
     /// Wait up to `timeout` until all currently live peers acknowledge installing
-    /// the local TLS-ALPN-01 challenge for `domain` (by publishing `alpn_ack:<domain>`
-    /// matching our local `alpn:<domain>` digest).
+    /// the exact TLS-ALPN-01 challenge for `domain` matching `expected_digest`
+    /// (by publishing `alpn_ack:<domain> == expected_digest`, R3-8).
     ///
     /// Returns `true` immediately when gossip is disabled on standalone nodes or
     /// there are no live peers. Returns `false` if gossip is configured but not
-    /// healthy or if any live peer fails to acknowledge before `timeout`.
-    pub async fn wait_alpn_propagated(&self, domain: &str, timeout: Duration) -> bool {
+    /// healthy or if any live peer fails to acknowledge `expected_digest` before `timeout`.
+    pub async fn wait_alpn_propagated(
+        &self,
+        domain: &str,
+        expected_digest: &str,
+        timeout: Duration,
+    ) -> bool {
         if !self.inner.enabled {
             return true;
         }
-        if !self.is_healthy() {
+        if !self.is_healthy() || expected_digest.is_empty() {
             return false;
         }
         let domain_lc = domain.to_ascii_lowercase();
-        let alpn_key = format!("{PREFIX_ALPN}{domain_lc}");
         let ack_key = format!("{PREFIX_ALPN_ACK}{domain_lc}");
         let deadline = tokio::time::Instant::now() + timeout;
 
@@ -224,24 +235,17 @@ impl ClusterHandle {
             if let Some(cc_arc) = maybe_cc {
                 let cc = cc_arc.lock().await;
                 let self_id = cc.self_chitchat_id().clone();
-                let expected_hash = cc
-                    .node_state(&self_id)
-                    .and_then(|ns| ns.get(&alpn_key))
-                    .map(alpn_digest);
-
-                if let Some(expected_hash) = expected_hash {
-                    let newest_live = select_newest_live_peers(&cc, &self_id);
-                    if newest_live.is_empty() {
-                        return true;
-                    }
-                    let all_acked = newest_live.values().all(|cid| {
-                        cc.node_state(cid)
-                            .and_then(|ns| ns.get(&ack_key))
-                            .is_some_and(|ack| ack == expected_hash)
-                    });
-                    if all_acked {
-                        return true;
-                    }
+                let newest_live = select_newest_live_peers(&cc, &self_id);
+                if newest_live.is_empty() {
+                    return true;
+                }
+                let all_acked = newest_live.values().all(|cid| {
+                    cc.node_state(cid)
+                        .and_then(|ns| ns.get(&ack_key))
+                        .is_some_and(|ack| ack == expected_digest)
+                });
+                if all_acked {
+                    return true;
                 }
             }
 
@@ -447,7 +451,8 @@ impl ClusterService {
             protocol_version: ProtocolVersion::V1,
         };
 
-        let transport = EncryptedUdpTransport::new(aead_key, chitchat_cluster_id);
+        let transport = EncryptedUdpTransport::new(aead_key, chitchat_cluster_id)
+            .with_dropped_counter(self.handle.inner.dropped_oversized.clone());
         let cc_handle: ChitchatHandle = spawn_chitchat(cc_config, initial_kv, &transport).await?;
         let cc_arc = cc_handle.chitchat();
         let mut term_fut = std::pin::pin!(cc_handle.termination_watcher());
@@ -545,9 +550,8 @@ struct SyncState {
     peer_kv_versions: HashMap<(String, String), Version>,
     /// Retained purge generation history keyed by incarnation `"{node_id}:{gen}"`.
     peer_purge_gens: HashMap<String, u64>,
-    /// Per-peer installed ALPN domain -> `(kv_version, digest)` (only updated after
-    /// successful decode + local installation so ACKs never precede installation!).
-    peer_alpn_installed: HashMap<String, BTreeMap<String, (Version, String)>>,
+    /// Per-peer installed ALPN domain -> `(kv_version, Some(cert_digest) if valid & installed)`.
+    peer_alpn_installed: HashMap<String, BTreeMap<String, (Version, Option<String>)>>,
     live_peer_ids: HashSet<String>,
 }
 
@@ -609,9 +613,13 @@ fn select_newest_live_peers(cc: &Chitchat, self_id: &ChitchatId) -> HashMap<Stri
     best
 }
 
-fn alpn_digest(value: &str) -> String {
-    let digest = Sha256::digest(value.as_bytes());
-    hex::encode(&digest[..8])
+/// Deterministic challenge digest matching `raahi_core::alpn_cert_digest`.
+pub fn alpn_cert_digest(cert_pem: &str, key_pem: &str) -> String {
+    let mut h = Sha256::new();
+    h.update(cert_pem.as_bytes());
+    h.update(b"\0");
+    h.update(key_pem.as_bytes());
+    hex::encode(&h.finalize()[..16])
 }
 
 fn encode_revocations(revs: &[(String, u64)], max_bytes: usize) -> String {
@@ -652,6 +660,7 @@ enum PeerAction {
         kv_key: String,
         kv_version: Version,
         plugin_id: i64,
+        sender_instance: u64,
         epoch: u64,
         payload: String,
     },
@@ -672,8 +681,8 @@ enum PeerAction {
     },
     ReplaceAlpn {
         node_id: String,
-        /// domain -> (kv_version, raw_payload, digest)
-        entries: BTreeMap<String, (Version, String, String)>,
+        /// domain -> (kv_version, raw_payload)
+        entries: BTreeMap<String, (Version, String)>,
     },
 }
 
@@ -695,7 +704,10 @@ async fn sync_once(
         if item.counts.is_empty() {
             continue;
         }
-        let key = format!("{PREFIX_RATE_LIMIT}{}:{}", item.plugin_id, item.epoch);
+        let key = format!(
+            "{PREFIX_RATE_LIMIT}{}:{}:{}",
+            item.plugin_id, item.instance_id, item.epoch
+        );
         let payload = encode_counts(&item.counts, MAX_KV_PAYLOAD_BYTES);
         new_rl.insert(key, payload);
     }
@@ -850,13 +862,14 @@ async fn sync_once(
                 }
             }
 
-            // Rate limit entries (`rl:<plugin_id>:<epoch>`), keyed with live plugin instance ID (R2-14).
+            // Rate limit entries (`rl:<plugin_id>:<sender_inst>:<epoch>`), keyed with live
+            // receiver plugin instance ID (R2-14) AND sender state generation (R3-14).
             let mut active_rl_keys: HashSet<String> = HashSet::new();
             for (k, vv) in ns.iter_prefix(PREFIX_RATE_LIMIT) {
                 if vv.is_deleted() {
                     continue;
                 }
-                let Some((plugin_id, epoch)) = parse_rl_key(k) else {
+                let Some((plugin_id, sender_instance, epoch)) = parse_rl_key(k) else {
                     continue;
                 };
                 active_rl_keys.insert(k.to_string());
@@ -874,6 +887,7 @@ async fn sync_once(
                     kv_key: k.to_string(),
                     kv_version: vv.version,
                     plugin_id,
+                    sender_instance,
                     epoch,
                     payload: vv.value.clone(),
                 });
@@ -938,25 +952,24 @@ async fn sync_once(
                 });
             }
 
-            // ALPN entries (`alpn:<domain>`): defer ACK publishing until decode + install succeed (R2-9).
+            // ALPN entries (`alpn:<domain>`): defer ACK publishing until validate + install succeed (R2-9, R3-8).
             let mut desired_alpn = BTreeMap::new();
-            let mut desired_alpn_meta = BTreeMap::new();
+            let mut desired_alpn_versions = BTreeMap::new();
             for (k, vv) in ns.iter_prefix(PREFIX_ALPN) {
                 if vv.is_deleted() {
                     continue;
                 }
                 if let Some(domain) = k.strip_prefix(PREFIX_ALPN) {
-                    let digest = alpn_digest(&vv.value);
-                    desired_alpn_meta.insert(domain.to_string(), (vv.version, digest.clone()));
-                    desired_alpn.insert(domain.to_string(), (vv.version, vv.value.clone(), digest));
+                    desired_alpn_versions.insert(domain.to_string(), vv.version);
+                    desired_alpn.insert(domain.to_string(), (vv.version, vv.value.clone()));
                 }
             }
-            let prev_installed = state.peer_alpn_installed.get(node_id);
-            let changed = match prev_installed {
-                Some(prev) => prev != &desired_alpn_meta,
-                None => !desired_alpn_meta.is_empty(),
-            };
-            if changed {
+            let prev_versions: BTreeMap<String, Version> = state
+                .peer_alpn_installed
+                .get(node_id)
+                .map(|m| m.iter().map(|(d, (v, _))| (d.clone(), *v)).collect())
+                .unwrap_or_default();
+            if desired_alpn_versions != prev_versions {
                 actions.push(PeerAction::ReplaceAlpn {
                     node_id: node_id.clone(),
                     entries: desired_alpn,
@@ -1017,13 +1030,17 @@ async fn sync_once(
                 kv_key,
                 kv_version,
                 plugin_id,
+                sender_instance,
                 epoch,
                 payload,
             } => match decode_counts(&payload) {
                 Ok(counts) => {
+                    // Scope receiver watermark by sender state generation so sender-side
+                    // plugin replacement mid-epoch is never suppressed (R3-14).
+                    let peer_scope = format!("{incarnation_key}:{sender_instance}");
                     if let Some(inst_id) = bridges
                         .rate_limit
-                        .apply_peer(&incarnation_key, plugin_id, epoch, &counts)
+                        .apply_peer(&peer_scope, plugin_id, epoch, &counts)
                     {
                         state
                             .peer_rl_versions
@@ -1094,17 +1111,20 @@ async fn sync_once(
             PeerAction::ReplaceAlpn { node_id, entries } => {
                 let mut decoded = HashMap::with_capacity(entries.len());
                 let mut installed_meta = BTreeMap::new();
-                for (domain, (ver, payload, digest)) in entries {
+                for (domain, (ver, payload)) in entries {
                     match decode_alpn(&payload) {
-                        Ok(p) if !p.cert_pem.is_empty() && !p.key_pem.is_empty() => {
+                        Ok(p) if bridges.alpn.validate_challenge(&p.cert_pem, &p.key_pem) => {
+                            let cert_digest = alpn_cert_digest(&p.cert_pem, &p.key_pem);
                             decoded.insert(domain.clone(), (p.cert_pem, p.key_pem));
-                            installed_meta.insert(domain, (ver, digest));
+                            installed_meta.insert(domain, (ver, Some(cert_digest)));
                         }
                         Ok(_) => {
-                            warn!(peer = %node_id, domain = %domain, "ignoring empty peer alpn payload");
+                            warn!(peer = %node_id, domain = %domain, "rejecting invalid or unparseable peer alpn certificate/key");
+                            installed_meta.insert(domain, (ver, None));
                         }
                         Err(err) => {
                             warn!(peer = %node_id, domain = %domain, error = %err, "invalid peer alpn payload");
+                            installed_meta.insert(domain, (ver, None));
                         }
                     }
                 }
@@ -1118,11 +1138,13 @@ async fn sync_once(
         }
     }
 
-    // 5. Publish ALPN ACKs ONLY for domains actually decoded and installed locally (R2-9).
+    // 5. Publish ALPN ACKs ONLY for domains validated and installed locally (R2-9, R3-8).
     let mut desired_alpn_acks = HashMap::new();
     for domains in state.peer_alpn_installed.values() {
         for (domain, (_, digest)) in domains {
-            desired_alpn_acks.insert(format!("{PREFIX_ALPN_ACK}{domain}"), digest.clone());
+            if let Some(digest) = digest {
+                desired_alpn_acks.insert(format!("{PREFIX_ALPN_ACK}{domain}"), digest.clone());
+            }
         }
     }
     if desired_alpn_acks != state.published_alpn_acks {
@@ -1161,10 +1183,20 @@ fn sync_kv_map(
     }
 }
 
-fn parse_rl_key(key: &str) -> Option<(i64, u64)> {
+fn parse_rl_key(key: &str) -> Option<(i64, u64, u64)> {
     let rest = key.strip_prefix(PREFIX_RATE_LIMIT)?;
-    let (plugin_s, epoch_s) = rest.split_once(':')?;
-    Some((plugin_s.parse().ok()?, epoch_s.parse().ok()?))
+    let mut parts = rest.split(':');
+    let plugin_s = parts.next()?;
+    let second = parts.next()?;
+    if let Some(third) = parts.next() {
+        if parts.next().is_some() {
+            return None;
+        }
+        Some((plugin_s.parse().ok()?, second.parse().ok()?, third.parse().ok()?))
+    } else {
+        // Legacy 3-part format `rl:<plugin_id>:<epoch>` defaults sender_instance to 0.
+        Some((plugin_s.parse().ok()?, 0, second.parse().ok()?))
+    }
 }
 
 fn parse_lf_key(key: &str) -> Option<u64> {
@@ -1178,9 +1210,11 @@ mod tests {
 
     #[test]
     fn parse_rl_and_lf_keys() {
-        assert_eq!(parse_rl_key("rl:42:100"), Some((42, 100)));
-        assert_eq!(parse_rl_key("rl:-1:0"), Some((-1, 0)));
+        assert_eq!(parse_rl_key("rl:42:7:100"), Some((42, 7, 100)));
+        assert_eq!(parse_rl_key("rl:42:100"), Some((42, 0, 100)));
+        assert_eq!(parse_rl_key("rl:-1:0"), Some((-1, 0, 0)));
         assert_eq!(parse_rl_key("rl:bad:100"), None);
+        assert_eq!(parse_rl_key("rl:1:2:3:4"), None);
         assert_eq!(parse_rl_key("lf:123"), None);
 
         assert_eq!(parse_lf_key("lf:999"), Some(999));

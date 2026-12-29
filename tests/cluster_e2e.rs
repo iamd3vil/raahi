@@ -14,18 +14,18 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use arc_swap::ArcSwap;
 use cluster_bridges::{
-    ApiLoginFailureBridge, ApiSessionRevocationBridge, CoreAlpnBridge, ProxyCachePurgeBridge,
-    ProxyRateLimitBridge, WorkerSnapshotApplier,
+    ApiLoginFailureBridge, ApiSessionRevocationBridge, BoundListeners, CoreAlpnBridge,
+    ProxyCachePurgeBridge, ProxyRateLimitBridge, WorkerSnapshotApplier,
 };
 use http::HeaderMap;
 use pingora::tls::{CertificateDer, ClientConfig, RootCertStore, ServerName, TlsConnector};
 use raahi_acme::AcmeHandle;
-use raahi_api::{AppState, AuthState, build_router};
+use raahi_api::{AppState, AppliedClusterState, AuthState, build_router};
 use raahi_cluster::{
     CLUSTER_SECRET_HEADER, CacheAuthConfig, CachePurgeBridge, ClusterBridges, ClusterConfig,
     ClusterHandle, ClusterRole, ClusterService, PeerClient, SnapshotSyncService, SnapshotSyncStatus,
-    derive_cache_key, derive_rpc_token, derive_telemetry_token, open_cache_envelope,
-    random_incarnation,
+    alpn_cert_digest, derive_cache_key, derive_rpc_token, derive_telemetry_token,
+    open_cache_envelope, random_incarnation,
 };
 use raahi_core::{
     AlpnChallengeCertificate, AlpnChallengeRegistry, ClusterSnapshot, Plugin, PluginScope,
@@ -130,6 +130,7 @@ async fn spawn_api(
         ready,
         Arc::new(AtomicBool::new(false)),
         cluster_snapshot,
+        Arc::new(ArcSwap::from_pointee(AppliedClusterState::default())),
         vec![],
     )
     .await
@@ -150,6 +151,7 @@ async fn spawn_api_ext(
     ready: Arc<AtomicBool>,
     listener_restart_required: Arc<AtomicBool>,
     cluster_snapshot: Arc<ArcSwap<Option<Arc<ClusterSnapshot>>>>,
+    applied_state: Arc<ArcSwap<AppliedClusterState>>,
     trusted_proxies: Vec<IpAddr>,
 ) -> RunningApi {
     let store = Store::connect(&db_url).await.expect("connect sqlite");
@@ -223,10 +225,12 @@ async fn spawn_api_ext(
         cert_version,
         cluster_events_tx,
         cluster_snapshot,
+        applied_state,
         snapshot_build_lock: Arc::new(tokio::sync::Mutex::new(())),
         snapshot_dirty: Arc::new(AtomicBool::new(false)),
         sync_status: Arc::new(SnapshotSyncStatus::default()),
         listener_restart_required,
+        listener_drift_reasons: Arc::new(RwLock::new(Vec::new())),
         ready,
         shutdown_rx: rx.clone(),
     };
@@ -501,6 +505,7 @@ async fn test_primary_worker_snapshot_sync_cert_replication_and_readonly_guard()
     let worker_cert_ver = Arc::new(AtomicU64::new(0));
     let worker_ready = Arc::new(AtomicBool::new(false));
     let worker_listener_mismatch = Arc::new(AtomicBool::new(false));
+    let worker_applied_state = Arc::new(ArcSwap::from_pointee(AppliedClusterState::default()));
     let worker_snap_store: Arc<ArcSwap<Option<Arc<ClusterSnapshot>>>> =
         Arc::new(ArcSwap::from_pointee(None));
 
@@ -518,6 +523,7 @@ async fn test_primary_worker_snapshot_sync_cert_replication_and_readonly_guard()
         worker_ready.clone(),
         worker_listener_mismatch.clone(),
         worker_snap_store.clone(),
+        worker_applied_state.clone(),
         vec![],
     )
     .await;
@@ -551,8 +557,10 @@ async fn test_primary_worker_snapshot_sync_cert_replication_and_readonly_guard()
         worker_cert_ver.clone(),
         worker_auth_slot.clone(),
         worker_snap_store.clone(),
+        worker_applied_state,
         worker_ready.clone(),
         worker_listener_mismatch.clone(),
+        Arc::new(RwLock::new(Vec::new())),
     ));
     let cache_auth = CacheAuthConfig {
         cluster_id: "e2e-sync".into(),
@@ -796,7 +804,11 @@ async fn test_primary_worker_snapshot_sync_cert_replication_and_readonly_guard()
     assert!(!no_gossip_worker_handle.is_enabled());
     assert_eq!(no_gossip_worker_handle.role(), ClusterRole::Worker);
     let ng_auth = Arc::new(AuthState::new_worker("e2e-sync", Some(secret.as_str())));
-    ng_auth.apply_cluster_auth(&raahi_core::ClusterAuthSnapshot::default(), "inc-1", 1);
+    let now_u = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    ng_auth.apply_cluster_auth(&raahi_core::ClusterAuthSnapshot::default(), "inc-1", 1, now_u);
     let no_gossip_api = spawn_api(
         format!("sqlite://{}", dir.path().join("worker2.db").display()),
         no_gossip_worker_handle,
@@ -909,20 +921,44 @@ async fn test_alpn_challenge_and_cache_purge_gossip() {
 
     wait_for_live_peers(&node_a.handle, &node_b.handle, Duration::from_secs(8)).await;
 
-    // Insert ALPN challenge on Node A -> verify propagation barrier waits for B's ACK (R1-12).
+    // Insert real PEM ALPN challenge on Node A -> verify propagation barrier waits for exact digest ACK (R1-12, R3-8).
+    install_crypto_provider();
+    let alpn_key = KeyPair::generate().unwrap();
+    let alpn_cert = CertificateParams::new(vec!["acme-test.example.com".into()])
+        .unwrap()
+        .self_signed(&alpn_key)
+        .unwrap();
     let challenge = AlpnChallengeCertificate {
-        cert_pem: "-----BEGIN CERTIFICATE-----\nALPN-CERT\n-----END CERTIFICATE-----\n".into(),
-        key_pem: "-----BEGIN PRIVATE KEY-----\nALPN-KEY\n-----END PRIVATE KEY-----\n".into(),
+        cert_pem: alpn_cert.pem(),
+        key_pem: alpn_key.serialize_pem(),
     };
+    let expected_digest = alpn_cert_digest(&challenge.cert_pem, &challenge.key_pem);
     alpn_a.insert("Acme-Test.Example.COM", challenge.clone());
     assert!(
         node_a
             .handle
-            .wait_alpn_propagated("acme-test.example.com", Duration::from_secs(8))
+            .wait_alpn_propagated("acme-test.example.com", &expected_digest, Duration::from_secs(8))
             .await,
-        "ALPN propagation barrier must succeed once Worker installs and ACKs challenge"
+        "ALPN propagation barrier must succeed once Worker validates, installs, and ACKs exact digest"
     );
     assert_eq!(alpn_b.get("acme-test.example.com"), Some(challenge));
+
+    // R3-8: Invalid nonempty PEM must NOT be acknowledged or installed by CoreAlpnBridge.
+    let bad_challenge = AlpnChallengeCertificate {
+        cert_pem: "NOT-A-VALID-CERT-PEM".into(),
+        key_pem: "NOT-A-VALID-KEY-PEM".into(),
+    };
+    let bad_digest = alpn_cert_digest(&bad_challenge.cert_pem, &bad_challenge.key_pem);
+    alpn_a.insert("invalid-pem.example.com", bad_challenge);
+    assert!(
+        !node_a
+            .handle
+            .wait_alpn_propagated("invalid-pem.example.com", &bad_digest, Duration::from_millis(500))
+            .await,
+        "CoreAlpnBridge must refuse to acknowledge unparseable PEM"
+    );
+    assert!(alpn_b.get("invalid-pem.example.com").is_none());
+    alpn_a.remove("invalid-pem.example.com");
 
     // Remove ALPN challenge on Node A -> verify removed on Node B.
     alpn_a.remove("acme-test.example.com");
@@ -1064,10 +1100,12 @@ async fn test_cluster_metrics_and_requests_scatter_gather() {
             cert_version: Arc::new(AtomicU64::new(0)),
             cluster_events_tx: tx,
             cluster_snapshot: Arc::new(ArcSwap::from_pointee(None)),
+            applied_state: Arc::new(ArcSwap::from_pointee(AppliedClusterState::default())),
             snapshot_build_lock: Arc::new(tokio::sync::Mutex::new(())),
             snapshot_dirty: Arc::new(AtomicBool::new(false)),
             sync_status: Arc::new(SnapshotSyncStatus::default()),
             listener_restart_required: Arc::new(AtomicBool::new(false)),
+            listener_drift_reasons: Arc::new(RwLock::new(Vec::new())),
             ready: Arc::new(AtomicBool::new(true)),
             shutdown_rx: rx.clone(),
         };
@@ -1317,6 +1355,7 @@ async fn test_cross_node_login_failure_throttling_and_clear_via_chitchat() {
         Arc::new(AtomicBool::new(true)),
         Arc::new(AtomicBool::new(false)),
         Arc::new(ArcSwap::from_pointee(None)),
+        Arc::new(ArcSwap::from_pointee(AppliedClusterState::default())),
         trusted.clone(),
     )
     .await;
@@ -1334,6 +1373,7 @@ async fn test_cross_node_login_failure_throttling_and_clear_via_chitchat() {
         Arc::new(AtomicBool::new(true)),
         Arc::new(AtomicBool::new(false)),
         Arc::new(ArcSwap::from_pointee(None)),
+        Arc::new(ArcSwap::from_pointee(AppliedClusterState::default())),
         trusted,
     )
     .await;
@@ -1546,8 +1586,10 @@ async fn test_cross_node_cluster_session_and_logout_revocation() {
         worker_cert_ver,
         worker_auth_slot.clone(),
         worker_snap_store,
+        Arc::new(ArcSwap::from_pointee(AppliedClusterState::default())),
         worker_ready,
         Arc::new(AtomicBool::new(false)),
+        Arc::new(RwLock::new(Vec::new())),
     ));
     let rpc_token = derive_rpc_token(cluster_id, &secret);
     let sync_svc = SnapshotSyncService::new(
@@ -1720,13 +1762,48 @@ async fn test_cross_node_cluster_session_and_logout_revocation() {
         .unwrap();
     assert_eq!(sso_resp.status(), reqwest::StatusCode::OK);
 
+    // Compute matching SSO policy digest for the configured SSO policy (R3-5).
+    let sso_cfg = raahi_core::SsoConfig {
+        issuer: "https://idp.example.com".into(),
+        client_id: "cid".into(),
+        client_secret: "csec".into(),
+        label: String::new(),
+        auto_provision_role: Some(raahi_core::Role::Viewer),
+        allowed_domains: vec!["example.com".into()],
+    };
+    let policy_digest = raahi_api::sso_policy_digest(&sso_cfg);
+
+    // R3-5: Mismatched issuer/policy_digest MUST be rejected (403) even for existing user bob!
+    let stale_sso = client
+        .post(format!("{}/internal/cluster/sso/resolve", primary_api.url))
+        .header(CLUSTER_SECRET_HEADER, &rpc_token)
+        .json(&json!({
+            "email": "bob@example.com",
+            "name": "Bob",
+            "role": "viewer",
+            "issuer": "https://old-compromised-idp.example.com",
+            "client_id": "cid",
+            "policy_digest": "0000"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        stale_sso.status(),
+        reqwest::StatusCode::FORBIDDEN,
+        "R3-5: primary must reject delegated SSO login with stale issuer/policy even for existing users"
+    );
+
     let provisioned = client
         .post(format!("{}/internal/cluster/sso/resolve", primary_api.url))
         .header(CLUSTER_SECRET_HEADER, &rpc_token)
         .json(&json!({
             "email": "carol@example.com",
             "name": "Carol",
-            "role": "admin"
+            "role": "admin",
+            "issuer": sso_cfg.issuer,
+            "client_id": sso_cfg.client_id,
+            "policy_digest": policy_digest
         }))
         .send()
         .await
@@ -1742,6 +1819,55 @@ async fn test_cross_node_cluster_session_and_logout_revocation() {
             .unwrap()
             .starts_with("cs1."),
         "sso/resolve must mint an authoritative cluster session"
+    );
+
+    // R3-5: Disable SSO on Primary -> delegated login for existing user carol MUST be rejected!
+    let fresh_admin_cookie = {
+        let r = client
+            .post(format!("{}/api/v1/auth/login", primary_api.url))
+            .json(&json!({
+                "email": "bob@example.com",
+                "password": "super-strong-password"
+            }))
+            .send()
+            .await
+            .unwrap();
+        r.headers()
+            .get(reqwest::header::SET_COOKIE)
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .split(';')
+            .next()
+            .unwrap()
+            .to_string()
+    };
+    let del_sso = client
+        .delete(format!("{}/api/v1/sso/config", primary_api.url))
+        .header(reqwest::header::COOKIE, &fresh_admin_cookie)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(del_sso.status(), reqwest::StatusCode::OK);
+
+    let after_disable = client
+        .post(format!("{}/internal/cluster/sso/resolve", primary_api.url))
+        .header(CLUSTER_SECRET_HEADER, &rpc_token)
+        .json(&json!({
+            "email": "carol@example.com",
+            "name": "Carol",
+            "role": "viewer",
+            "issuer": "https://idp.example.com",
+            "client_id": "cid",
+            "policy_digest": policy_digest
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        after_disable.status(),
+        reqwest::StatusCode::FORBIDDEN,
+        "R3-5: disabled SSO must reject delegated login even for existing accounts"
     );
 
     let _ = sync_shutdown.send(true);
@@ -1866,6 +1992,7 @@ async fn test_r2_auth_escalation_password_reset_durable_logout_and_listener_drif
     let worker_cert_ver = Arc::new(AtomicU64::new(0));
     let worker_ready = Arc::new(AtomicBool::new(false));
     let worker_listener_mismatch = Arc::new(AtomicBool::new(false));
+    let worker_applied_state = Arc::new(ArcSwap::from_pointee(AppliedClusterState::default()));
     let worker_snap_store: Arc<ArcSwap<Option<Arc<ClusterSnapshot>>>> =
         Arc::new(ArcSwap::from_pointee(None));
     let worker_auth_slot = Arc::new(RwLock::new(Some(Arc::new(AuthState::new_worker(
@@ -1887,10 +2014,12 @@ async fn test_r2_auth_escalation_password_reset_durable_logout_and_listener_drif
         worker_ready.clone(),
         worker_listener_mismatch.clone(),
         worker_snap_store.clone(),
+        worker_applied_state.clone(),
         vec![],
     )
     .await;
 
+    let worker_drift_reasons = Arc::new(RwLock::new(Vec::new()));
     let applier = Arc::new(WorkerSnapshotApplier::new(
         worker_cfg.clone(),
         worker_certs.clone(),
@@ -1898,11 +2027,24 @@ async fn test_r2_auth_escalation_password_reset_durable_logout_and_listener_drif
         worker_cert_ver.clone(),
         worker_auth_slot.clone(),
         worker_snap_store.clone(),
+        worker_applied_state.clone(),
         worker_ready.clone(),
         worker_listener_mismatch.clone(),
+        worker_drift_reasons.clone(),
     ));
-    // Record that this worker started with NO bound L4 stream listeners and NO HTTPS listener.
-    applier.set_bound_listeners(HashSet::new(), false);
+    // Record complete startup listeners: default HTTP/admin, no HTTPS, no HTTP/3, no L4 streams (R3-7).
+    let def_settings = raahi_core::Settings::default();
+    applier.set_bound_listeners(BoundListeners {
+        http_addr: def_settings.proxy_http_addr,
+        http_overridden: false,
+        https_addr: None,
+        https_overridden: false,
+        http3_enabled: false,
+        http3_overridden: false,
+        admin_addr: def_settings.admin_addr,
+        admin_overridden: false,
+        stream_addrs: HashSet::new(),
+    });
 
     let sync_svc = SnapshotSyncService::new(
         primary_api.url.clone(),
@@ -2178,4 +2320,294 @@ async fn test_r2_auth_escalation_password_reset_durable_logout_and_listener_drif
     let _ = sync_task.await;
     worker_api.stop().await;
     primary_api.stop().await;
+}
+
+// ============================================================================
+// Test 8: Round 3 Regressions (R3-3 dirty 503, R3-7 HTTPS/HTTP/HTTP3 listener drift,
+//         R3-10 worker auth staleness, R3-13 unified cluster status & readiness)
+// ============================================================================
+#[tokio::test]
+async fn test_r3_dirty_snapshot_503_listener_drift_and_auth_staleness() {
+    let secret = "r3-secret".to_string();
+    let cluster_id = "r3-checks";
+    let rpc_token = derive_rpc_token(cluster_id, &secret);
+
+    // 1. R3-3: Primary with dirty snapshot that cannot be republished MUST return 503 (never stale 304!).
+    {
+        let store = Store::connect("sqlite::memory:").await.unwrap();
+        let config = config_handle(store.build_snapshot().await.unwrap());
+        let (_, discovery_handle, publisher, discovery_registry) =
+            DiscoveryService::new("sqlite::memory:".into(), store.clone(), config.clone());
+        let (_, primary_handle) = ClusterService::new(
+            ClusterConfig {
+                role: ClusterRole::Primary,
+                node_id: "r3-dirty-primary".into(),
+                cluster_id: cluster_id.into(),
+                secret: Some(secret.clone()),
+                ..Default::default()
+            },
+            ClusterBridges::default(),
+        );
+        let (tx, _) = broadcast::channel(16);
+        let (_sd_tx, sd_rx) = watch::channel(false);
+        let state = AppState {
+            store: store.clone(),
+            config,
+            metrics: Arc::new(Metrics::new()),
+            cert_handle: CertHandle::new(CertStore::from_certs(vec![], None)),
+            acme_handle: AcmeHandle::default(),
+            discovery_handle,
+            discovery_registry,
+            publisher,
+            ui_dir: None,
+            auth: Arc::new(AuthState::with_cluster_secret(
+                None,
+                false,
+                None,
+                cluster_id,
+                Some(secret.as_str()),
+            )),
+            cluster: primary_handle,
+            peer_client: PeerClient::default_with_secret(Some(derive_telemetry_token(
+                cluster_id, &secret,
+            ))),
+            cluster_rpc_token: Some(rpc_token.clone()),
+            cluster_telemetry_token: Some(derive_telemetry_token(cluster_id, &secret)),
+            primary_incarnation: "inc-dirty".into(),
+            primary_url: None,
+            cert_version: Arc::new(AtomicU64::new(0)),
+            cluster_events_tx: tx,
+            cluster_snapshot: Arc::new(ArcSwap::from_pointee(None)),
+            applied_state: Arc::new(ArcSwap::from_pointee(AppliedClusterState::default())),
+            snapshot_build_lock: Arc::new(tokio::sync::Mutex::new(())),
+            snapshot_dirty: Arc::new(AtomicBool::new(false)),
+            sync_status: Arc::new(SnapshotSyncStatus::default()),
+            listener_restart_required: Arc::new(AtomicBool::new(false)),
+            listener_drift_reasons: Arc::new(RwLock::new(Vec::new())),
+            ready: Arc::new(AtomicBool::new(true)),
+            shutdown_rx: sd_rx,
+        };
+        let initial_snap = raahi_api::refresh_cluster_snapshot(&state).await.unwrap();
+        let etag = initial_snap.etag();
+        // Close DB pool so subsequent refresh fails, then mark snapshot_dirty = true!
+        store.pool().close().await;
+        state.snapshot_dirty.store(true, Ordering::Release);
+
+        let app = build_router(state);
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let resp = reqwest::Client::new()
+            .get(format!("http://{addr}/internal/cluster/snapshot"))
+            .header(CLUSTER_SECRET_HEADER, &rpc_token)
+            .header(reqwest::header::IF_NONE_MATCH, &etag)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(
+            resp.status(),
+            reqwest::StatusCode::SERVICE_UNAVAILABLE,
+            "R3-3: dirty unpublishable snapshot must return 503 instead of stale 304"
+        );
+        srv.abort();
+    }
+
+    // 3. R3-7, R3-10, R3-13: Worker HTTPS/HTTP/HTTP3 listener drift, auth staleness, and unified status/readyz!
+    {
+        let worker_cfg = config_handle(ProxyConfig::default());
+        let worker_certs = CertHandle::new(CertStore::from_certs(vec![], None));
+        let worker_cert_ver = Arc::new(AtomicU64::new(0));
+        let worker_ready = Arc::new(AtomicBool::new(false));
+        let worker_mismatch = Arc::new(AtomicBool::new(false));
+        let worker_reasons = Arc::new(RwLock::new(Vec::new()));
+        let worker_applied = Arc::new(ArcSwap::from_pointee(AppliedClusterState::default()));
+        let worker_snap_store = Arc::new(ArcSwap::from_pointee(None));
+        let worker_auth = Arc::new(
+            AuthState::new_worker(cluster_id, Some(secret.as_str()))
+                .with_worker_auth_max_staleness(2),
+        );
+        let worker_auth_slot = Arc::new(RwLock::new(Some(worker_auth.clone())));
+
+        let (_, worker_handle) = ClusterService::new(
+            ClusterConfig {
+                role: ClusterRole::Worker,
+                node_id: "r3-worker".into(),
+                cluster_id: cluster_id.into(),
+                secret: Some(secret.clone()),
+                ..Default::default()
+            },
+            ClusterBridges::default(),
+        );
+
+        let applier = WorkerSnapshotApplier::new(
+            worker_cfg.clone(),
+            worker_certs.clone(),
+            worker_handle.clone(),
+            worker_cert_ver.clone(),
+            worker_auth_slot.clone(),
+            worker_snap_store.clone(),
+            worker_applied.clone(),
+            worker_ready.clone(),
+            worker_mismatch.clone(),
+            worker_reasons.clone(),
+        );
+        applier.set_bound_listeners(BoundListeners {
+            http_addr: "0.0.0.0:8080".into(),
+            http_overridden: false,
+            https_addr: Some("0.0.0.0:8443".into()),
+            https_overridden: false,
+            http3_enabled: false,
+            http3_overridden: false,
+            admin_addr: "127.0.0.1:9080".into(),
+            admin_overridden: false,
+            stream_addrs: HashSet::new(),
+        });
+
+        // Build snapshot changing HTTPS port (8443 -> 443) and enabling HTTP/3 (R3-7).
+        let mut snap = ClusterSnapshot {
+            primary_incarnation: "inc-live-9".into(),
+            version: 11,
+            cert_version: 3,
+            config_hash: String::new(),
+            cert_hash: String::new(),
+            config: ProxyConfig {
+                version: 11,
+                settings: raahi_core::Settings {
+                    proxy_http_addr: "0.0.0.0:8080".into(),
+                    proxy_https_addr: Some("0.0.0.0:443".into()),
+                    http3_enabled: true,
+                    admin_addr: "127.0.0.1:9080".into(),
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+            certificates: vec![],
+            active_certificate_id: None,
+            auth: Some(raahi_core::ClusterAuthSnapshot {
+                admin_token_hash: None,
+                has_users: false,
+                sso: None,
+                users: vec![],
+                active_sessions: vec![],
+            }),
+        };
+        snap.compute_hashes();
+        let snap_bytes = serde_json::to_vec(&snap).unwrap();
+
+        // Apply with a 10-second-old cache timestamp -> auth is immediately stale (> 2s, R3-10)!
+        let old_ts = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs()
+            .saturating_sub(10);
+        use raahi_cluster::SnapshotApplier as _;
+        applier.apply_cached_snapshot_json(&snap_bytes, old_ts).unwrap();
+
+        assert!(worker_mismatch.load(Ordering::Acquire));
+        let reasons = worker_reasons.read().unwrap().clone();
+        assert!(
+            reasons.iter().any(|r| r.contains("proxy_https_addr")),
+            "R3-7: expected proxy_https_addr drift reason, got {reasons:?}"
+        );
+        assert!(
+            reasons.iter().any(|r| r.contains("http3_enabled")),
+            "R3-7: expected http3_enabled drift reason, got {reasons:?}"
+        );
+        assert!(
+            worker_auth.is_auth_stale(),
+            "R3-10: 10s-old cached auth must be stale under 2s max staleness"
+        );
+
+        // Verify /readyz and /api/v1/cluster/status agree and report incarnation + stale auth (R3-13).
+        let store = Store::connect("sqlite::memory:").await.unwrap();
+        let (_, discovery_handle, publisher, discovery_registry) =
+            DiscoveryService::new("sqlite::memory:".into(), store.clone(), worker_cfg.clone());
+        let (tx, _) = broadcast::channel(16);
+        let (_sd_tx, sd_rx) = watch::channel(false);
+        let state = AppState {
+            store,
+            config: worker_cfg,
+            metrics: Arc::new(Metrics::new()),
+            cert_handle: worker_certs,
+            acme_handle: AcmeHandle::default(),
+            discovery_handle,
+            discovery_registry,
+            publisher,
+            ui_dir: None,
+            auth: worker_auth.clone(),
+            cluster: worker_handle,
+            peer_client: PeerClient::default_with_secret(None),
+            cluster_rpc_token: Some(rpc_token),
+            cluster_telemetry_token: Some(derive_telemetry_token(cluster_id, &secret)),
+            primary_incarnation: String::new(),
+            primary_url: Some("https://primary:9080".into()),
+            cert_version: worker_cert_ver,
+            cluster_events_tx: tx,
+            cluster_snapshot: worker_snap_store,
+            applied_state: worker_applied,
+            snapshot_build_lock: Arc::new(tokio::sync::Mutex::new(())),
+            snapshot_dirty: Arc::new(AtomicBool::new(false)),
+            sync_status: Arc::new(SnapshotSyncStatus::default()),
+            listener_restart_required: worker_mismatch,
+            listener_drift_reasons: worker_reasons,
+            ready: worker_ready,
+            shutdown_rx: sd_rx,
+        };
+        let app = build_router(state);
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let client = reqwest::Client::new();
+        // Admin API fails closed with 503 while Worker auth is stale (R3-10)!
+        let stale_api = client
+            .get(format!("http://{addr}/api/v1/cluster/status"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(stale_api.status(), reqwest::StatusCode::SERVICE_UNAVAILABLE);
+
+        // Confirm authoritative sync -> auth becomes fresh, status works, and reports
+        // applied incarnation ("inc-live-9"), converged versions, AND ready == false (listener drift)!
+        let now_ts = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        applier.confirm_authoritative_sync(now_ts);
+        assert!(!worker_auth.is_auth_stale());
+
+        // Simulate a 304 revision bump (11 -> 15, cert 3 -> 4) without rebuilding runtime (R3-13).
+        applier.apply_not_modified_versions("inc-live-9", 15, 4);
+
+        let status: Value = client
+            .get(format!("http://{addr}/api/v1/cluster/status"))
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let readyz_resp = client
+            .get(format!("http://{addr}/readyz"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(readyz_resp.status(), reqwest::StatusCode::SERVICE_UNAVAILABLE);
+        let readyz: Value = readyz_resp.json().await.unwrap();
+
+        assert_eq!(status["incarnation"], json!("inc-live-9"));
+        assert_eq!(status["config_version"], json!(15));
+        assert_eq!(status["cert_version"], json!(4));
+        assert_eq!(status["ready"], readyz["ready"]);
+        assert_eq!(status["ready"], json!(false));
+        assert_eq!(status["listener_restart_required"], json!(true));
+        srv.abort();
+    }
 }

@@ -25,7 +25,9 @@ use clap::Parser;
 use pingora::prelude::*;
 use pingora::services::background::background_service;
 use raahi_acme::{AcmeHandle, AcmeService};
-use raahi_api::{ApiService, AuthState};
+use raahi_api::{
+    ApiService, AppliedClusterState, AuthState, DEFAULT_WORKER_AUTH_MAX_STALENESS_SECS,
+};
 use raahi_cluster::{
     AppliedSnapshot, CacheAuthConfig, ClusterBridges, ClusterConfig, ClusterHandle, ClusterRole,
     ClusterService, SnapshotSyncService, SnapshotSyncStatus, default_node_id, derive_cache_key,
@@ -45,8 +47,8 @@ use raahi_store::Store;
 use tracing::info;
 
 use cluster_bridges::{
-    ApiLoginFailureBridge, ApiSessionRevocationBridge, CoreAlpnBridge, ProxyCachePurgeBridge,
-    ProxyRateLimitBridge, WorkerSnapshotApplier,
+    ApiLoginFailureBridge, ApiSessionRevocationBridge, BoundListeners, CoreAlpnBridge,
+    ProxyCachePurgeBridge, ProxyRateLimitBridge, WorkerSnapshotApplier,
 };
 
 #[derive(Parser)]
@@ -138,6 +140,14 @@ struct Cli {
     /// Maximum age in seconds accepted for a cached Worker snapshot on disk (default: 24h).
     #[arg(long, env = "RAAHI_SNAPSHOT_CACHE_MAX_AGE_SECS", default_value_t = 86_400)]
     snapshot_cache_max_age_secs: u64,
+
+    /// Maximum age in seconds for Worker admin auth before failing closed (0 disables, default: 300s).
+    #[arg(
+        long,
+        env = "RAAHI_WORKER_AUTH_MAX_STALENESS_SECS",
+        default_value_t = DEFAULT_WORKER_AUTH_MAX_STALENESS_SECS
+    )]
+    worker_auth_max_staleness_secs: u64,
 
     /// Allow plaintext http:// for non-loopback cluster URLs (unsafe outside private encrypted networks).
     #[arg(long, env = "RAAHI_ALLOW_INSECURE_CLUSTER_HTTP", default_value_t = false)]
@@ -429,16 +439,24 @@ fn main() -> anyhow::Result<()> {
     let cert_version = Arc::new(AtomicU64::new(0));
     let ready = Arc::new(AtomicBool::new(cluster_role != ClusterRole::Worker));
     let listener_restart_required = Arc::new(AtomicBool::new(false));
+    let listener_drift_reasons = Arc::new(RwLock::new(Vec::new()));
     let sync_status = Arc::new(SnapshotSyncStatus::default());
     let cluster_snapshot: Arc<ArcSwap<Option<Arc<ClusterSnapshot>>>> =
         Arc::new(ArcSwap::from_pointee(None));
+    let applied_state: Arc<ArcSwap<AppliedClusterState>> =
+        Arc::new(ArcSwap::from_pointee(AppliedClusterState {
+            incarnation: primary_incarnation.clone(),
+            config_version: 0,
+            cert_version: 0,
+        }));
 
     // Pre-populate Worker AuthState in fail-closed mode so auth NEVER defaults to open
     // even before the first snapshot arrives or if local SQLite is empty.
     let auth_slot: Arc<RwLock<Option<Arc<AuthState>>>> = if cluster_role == ClusterRole::Worker {
         Arc::new(RwLock::new(Some(Arc::new(
             AuthState::new_worker(&cli.cluster_id, cluster_secret.as_deref())
-                .with_trusted_proxies(cli.trusted_proxies.clone()),
+                .with_trusted_proxies(cli.trusted_proxies.clone())
+                .with_worker_auth_max_staleness(cli.worker_auth_max_staleness_secs),
         ))))
     } else {
         Arc::new(RwLock::new(None))
@@ -478,15 +496,16 @@ fn main() -> anyhow::Result<()> {
     }
 
     // Wire ACME TLS-ALPN-01 propagation barrier when gossip is enabled so Primary
-    // waits for live peers to acknowledge challenge installation before calling set_ready().
+    // waits for live peers to acknowledge the exact challenge digest before calling set_ready().
     if cluster_handle.is_enabled() {
         let barrier_cluster = cluster_handle.clone();
-        alpn_challenges.set_propagation_barrier(Arc::new(move |domain: &str| {
+        alpn_challenges.set_propagation_barrier(Arc::new(move |domain: &str, expected_digest: &str| {
             let cluster = barrier_cluster.clone();
             let domain = domain.to_string();
+            let expected_digest = expected_digest.to_string();
             Box::pin(async move {
                 cluster
-                    .wait_alpn_propagated(&domain, Duration::from_secs(5))
+                    .wait_alpn_propagated(&domain, &expected_digest, Duration::from_secs(5))
                     .await
             })
         }));
@@ -499,8 +518,10 @@ fn main() -> anyhow::Result<()> {
         cert_version.clone(),
         auth_slot.clone(),
         cluster_snapshot.clone(),
+        applied_state.clone(),
         ready.clone(),
         listener_restart_required.clone(),
+        listener_drift_reasons.clone(),
     ));
 
     let cache_auth = match (&cluster_secret, &primary_url) {
@@ -516,6 +537,7 @@ fn main() -> anyhow::Result<()> {
     // Bootstrap Worker from Primary (with short timeout) or authenticated snapshot cache
     // BEFORE calculating startup-only L4 stream listeners and listener settings (R1-6, R1-7, R2-5, R2-6).
     let mut initial_sync_state: Option<(AppliedSnapshot, Option<String>)> = None;
+    let mut initial_persist_state: Option<(Vec<u8>, u64, bool)> = None;
     if cluster_role == ClusterRole::Worker
         && let Some(p_url) = primary_url.clone()
     {
@@ -587,6 +609,7 @@ fn main() -> anyhow::Result<()> {
                 }
             }
         });
+        initial_persist_state = bootstrap_sync.snapshot_persist_state();
     }
     drop(setup_rt);
 
@@ -605,6 +628,11 @@ fn main() -> anyhow::Result<()> {
         };
         (rc.data.stream_routes.clone(), s)
     };
+
+    let http_overridden = cli.http_addr.is_some();
+    let https_overridden = cli.https_addr.is_some();
+    let http3_overridden = cli.http3.is_some();
+    let admin_overridden = cli.admin_addr.is_some();
 
     let http_addr = cli
         .http_addr
@@ -698,12 +726,21 @@ fn main() -> anyhow::Result<()> {
             sr.listen_addr, sr.service_id, sr.name
         );
     }
-    snapshot_applier.set_bound_listeners(bound_stream_addrs, https_addr.is_some());
-
     // Admin API (REST + UI) as a background service sharing the live config + metrics.
     let admin_addr = cli
         .admin_addr
         .unwrap_or_else(|| settings.admin_addr.clone());
+    snapshot_applier.set_bound_listeners(BoundListeners {
+        http_addr: http_addr.clone(),
+        http_overridden,
+        https_addr: https_addr.clone(),
+        https_overridden,
+        http3_enabled,
+        http3_overridden,
+        admin_addr: admin_addr.clone(),
+        admin_overridden,
+        stream_addrs: bound_stream_addrs,
+    });
     let api = ApiService {
         addr: admin_addr.clone(),
         db_url: cli.db.clone(),
@@ -720,14 +757,17 @@ fn main() -> anyhow::Result<()> {
         cluster_secret: cluster_secret.clone(),
         allow_insecure_cluster_http: cli.allow_insecure_cluster_http,
         trusted_proxies: cli.trusted_proxies.clone(),
+        worker_auth_max_staleness_secs: cli.worker_auth_max_staleness_secs,
         primary_incarnation,
         primary_url: primary_url.clone(),
         cert_version,
         ready,
         listener_restart_required,
+        listener_drift_reasons,
         sync_status: sync_status.clone(),
         auth_slot,
         cluster_snapshot,
+        applied_state,
     };
     server.add_service(background_service("admin-api", api));
     info!("admin API on {admin_addr}");
@@ -752,6 +792,9 @@ fn main() -> anyhow::Result<()> {
         }
         if let Some((applied, etag)) = initial_sync_state {
             bg_sync = bg_sync.with_initial_state(applied, etag);
+        }
+        if let Some((bytes, written_unix, write_dirty)) = initial_persist_state {
+            bg_sync = bg_sync.with_initial_snapshot_bytes(bytes, written_unix, write_dirty);
         }
         server.add_service(background_service("snapshot-sync", bg_sync));
     }

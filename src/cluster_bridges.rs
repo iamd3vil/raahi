@@ -3,9 +3,10 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use arc_swap::ArcSwap;
-use raahi_api::AuthState;
+use raahi_api::{AppliedClusterState, AuthState};
 use raahi_cluster::{
     AlpnBridge, AppliedSnapshot, CachePurgeBridge, ClusterHandle, LoginFailureBridge,
     RateLimitBridge, RateLimitExport, SessionRevocationBridge, SnapshotApplier,
@@ -26,6 +27,7 @@ impl RateLimitBridge for ProxyRateLimitBridge {
             .into_iter()
             .map(|item| RateLimitExport {
                 plugin_id: item.plugin_id,
+                instance_id: item.instance_id,
                 window_secs: item.window_secs,
                 epoch: item.epoch,
                 counts: item.counts,
@@ -77,6 +79,10 @@ impl AlpnBridge for CoreAlpnBridge {
             .into_iter()
             .map(|(domain, cert)| (domain, (cert.cert_pem, cert.key_pem)))
             .collect()
+    }
+
+    fn validate_challenge(&self, cert_pem: &str, key_pem: &str) -> bool {
+        raahi_proxy::validate_cert(cert_pem, key_pem).is_ok()
     }
 
     fn replace_peer(&self, peer_id: &str, entries: HashMap<String, (String, String)>) {
@@ -149,15 +155,41 @@ struct LastAppliedHashes {
     auth_etag: Option<String>,
 }
 
-#[derive(Debug, Clone)]
-struct BoundListeners {
-    stream_addrs: HashSet<String>,
-    has_https: bool,
+/// Complete startup listener configuration bound by this Worker, including
+/// explicit CLI override markers so intentional node-local overrides do not
+/// trigger false listener-drift alarms (R3-7).
+#[derive(Debug, Clone, Default)]
+#[allow(dead_code)]
+pub struct BoundListeners {
+    pub http_addr: String,
+    pub http_overridden: bool,
+    pub https_addr: Option<String>,
+    pub https_overridden: bool,
+    pub http3_enabled: bool,
+    pub http3_overridden: bool,
+    pub admin_addr: String,
+    pub admin_overridden: bool,
+    pub stream_addrs: HashSet<String>,
+}
+
+fn norm_opt_addr(addr: &Option<String>) -> Option<String> {
+    addr.as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned)
+}
+
+fn now_unix_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
 }
 
 /// Applies Primary→Worker [`ClusterSnapshot`] JSON payloads into the live config,
-/// TLS, auth, readiness, listener-drift, and cluster metadata handles without causing
-/// unnecessary runtime rebuilds or cache purges when content is unchanged.
+/// TLS, auth, readiness, listener-drift, applied-revision, and cluster metadata
+/// handles without causing unnecessary runtime rebuilds or cache purges when
+/// content is unchanged.
 pub struct WorkerSnapshotApplier {
     pub config: ConfigHandle,
     pub cert_handle: CertHandle,
@@ -165,8 +197,10 @@ pub struct WorkerSnapshotApplier {
     pub cert_version: Arc<AtomicU64>,
     pub auth_slot: Arc<RwLock<Option<Arc<AuthState>>>>,
     pub cluster_snapshot: Arc<ArcSwap<Option<Arc<ClusterSnapshot>>>>,
+    pub applied_state: Arc<ArcSwap<AppliedClusterState>>,
     pub ready: Arc<AtomicBool>,
     pub listener_restart_required: Arc<AtomicBool>,
+    pub listener_drift_reasons: Arc<RwLock<Vec<String>>>,
     hashes: Mutex<LastAppliedHashes>,
     bound_listeners: Mutex<Option<BoundListeners>>,
 }
@@ -180,8 +214,10 @@ impl WorkerSnapshotApplier {
         cert_version: Arc<AtomicU64>,
         auth_slot: Arc<RwLock<Option<Arc<AuthState>>>>,
         cluster_snapshot: Arc<ArcSwap<Option<Arc<ClusterSnapshot>>>>,
+        applied_state: Arc<ArcSwap<AppliedClusterState>>,
         ready: Arc<AtomicBool>,
         listener_restart_required: Arc<AtomicBool>,
+        listener_drift_reasons: Arc<RwLock<Vec<String>>>,
     ) -> Self {
         Self {
             config,
@@ -190,22 +226,21 @@ impl WorkerSnapshotApplier {
             cert_version,
             auth_slot,
             cluster_snapshot,
+            applied_state,
             ready,
             listener_restart_required,
+            listener_drift_reasons,
             hashes: Mutex::new(LastAppliedHashes::default()),
             bound_listeners: Mutex::new(None),
         }
     }
 
-    /// Record the actual L4 stream addresses and HTTPS listener status bound at startup
-    /// so every applied snapshot (including late post-startup snapshots) is checked
-    /// for missing startup-only listeners (R2-8).
+    /// Record the complete effective startup listener configuration so every
+    /// applied snapshot (including late post-startup snapshots) is checked for
+    /// startup-only listener drift (R2-8, R3-7).
     #[allow(dead_code)]
-    pub fn set_bound_listeners(&self, stream_addrs: HashSet<String>, has_https: bool) {
-        *self.bound_listeners.lock().unwrap() = Some(BoundListeners {
-            stream_addrs,
-            has_https,
-        });
+    pub fn set_bound_listeners(&self, bound: BoundListeners) {
+        *self.bound_listeners.lock().unwrap() = Some(bound);
         if let Some(snap) = self.cluster_snapshot.load().as_ref() {
             self.check_listener_drift(snap);
         }
@@ -215,38 +250,71 @@ impl WorkerSnapshotApplier {
         let Some(bound) = self.bound_listeners.lock().unwrap().clone() else {
             return;
         };
+        let mut reasons = Vec::new();
         let desired_streams: HashSet<String> = snapshot
             .config
             .stream_routes
             .iter()
             .map(|sr| sr.listen_addr.clone())
             .collect();
-        let wants_https = snapshot
-            .config
-            .settings
-            .proxy_https_addr
-            .as_ref()
-            .is_some_and(|a| !a.trim().is_empty());
-        let stream_mismatch = desired_streams != bound.stream_addrs;
-        let https_mismatch = wants_https && !bound.has_https;
-        let mismatch = stream_mismatch || https_mismatch;
+        if desired_streams != bound.stream_addrs {
+            reasons.push(format!(
+                "stream listeners changed (bound={:?}, desired={:?})",
+                bound.stream_addrs, desired_streams
+            ));
+        }
+        let s = &snapshot.config.settings;
+        if !bound.http_overridden
+            && !bound.http_addr.is_empty()
+            && bound.http_addr != s.proxy_http_addr
+        {
+            reasons.push(format!(
+                "proxy_http_addr changed (bound={}, desired={})",
+                bound.http_addr, s.proxy_http_addr
+            ));
+        }
+        let desired_https = norm_opt_addr(&s.proxy_https_addr);
+        if !bound.https_overridden && norm_opt_addr(&bound.https_addr) != desired_https {
+            reasons.push(format!(
+                "proxy_https_addr changed (bound={:?}, desired={:?})",
+                bound.https_addr, desired_https
+            ));
+        }
+        if !bound.http3_overridden && bound.http3_enabled != s.http3_enabled {
+            reasons.push(format!(
+                "http3_enabled changed (bound={}, desired={})",
+                bound.http3_enabled, s.http3_enabled
+            ));
+        }
+        if !bound.admin_overridden && !bound.admin_addr.is_empty() && bound.admin_addr != s.admin_addr
+        {
+            reasons.push(format!(
+                "admin_addr changed (bound={}, desired={})",
+                bound.admin_addr, s.admin_addr
+            ));
+        }
+
+        let mismatch = !reasons.is_empty();
         if mismatch {
             tracing::warn!(
-                bound_streams = ?bound.stream_addrs,
-                desired_streams = ?desired_streams,
-                bound_https = bound.has_https,
-                wants_https,
-                "replicated snapshot requires startup-only listeners not bound on this worker; /readyz marked 503 until restart"
+                reasons = ?reasons,
+                "replicated snapshot has startup-only listener drift; /readyz marked 503 until worker restart"
             );
+        }
+        if let Ok(mut guard) = self.listener_drift_reasons.write() {
+            *guard = reasons;
         }
         self.listener_restart_required
             .store(mismatch, Ordering::Release);
     }
 
-    /// Applies a JSON-encoded [`ClusterSnapshot`] and returns `(AppliedSnapshot, cert_count)`.
-    pub fn apply_snapshot_with_count(
+    /// Applies a JSON-encoded [`ClusterSnapshot`] with an explicit authoritative
+    /// confirmation timestamp (`now` for live Primary pulls, `saved_at_unix` for
+    /// offline cache bootstrap, R3-10) and returns `(AppliedSnapshot, cert_count)`.
+    pub fn apply_snapshot_with_count_at(
         &self,
         bytes: &[u8],
+        confirmed_at_unix: u64,
     ) -> Result<(AppliedSnapshot, usize), String> {
         let mut snapshot: ClusterSnapshot =
             serde_json::from_slice(bytes).map_err(|e| format!("decode cluster snapshot: {e}"))?;
@@ -291,8 +359,10 @@ impl WorkerSnapshotApplier {
                     &auth_snap,
                     &snapshot.primary_incarnation,
                     snapshot.cert_version,
+                    confirmed_at_unix,
                 );
             } else {
+                auth.confirm_auth_freshness(confirmed_at_unix);
                 auth.advance_auth_watermark(&snapshot.primary_incarnation, snapshot.cert_version);
             }
         }
@@ -309,6 +379,11 @@ impl WorkerSnapshotApplier {
 
         self.cluster_snapshot
             .store(Arc::new(Some(Arc::new(snapshot.clone()))));
+        self.applied_state.store(Arc::new(AppliedClusterState {
+            incarnation: snapshot.primary_incarnation.clone(),
+            config_version: snapshot.version,
+            cert_version: snapshot.cert_version,
+        }));
         self.cert_version
             .store(snapshot.cert_version, Ordering::Release);
         self.cluster.set_config_version(snapshot.version);
@@ -325,11 +400,28 @@ impl WorkerSnapshotApplier {
             cert_count,
         ))
     }
+
+    #[allow(dead_code)]
+    pub fn apply_snapshot_with_count(
+        &self,
+        bytes: &[u8],
+    ) -> Result<(AppliedSnapshot, usize), String> {
+        self.apply_snapshot_with_count_at(bytes, now_unix_secs())
+    }
 }
 
 impl SnapshotApplier for WorkerSnapshotApplier {
     fn apply_snapshot_json(&self, bytes: &[u8]) -> Result<AppliedSnapshot, String> {
-        let (applied, _) = self.apply_snapshot_with_count(bytes)?;
+        let (applied, _) = self.apply_snapshot_with_count_at(bytes, now_unix_secs())?;
+        Ok(applied)
+    }
+
+    fn apply_cached_snapshot_json(
+        &self,
+        bytes: &[u8],
+        saved_at_unix: u64,
+    ) -> Result<AppliedSnapshot, String> {
+        let (applied, _) = self.apply_snapshot_with_count_at(bytes, saved_at_unix)?;
         Ok(applied)
     }
 
@@ -342,10 +434,27 @@ impl SnapshotApplier for WorkerSnapshotApplier {
         self.cert_version.store(cert_version, Ordering::Release);
         self.cluster.set_config_version(config_version);
         self.cluster.set_cert_version(cert_version);
-        if !incarnation.is_empty()
+        let prev = self.applied_state.load();
+        let effective_inc = if !incarnation.is_empty() {
+            incarnation.to_string()
+        } else {
+            prev.incarnation.clone()
+        };
+        self.applied_state.store(Arc::new(AppliedClusterState {
+            incarnation: effective_inc.clone(),
+            config_version,
+            cert_version,
+        }));
+        if !effective_inc.is_empty()
             && let Some(auth) = self.auth_slot.read().ok().and_then(|g| g.clone())
         {
-            auth.advance_auth_watermark(incarnation, cert_version);
+            auth.advance_auth_watermark(&effective_inc, cert_version);
+        }
+    }
+
+    fn confirm_authoritative_sync(&self, confirmed_at_unix: u64) {
+        if let Some(auth) = self.auth_slot.read().ok().and_then(|g| g.clone()) {
+            auth.confirm_auth_freshness(confirmed_at_unix);
         }
     }
 }

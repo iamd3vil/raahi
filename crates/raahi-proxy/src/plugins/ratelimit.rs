@@ -23,7 +23,7 @@
 use std::collections::HashMap;
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -95,6 +95,10 @@ impl Default for RateLimitCfg {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct RateLimitBucketExport {
     pub plugin_id: Id,
+    /// Monotonic local state generation (changes when this node replaces its
+    /// rate-limit plugin state, preventing sender-reset suppression, R3-14).
+    #[serde(default)]
+    pub instance_id: u64,
     pub window_secs: u64,
     pub epoch: u64,
     pub counts: Vec<(String, u32)>,
@@ -106,6 +110,9 @@ struct EpochSlot {
     slots: usize,
     /// Exact sharded local counters (also the heavy-hitter set for gossip export).
     exact_shards: Box<[RwLock<HashMap<String, AtomicU32>>]>,
+    /// Per-shard overflow flag: true iff that specific shard has ever reached
+    /// `SHARD_MAX_EXACT_KEYS` and evicted a key into `local_est` (R3-16).
+    shard_overflowed: Box<[AtomicBool]>,
     /// Lazily-allocated count-min sketch used ONLY when a shard exceeds
     /// `SHARD_MAX_EXACT_KEYS` (zero memory cost for standalone/low-cardinality plugins).
     local_est: OnceLock<Estimator>,
@@ -120,11 +127,16 @@ impl EpochSlot {
             .map(|_| RwLock::new(HashMap::new()))
             .collect::<Vec<_>>()
             .into_boxed_slice();
+        let shard_overflowed = (0..EXACT_SHARDS)
+            .map(|_| AtomicBool::new(false))
+            .collect::<Vec<_>>()
+            .into_boxed_slice();
         EpochSlot {
             epoch,
             hashes,
             slots,
             exact_shards,
+            shard_overflowed,
             local_est: OnceLock::new(),
             peer_est: OnceLock::new(),
         }
@@ -184,17 +196,21 @@ impl EpochSlot {
                 return counter.fetch_add(1, Ordering::Relaxed).saturating_add(1);
             }
             if shard.len() < SHARD_MAX_EXACT_KEYS {
-                // If an overflow sketch already exists (this key may have been evicted
-                // earlier in the same epoch), carry its prior sketch estimate forward.
-                let initial = match self.local_est.get() {
-                    Some(est) => est_to_u32(est.incr(key, 1)),
-                    None => 1,
+                // Only consult `local_est` if THIS specific shard has ever overflowed
+                // (never inherit collisions from another shard's overflow, R3-16).
+                let initial = if self.shard_overflowed[idx].load(Ordering::Relaxed)
+                    && let Some(est) = self.local_est.get()
+                {
+                    est_to_u32(est.incr(key, 1))
+                } else {
+                    1
                 };
                 shard.insert(key.to_string(), AtomicU32::new(initial));
                 return initial;
             }
             // Shard is full: track overflow key in lazy Count-Min Sketch and displace
             // the coldest resident key once `est_val > cold_val`.
+            self.shard_overflowed[idx].store(true, Ordering::Relaxed);
             let est = self.local_est_or_init();
             let est_val = est_to_u32(est.incr(key, 1));
             if let Some((cold_key, cold_val)) = shard
@@ -452,6 +468,7 @@ impl RateLimitState {
             if !counts.is_empty() {
                 out.push(RateLimitBucketExport {
                     plugin_id,
+                    instance_id: self.instance_id,
                     window_secs,
                     epoch: prev.epoch,
                     counts,
@@ -463,6 +480,7 @@ impl RateLimitState {
         if !cur_counts.is_empty() {
             out.push(RateLimitBucketExport {
                 plugin_id,
+                instance_id: self.instance_id,
                 window_secs,
                 epoch: pair.cur.epoch,
                 counts: cur_counts,
@@ -1076,5 +1094,46 @@ mod tests {
         assert_eq!(pair.cur.get_local("198.51.100.42"), 32);
         assert!(pair.cur.local_est.get().is_none(), "local_est must remain lazy");
         assert!(pair.cur.peer_est.get().is_none(), "peer_est must remain lazy");
+    }
+
+    #[test]
+    fn non_full_shard_first_insertion_not_contaminated_by_other_shard_overflow() {
+        // R3-16: Use tiny sketch (256 slots) so collisions are guaranteed if consulted,
+        // overflow shard 0, then insert a brand-new key into a non-full shard and verify
+        // its initial exact count is strictly 1.
+        let slot = EpochSlot::new(10, 4, 256);
+        let mut shard0_keys = Vec::new();
+        let mut i = 0u64;
+        while shard0_keys.len() < SHARD_MAX_EXACT_KEYS + 40 {
+            let k = format!("overflow-k-{i}");
+            if EpochSlot::shard_idx(&k) == 0 {
+                shard0_keys.push(k);
+            }
+            i += 1;
+        }
+        for k in &shard0_keys {
+            for _ in 0..5 {
+                slot.incr_local(k);
+            }
+        }
+        assert!(
+            slot.local_est.get().is_some(),
+            "shard 0 must trigger overflow sketch"
+        );
+
+        let mut checked = 0;
+        let mut j = 0u64;
+        while checked < 20 {
+            let k = format!("fresh-client-{j}");
+            if EpochSlot::shard_idx(&k) != 0 {
+                assert_eq!(
+                    slot.incr_local(&k),
+                    1,
+                    "first insertion into non-full shard must initialize to 1, not sketch estimate"
+                );
+                checked += 1;
+            }
+            j += 1;
+        }
     }
 }

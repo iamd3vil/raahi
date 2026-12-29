@@ -14,7 +14,8 @@ use raahi_cluster::{
     AlpnBridge, AppliedSnapshot, CLUSTER_SECRET_HEADER, CacheAuthConfig, CachePurgeBridge,
     ClusterBridges, ClusterConfig, ClusterHandle, ClusterRole, ClusterService, HEADER_CERT_VERSION,
     HEADER_CONFIG_VERSION, HEADER_INCARNATION, PeerClient, PrimaryVersionSignal, RateLimitBridge,
-    RateLimitExport, SnapshotApplier, SnapshotSyncService, derive_cache_key, verify_cluster_secret,
+    RateLimitExport, SnapshotApplier, SnapshotSyncService, alpn_cert_digest, derive_cache_key,
+    open_cache_envelope_with_timestamp, verify_cluster_secret,
 };
 use serde::{Deserialize, Serialize};
 use tokio::sync::{broadcast, watch};
@@ -222,6 +223,10 @@ impl AlpnBridge for MockAlpn {
         self.local.lock().unwrap().clone()
     }
 
+    fn validate_challenge(&self, cert_pem: &str, key_pem: &str) -> bool {
+        !cert_pem.trim().is_empty() && !key_pem.trim().is_empty() && !cert_pem.contains("INVALID")
+    }
+
     fn replace_peer(&self, peer_id: &str, entries: HashMap<String, (String, String)>) {
         self.peers
             .lock()
@@ -343,6 +348,7 @@ async fn gossip_discovery_ratelimit_purge_alpn_ack_and_deferred_bridge() {
     //    wait several ticks, then mark B ready and confirm delivery succeeds.
     rl_a.set_local(vec![RateLimitExport {
         plugin_id: 7,
+        instance_id: 1,
         window_secs: 60,
         epoch: 100,
         counts: vec![("10.0.0.1".to_string(), 5)],
@@ -359,6 +365,7 @@ async fn gossip_discovery_ratelimit_purge_alpn_ack_and_deferred_bridge() {
     // Increment count from 5 -> 9; Node B must only add delta (4), totaling 9.
     rl_a.set_local(vec![RateLimitExport {
         plugin_id: 7,
+        instance_id: 1,
         window_secs: 60,
         epoch: 100,
         counts: vec![("10.0.0.1".to_string(), 9)],
@@ -381,6 +388,20 @@ async fn gossip_discovery_ratelimit_purge_alpn_ack_and_deferred_bridge() {
     })
     .await;
 
+    // R3-14: Replacing Node A's (sender-side) rate-limit state mid-epoch (instance_id 1 -> 2,
+    // count resets to 3) must NOT be suppressed by B's previous watermark (9): total becomes 9 + 3 = 12.
+    rl_a.set_local(vec![RateLimitExport {
+        plugin_id: 7,
+        instance_id: 2,
+        window_secs: 60,
+        epoch: 100,
+        counts: vec![("10.0.0.1".to_string(), 3)],
+    }]);
+    wait_until(Duration::from_secs(5), || async {
+        rl_b.total_for(7, 100, "10.0.0.1") == 12
+    })
+    .await;
+
     // 4. Cache purge broadcast.
     assert_eq!(purge_b.purges.load(Ordering::SeqCst), 0);
     node_a.handle.broadcast_cache_purge();
@@ -390,21 +411,51 @@ async fn gossip_discovery_ratelimit_purge_alpn_ack_and_deferred_bridge() {
     .await;
     assert_eq!(purge_a.purges.load(Ordering::SeqCst), 0);
 
-    // 5. ALPN challenge insert + propagation acknowledgement barrier (R1-12) + remove.
-    alpn_a.insert_local("example.com", "CERT-PEM", "KEY-PEM");
+    // 5. ALPN challenge insert + exact-digest ACK barrier (R1-12, R3-8) + successive challenge + invalid rejection.
+    alpn_a.insert_local("example.com", "CERT-PEM-1", "KEY-PEM-1");
+    let digest1 = alpn_cert_digest("CERT-PEM-1", "KEY-PEM-1");
     assert!(
         node_a
             .handle
-            .wait_alpn_propagated("example.com", Duration::from_secs(5))
+            .wait_alpn_propagated("example.com", &digest1, Duration::from_secs(5))
             .await,
-        "node-b must acknowledge ALPN challenge installation"
+        "node-b must acknowledge ALPN challenge 1"
     );
     assert_eq!(
         alpn_b.get_peer_entry("node-a", "example.com"),
-        Some(("CERT-PEM".to_string(), "KEY-PEM".to_string()))
+        Some(("CERT-PEM-1".to_string(), "KEY-PEM-1".to_string()))
     );
 
+    // R3-8: Successive challenge for the SAME domain requires ACK matching digest2 (digest1 cannot satisfy it!).
+    alpn_a.insert_local("example.com", "CERT-PEM-2", "KEY-PEM-2");
+    let digest2 = alpn_cert_digest("CERT-PEM-2", "KEY-PEM-2");
+    assert_ne!(digest1, digest2);
+    assert!(
+        node_a
+            .handle
+            .wait_alpn_propagated("example.com", &digest2, Duration::from_secs(5))
+            .await,
+        "node-b must acknowledge exact new ALPN challenge digest2"
+    );
+    assert_eq!(
+        alpn_b.get_peer_entry("node-a", "example.com"),
+        Some(("CERT-PEM-2".to_string(), "KEY-PEM-2".to_string()))
+    );
+
+    // R3-8: Invalid ALPN cert/key must NOT be acknowledged by node-b.
+    alpn_a.insert_local("bad.example.com", "INVALID-CERT", "KEY-PEM");
+    let bad_digest = alpn_cert_digest("INVALID-CERT", "KEY-PEM");
+    assert!(
+        !node_a
+            .handle
+            .wait_alpn_propagated("bad.example.com", &bad_digest, Duration::from_millis(400))
+            .await,
+        "node-b must refuse to acknowledge invalid ALPN certificate"
+    );
+    assert!(alpn_b.get_peer_entry("node-a", "bad.example.com").is_none());
+
     alpn_a.remove_local("example.com");
+    alpn_a.remove_local("bad.example.com");
     wait_until(Duration::from_secs(5), || async {
         alpn_b.get_peer_entry("node-a", "example.com").is_none()
     })
@@ -913,6 +964,50 @@ async fn snapshot_sync_304_updates_versions_without_reapplying_and_blocks_cache_
     assert_eq!(
         *applier_304.not_modified_versions.lock().unwrap(),
         vec![("inc-1".to_string(), 9, 4)]
+    );
+
+    // 5. R3-6: Verify 304 Not Modified refreshes on-disk cache timestamp AND retries failed writes
+    //    without re-applying the runtime snapshot.
+    let refresh_dir = tempfile::tempdir().unwrap();
+    let refresh_cache = refresh_dir.path().join("refresh-cache.bin");
+    let refresh_auth = CacheAuthConfig {
+        cluster_id: "c304".into(),
+        primary_url: format!("http://{addr}"),
+        cache_key: derive_cache_key("c304", "s304"),
+        max_age: Duration::from_secs(3600),
+    };
+    let applier_refresh = Arc::new(VersionTrackingApplier {
+        applied: Mutex::new(Vec::new()),
+        not_modified_versions: Mutex::new(Vec::new()),
+    });
+    let svc_refresh = SnapshotSyncService::new(
+        format!("http://{addr}"),
+        None,
+        Some(refresh_cache.clone()),
+        ClusterHandle::standalone("w"),
+        applier_refresh.clone(),
+    )
+    .with_cache_auth(refresh_auth.clone())
+    .with_cache_refresh_interval(Duration::from_secs(1));
+
+    let (_a, tag) = svc_refresh.pull_and_apply().await.unwrap();
+    let raw1 = std::fs::read(&refresh_cache).unwrap();
+    let (_, ts1) = open_cache_envelope_with_timestamp(&refresh_auth, &raw1).unwrap();
+    // Delete the cache file to simulate missing/failed disk persistence, wait >1s, then poll 304.
+    std::fs::remove_file(&refresh_cache).unwrap();
+    tokio::time::sleep(Duration::from_millis(1100)).await;
+    svc_refresh.pull_if_modified(tag.as_deref()).await.unwrap();
+    assert!(
+        refresh_cache.exists(),
+        "304 confirmation must refresh/recreate on-disk cache"
+    );
+    let raw2 = std::fs::read(&refresh_cache).unwrap();
+    let (_, ts2) = open_cache_envelope_with_timestamp(&refresh_auth, &raw2).unwrap();
+    assert!(ts2 > ts1, "304 confirmation must advance cached saved_at_unix");
+    assert_eq!(
+        applier_refresh.applied.lock().unwrap().len(),
+        1,
+        "304 cache refresh must not rebuild runtime"
     );
 
     server.abort();

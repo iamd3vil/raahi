@@ -131,6 +131,97 @@ impl Store {
         self.get_user(id).await
     }
 
+    /// Atomically update profile fields and, if `password_hash` is `Some`,
+    /// delete all existing sessions for the user in the same SQLite transaction (R3-2).
+    pub async fn update_user_and_clear_sessions(
+        &self,
+        id: Id,
+        email: &str,
+        name: &str,
+        role: Role,
+        password_hash: Option<&str>,
+    ) -> Result<Option<User>, StoreError> {
+        let mut tx = self.pool.begin().await?;
+        let res = sqlx::query(
+            "UPDATE users SET email=?, name=?, role=?, \
+             password_hash = COALESCE(?, password_hash) WHERE id=?",
+        )
+        .bind(normalize_email(email))
+        .bind(name)
+        .bind(role.as_str())
+        .bind(password_hash)
+        .bind(id)
+        .execute(&mut *tx)
+        .await
+        .map_err(map_conflict)?;
+        if res.rows_affected() == 0 {
+            tx.rollback().await?;
+            return Ok(None);
+        }
+        if password_hash.is_some() {
+            sqlx::query("DELETE FROM sessions WHERE user_id = ?")
+                .bind(id)
+                .execute(&mut *tx)
+                .await?;
+        }
+        let row = sqlx::query("SELECT * FROM users WHERE id = ?")
+            .bind(id)
+            .fetch_optional(&mut *tx)
+            .await?;
+        tx.commit().await?;
+        Ok(row.as_ref().map(map_user))
+    }
+
+    /// Conditionally create a session and update `last_login_at` inside a single
+    /// transaction ONLY if `users.password_hash` still equals `expected_password_hash`
+    /// (prevents an in-flight bcrypt verification from minting a session after an
+    /// administrative password reset or user deletion, R3-2).
+    pub async fn create_session_if_password_matches(
+        &self,
+        token_hash: &str,
+        user_id: Id,
+        expected_password_hash: &str,
+        ttl: Duration,
+    ) -> Result<Option<User>, StoreError> {
+        let mut tx = self.pool.begin().await?;
+        let row = sqlx::query("SELECT * FROM users WHERE id = ?")
+            .bind(user_id)
+            .fetch_optional(&mut *tx)
+            .await?;
+        let Some(row) = row else {
+            tx.rollback().await?;
+            return Ok(None);
+        };
+        let current_hash: Option<String> = row.get("password_hash");
+        if current_hash.as_deref() != Some(expected_password_hash) {
+            tx.rollback().await?;
+            return Ok(None);
+        }
+        let now = Utc::now();
+        let expires = now + ttl;
+        sqlx::query("DELETE FROM sessions WHERE expires_at <= ?")
+            .bind(now.to_rfc3339())
+            .execute(&mut *tx)
+            .await?;
+        sqlx::query("INSERT INTO sessions (token_hash, user_id, expires_at) VALUES (?, ?, ?)")
+            .bind(token_hash)
+            .bind(user_id)
+            .bind(expires.to_rfc3339())
+            .execute(&mut *tx)
+            .await?;
+        sqlx::query("UPDATE users SET last_login_at=? WHERE id=?")
+            .bind(now.to_rfc3339())
+            .bind(user_id)
+            .execute(&mut *tx)
+            .await?;
+        let updated = sqlx::query("SELECT * FROM users WHERE id = ?")
+            .bind(user_id)
+            .fetch_optional(&mut *tx)
+            .await?;
+        tx.commit().await?;
+        Ok(updated.as_ref().map(map_user))
+    }
+
     pub async fn set_user_password_hash(&self, id: Id, hash: &str) -> Result<bool, StoreError> {
         let res = sqlx::query("UPDATE users SET password_hash=? WHERE id=?")
             .bind(hash)
@@ -229,5 +320,62 @@ impl Store {
             .execute(&self.pool)
             .await?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn conditional_session_creation_rejects_superseded_password_hash_atomically() {
+        // R3-2: If an admin resets a user's password while an in-flight bcrypt check for
+        // the old hash is running, create_session_if_password_matches must reject it.
+        let store = Store::connect("sqlite::memory:").await.unwrap();
+        let user = store
+            .create_user("race@example.com", "Race", Role::Admin, Some("hash-v1"))
+            .await
+            .unwrap();
+        store
+            .create_session("existing-sid", user.id, Duration::hours(1))
+            .await
+            .unwrap();
+
+        let updated = store
+            .update_user_and_clear_sessions(
+                user.id,
+                "race@example.com",
+                "Race",
+                Role::Admin,
+                Some("hash-v2"),
+            )
+            .await
+            .unwrap();
+        assert!(updated.is_some());
+        assert!(store.session_user("existing-sid").await.unwrap().is_none());
+
+        let stale = store
+            .create_session_if_password_matches(
+                "sid-from-old-hash",
+                user.id,
+                "hash-v1",
+                Duration::hours(1),
+            )
+            .await
+            .unwrap();
+        assert!(stale.is_none());
+        assert!(store.session_user("sid-from-old-hash").await.unwrap().is_none());
+
+        let fresh = store
+            .create_session_if_password_matches(
+                "sid-from-new-hash",
+                user.id,
+                "hash-v2",
+                Duration::hours(1),
+            )
+            .await
+            .unwrap();
+        assert!(fresh.is_some());
+        assert!(store.session_user("sid-from-new-hash").await.unwrap().is_some());
     }
 }

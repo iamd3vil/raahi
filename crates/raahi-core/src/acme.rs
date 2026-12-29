@@ -5,17 +5,39 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+
+/// Deterministic short SHA-256 digest identifying one TLS-ALPN-01 challenge
+/// certificate + private key pair (R3-8).
+pub fn alpn_cert_digest(cert_pem: &str, key_pem: &str) -> String {
+    let mut h = Sha256::new();
+    h.update(cert_pem.as_bytes());
+    h.update(b"\0");
+    h.update(key_pem.as_bytes());
+    h.finalize()
+        .iter()
+        .take(16)
+        .map(|b| format!("{b:02x}"))
+        .collect()
+}
 
 /// Async callback invoked by ACME after inserting a local TLS-ALPN-01 challenge
 /// certificate and before calling `challenge.set_ready()`, allowing clustered
-/// deployments to wait for peer propagation acknowledgements.
+/// deployments to wait for peer propagation acknowledgements of the exact
+/// `(domain, expected_digest)` pair (R3-8).
 pub type AlpnPropagationBarrier =
-    Arc<dyn Fn(&str) -> Pin<Box<dyn Future<Output = bool> + Send>> + Send + Sync>;
+    Arc<dyn Fn(&str, &str) -> Pin<Box<dyn Future<Output = bool> + Send>> + Send + Sync>;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AlpnChallengeCertificate {
     pub cert_pem: String,
     pub key_pem: String,
+}
+
+impl AlpnChallengeCertificate {
+    pub fn digest(&self) -> String {
+        alpn_cert_digest(&self.cert_pem, &self.key_pem)
+    }
 }
 
 #[derive(Default)]
@@ -120,10 +142,10 @@ impl AlpnChallengeRegistry {
             .propagation_barrier = Some(barrier);
     }
 
-    /// Wait for a locally inserted TLS-ALPN-01 challenge to propagate to cluster
-    /// peers, if a propagation barrier is installed. Returns `true` immediately
-    /// in standalone mode (no barrier).
-    pub async fn wait_propagated(&self, domain: &str) -> bool {
+    /// Wait for a locally inserted TLS-ALPN-01 challenge matching `expected_digest`
+    /// to propagate to cluster peers, if a propagation barrier is installed.
+    /// Returns `true` immediately in standalone mode (no barrier).
+    pub async fn wait_propagated(&self, domain: &str, expected_digest: &str) -> bool {
         let barrier = self
             .inner
             .read()
@@ -131,7 +153,7 @@ impl AlpnChallengeRegistry {
             .propagation_barrier
             .clone();
         match barrier {
-            Some(f) => f(&domain.to_ascii_lowercase()).await,
+            Some(f) => f(&domain.to_ascii_lowercase(), expected_digest).await,
             None => true,
         }
     }

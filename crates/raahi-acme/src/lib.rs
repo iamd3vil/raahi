@@ -409,8 +409,9 @@ async fn install_and_wait_alpn_challenge(
     domain: &str,
     cert: AlpnChallengeCertificate,
 ) -> Result<(), AcmeError> {
+    let expected_digest = cert.digest();
     challenges.insert(domain, cert);
-    if !challenges.wait_propagated(domain).await {
+    if !challenges.wait_propagated(domain, &expected_digest).await {
         challenges.remove(domain);
         return Err(AcmeError::Config(format!(
             "ACME TLS-ALPN-01 challenge for {domain} did not propagate to all live cluster peers before timeout"
@@ -671,7 +672,7 @@ mod tests {
     #[tokio::test]
     async fn alpn_challenge_barrier_fails_closed_on_timeout_and_cleans_up() {
         let challenges = AlpnChallengeRegistry::default();
-        challenges.set_propagation_barrier(Arc::new(|_| Box::pin(async { false })));
+        challenges.set_propagation_barrier(Arc::new(|_, _| Box::pin(async { false })));
         let cert = AlpnChallengeCertificate {
             cert_pem: "CERT".into(),
             key_pem: "KEY".into(),

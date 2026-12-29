@@ -38,8 +38,61 @@ use tower_http::services::{ServeDir, ServeFile};
 use tower_http::trace::TraceLayer;
 use tracing::{error, info, warn};
 
-pub use auth::{AuthMethod, AuthState, Principal, required_role};
+pub use auth::{
+    AuthMethod, AuthState, DEFAULT_WORKER_AUTH_MAX_STALENESS_SECS, Principal, required_role,
+};
 pub use error::{ApiError, ApiResult};
+pub use sso::sso_policy_digest;
+
+/// Single shared record of the currently applied/published cluster revision and
+/// primary incarnation, keeping `/api/v1/cluster/status`, `/readyz`, and gossip
+/// metadata consistent even across content-equivalent `304` revisions (R3-13).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct AppliedClusterState {
+    pub incarnation: String,
+    pub config_version: u64,
+    pub cert_version: u64,
+}
+
+/// Shared readiness evaluation used identically by `/readyz` and `/api/v1/cluster/status` (R3-13).
+#[derive(Debug, Clone)]
+pub(crate) struct ReadinessReport {
+    pub ready: bool,
+    pub snapshot_ready: bool,
+    pub gossip_healthy: bool,
+    pub listener_restart_required: bool,
+    pub listener_drift_reasons: Vec<String>,
+    pub consecutive_sync_failures: u64,
+    pub auth_stale: bool,
+}
+
+pub(crate) fn compute_readiness(s: &AppState) -> ReadinessReport {
+    let snapshot_ready = s.ready.load(Ordering::Acquire);
+    let gossip_healthy = s.cluster.is_healthy();
+    let listener_restart_required = s.listener_restart_required.load(Ordering::Acquire);
+    let listener_drift_reasons = s
+        .listener_drift_reasons
+        .read()
+        .map(|g| g.clone())
+        .unwrap_or_default();
+    let consecutive_sync_failures = s.sync_status.consecutive_failures.load(Ordering::Acquire);
+    let sync_healthy = consecutive_sync_failures < 5;
+    let auth_stale = s.cluster.role() == ClusterRole::Worker && s.auth.is_auth_stale();
+    let ready = snapshot_ready
+        && gossip_healthy
+        && !listener_restart_required
+        && sync_healthy
+        && !auth_stale;
+    ReadinessReport {
+        ready,
+        snapshot_ready,
+        gossip_healthy,
+        listener_restart_required,
+        listener_drift_reasons,
+        consecutive_sync_failures,
+        auth_stale,
+    }
+}
 
 /// Shared state for all handlers. Cheap to clone.
 #[derive(Clone)]
@@ -68,15 +121,20 @@ pub struct AppState {
     /// Coherent immutable snapshot served on `/internal/cluster/snapshot` (Primary)
     /// or last applied snapshot metadata on Workers.
     pub cluster_snapshot: Arc<ArcSwap<Option<Arc<ClusterSnapshot>>>>,
-    /// Serializes Primary snapshot builds so concurrent mutations never install a stale snapshot (R2-4).
+    /// Shared applied/published revision record (R3-13).
+    pub applied_state: Arc<ArcSwap<AppliedClusterState>>,
+    /// Serializes Primary snapshot builds and publication events (R2-4, R3-12).
     pub snapshot_build_lock: Arc<Mutex<()>>,
-    /// Set `true` if a Primary snapshot build fails so the background watcher retries it.
+    /// Set `true` if a Primary snapshot build fails so the background watcher retries it
+    /// and `/internal/cluster/snapshot` refuses stale `304` responses (R3-3).
     pub snapshot_dirty: Arc<AtomicBool>,
     /// Observable snapshot sync / build metrics & last error (R2-19).
     pub sync_status: Arc<SnapshotSyncStatus>,
-    /// Set `true` on a Worker when the replicated snapshot requires L4/HTTPS listeners
-    /// that were not bound at startup (R2-8).
+    /// Set `true` on a Worker when the replicated snapshot requires startup-only listeners
+    /// that differ from the bound listeners (R2-8, R3-7).
     pub listener_restart_required: Arc<AtomicBool>,
+    /// Specific startup-listener drift reasons exposed in `/readyz` and `/api/v1/cluster/status` (R3-7).
+    pub listener_drift_reasons: Arc<std::sync::RwLock<Vec<String>>>,
     /// Readiness flag (always `true` on Standalone/Primary; set `true` on Workers
     /// once a valid cache or authoritative Primary snapshot has been applied).
     pub ready: Arc<AtomicBool>,
@@ -84,50 +142,93 @@ pub struct AppState {
     pub shutdown_rx: watch::Receiver<bool>,
 }
 
+/// Internal snapshot build executed while holding `state.snapshot_build_lock`.
+/// Re-checks live `(config_version, cert_version)` after the SQLite read transaction
+/// and retries up to 3 times if concurrent mutations advanced versions mid-build (R3-12).
+async fn build_and_store_snapshot_locked(state: &AppState) -> ApiResult<Arc<ClusterSnapshot>> {
+    for attempt in 0..3 {
+        let cfg_before = state.config.load().data.version;
+        let cert_before = state.cert_version.load(Ordering::Acquire);
+        let snap = match state
+            .store
+            .build_cluster_snapshot(&state.primary_incarnation, cfg_before, cert_before)
+            .await
+        {
+            Ok(s) => s,
+            Err(e) => {
+                state.snapshot_dirty.store(true, Ordering::Release);
+                state
+                    .sync_status
+                    .record_failure(&format!("build snapshot: {e}"));
+                return Err(ApiError::Store(e));
+            }
+        };
+        let cfg_after = state.config.load().data.version;
+        let cert_after = state.cert_version.load(Ordering::Acquire);
+        if attempt < 2 && (cfg_after != cfg_before || cert_after != cert_before) {
+            continue;
+        }
+        let serialized = match serde_json::to_vec(&snap) {
+            Ok(b) => b,
+            Err(e) => {
+                state.snapshot_dirty.store(true, Ordering::Release);
+                state
+                    .sync_status
+                    .record_failure(&format!("serialize snapshot: {e}"));
+                return Err(ApiError::Internal(format!("serialize snapshot: {e}")));
+            }
+        };
+        if serialized.len() > MAX_SNAPSHOT_BYTES {
+            let msg = format!(
+                "cluster snapshot size ({} bytes) exceeds MAX_SNAPSHOT_BYTES ({MAX_SNAPSHOT_BYTES}); workers cannot sync",
+                serialized.len()
+            );
+            warn!("{msg}");
+            state.snapshot_dirty.store(true, Ordering::Release);
+            state.sync_status.record_failure(&msg);
+            return Err(ApiError::Internal(msg));
+        }
+        let arc = Arc::new(snap);
+        state.cluster_snapshot.store(Arc::new(Some(arc.clone())));
+        state.applied_state.store(Arc::new(AppliedClusterState {
+            incarnation: arc.primary_incarnation.clone(),
+            config_version: arc.version,
+            cert_version: arc.cert_version,
+        }));
+        state.snapshot_dirty.store(false, Ordering::Release);
+        state.sync_status.record_success(serialized.len());
+        return Ok(arc);
+    }
+    unreachable!("snapshot build loop always returns within 3 attempts")
+}
+
 /// Build a coherent [`ClusterSnapshot`] inside a single SQLite read transaction,
 /// serialized behind `state.snapshot_build_lock`, enforce [`MAX_SNAPSHOT_BYTES`],
-/// swap it into `state.cluster_snapshot`, and return it (R2-4, R2-19).
+/// swap it into `state.cluster_snapshot`, and return it (R2-4, R2-19, R3-12).
 pub async fn refresh_cluster_snapshot(state: &AppState) -> ApiResult<Arc<ClusterSnapshot>> {
     let _guard = state.snapshot_build_lock.lock().await;
-    let cfg_ver = state.config.load().data.version;
-    let cert_ver = state.cert_version.load(Ordering::Acquire);
-    let snap = match state
-        .store
-        .build_cluster_snapshot(&state.primary_incarnation, cfg_ver, cert_ver)
-        .await
-    {
-        Ok(s) => s,
-        Err(e) => {
-            state.snapshot_dirty.store(true, Ordering::Release);
-            state.sync_status.record_failure(&format!("build snapshot: {e}"));
-            return Err(ApiError::Store(e));
-        }
-    };
-    let serialized = match serde_json::to_vec(&snap) {
-        Ok(b) => b,
-        Err(e) => {
-            state.snapshot_dirty.store(true, Ordering::Release);
-            state
-                .sync_status
-                .record_failure(&format!("serialize snapshot: {e}"));
-            return Err(ApiError::Internal(format!("serialize snapshot: {e}")));
-        }
-    };
-    if serialized.len() > MAX_SNAPSHOT_BYTES {
-        let msg = format!(
-            "cluster snapshot size ({} bytes) exceeds MAX_SNAPSHOT_BYTES ({MAX_SNAPSHOT_BYTES}); workers cannot sync",
-            serialized.len()
-        );
-        warn!("{msg}");
-        state.snapshot_dirty.store(true, Ordering::Release);
-        state.sync_status.record_failure(&msg);
-        return Err(ApiError::Internal(msg));
+    build_and_store_snapshot_locked(state).await
+}
+
+/// Build, store, and publish a Primary snapshot + gossip/SSE notifications under
+/// `snapshot_build_lock` so revision announcements stay strictly ordered with swaps (R3-12).
+async fn publish_cluster_snapshot(
+    state: &AppState,
+    update_cfg: bool,
+    update_cert: bool,
+) -> ApiResult<Arc<ClusterSnapshot>> {
+    let _guard = state.snapshot_build_lock.lock().await;
+    let snap = build_and_store_snapshot_locked(state).await?;
+    if update_cfg {
+        state.cluster.set_config_version(snap.version);
     }
-    let arc = Arc::new(snap);
-    state.cluster_snapshot.store(Arc::new(Some(arc.clone())));
-    state.snapshot_dirty.store(false, Ordering::Release);
-    state.sync_status.record_success(serialized.len());
-    Ok(arc)
+    if update_cert {
+        state.cluster.set_cert_version(snap.cert_version);
+    }
+    let _ = state
+        .cluster_events_tx
+        .send((snap.version, snap.cert_version));
+    Ok(snap)
 }
 
 /// Notify Workers after an admin auth/user/session/SSO change on Primary by bumping
@@ -138,12 +239,8 @@ pub async fn notify_auth_changed(state: &AppState) -> u64 {
         return state.cert_version.load(Ordering::Acquire);
     }
     let cert_ver = state.cert_version.fetch_add(1, Ordering::AcqRel) + 1;
-    match refresh_cluster_snapshot(state).await {
-        Ok(snap) => {
-            state.cluster.set_cert_version(snap.cert_version);
-            let _ = state.cluster_events_tx.send((snap.version, snap.cert_version));
-            snap.cert_version
-        }
+    match publish_cluster_snapshot(state, false, true).await {
+        Ok(snap) => snap.cert_version,
         Err(err) => {
             error!("cluster snapshot refresh after auth change failed: {err:?}");
             cert_ver
@@ -159,20 +256,15 @@ pub async fn reload(state: &AppState) -> ApiResult<()> {
         .await
         .map_err(|error| ApiError::Internal(error.to_string()))?;
     if state.cluster.role() == ClusterRole::Primary {
-        match refresh_cluster_snapshot(state).await {
-            Ok(snap) => {
-                state.cluster.set_config_version(snap.version);
-                let _ = state
-                    .cluster_events_tx
-                    .send((snap.version, snap.cert_version));
-            }
-            Err(err) => {
-                error!("cluster snapshot refresh after reload failed: {err:?}");
-            }
-        }
+        publish_cluster_snapshot(state, true, false).await?;
     } else {
         let cfg_ver = state.config.load().data.version;
         let cert_ver = state.cert_version.load(Ordering::Acquire);
+        state.applied_state.store(Arc::new(AppliedClusterState {
+            incarnation: state.primary_incarnation.clone(),
+            config_version: cfg_ver,
+            cert_version: cert_ver,
+        }));
         state.cluster.set_config_version(cfg_ver);
         let _ = state.cluster_events_tx.send((cfg_ver, cert_ver));
     }
@@ -190,19 +282,14 @@ pub async fn reload_certs(state: &AppState) -> ApiResult<()> {
         .store(CertStore::from_certs(certs, settings.active_certificate_id));
     let cert_ver = state.cert_version.fetch_add(1, Ordering::AcqRel) + 1;
     if state.cluster.role() == ClusterRole::Primary {
-        match refresh_cluster_snapshot(state).await {
-            Ok(snap) => {
-                state.cluster.set_cert_version(snap.cert_version);
-                let _ = state
-                    .cluster_events_tx
-                    .send((snap.version, snap.cert_version));
-            }
-            Err(err) => {
-                error!("cluster snapshot refresh after cert reload failed: {err:?}");
-            }
-        }
+        publish_cluster_snapshot(state, false, true).await?;
     } else {
         let cfg_ver = state.config.load().data.version;
+        state.applied_state.store(Arc::new(AppliedClusterState {
+            incarnation: state.primary_incarnation.clone(),
+            config_version: cfg_ver,
+            cert_version: cert_ver,
+        }));
         state.cluster.set_cert_version(cert_ver);
         let _ = state.cluster_events_tx.send((cfg_ver, cert_ver));
     }
@@ -454,14 +541,17 @@ pub struct ApiService {
     pub cluster_secret: Option<String>,
     pub allow_insecure_cluster_http: bool,
     pub trusted_proxies: Vec<IpAddr>,
+    pub worker_auth_max_staleness_secs: u64,
     pub primary_incarnation: String,
     pub primary_url: Option<String>,
     pub cert_version: Arc<AtomicU64>,
     pub ready: Arc<AtomicBool>,
     pub listener_restart_required: Arc<AtomicBool>,
+    pub listener_drift_reasons: Arc<std::sync::RwLock<Vec<String>>>,
     pub sync_status: Arc<SnapshotSyncStatus>,
     pub auth_slot: Arc<std::sync::RwLock<Option<Arc<AuthState>>>>,
     pub cluster_snapshot: Arc<ArcSwap<Option<Arc<ClusterSnapshot>>>>,
+    pub applied_state: Arc<ArcSwap<AppliedClusterState>>,
 }
 
 #[async_trait]
@@ -499,18 +589,41 @@ impl BackgroundService for ApiService {
             .map(|s| derive_telemetry_token(&self.cluster_id, s));
 
         // Reuse pre-populated AuthState (e.g. Worker fail-closed auth bootstrapped before
-        // listeners bound), or initialize from SQLite for Standalone/Primary.
+        // listeners bound), or initialize from SQLite for Standalone/Primary (failing
+        // closed / refusing startup on DB read errors rather than opening admin access).
         let existing_auth = self.auth_slot.read().ok().and_then(|g| g.clone());
         let auth = match existing_auth {
             Some(a) => a,
             None => {
                 let a = if self.cluster.role() == ClusterRole::Worker {
                     AuthState::new_worker(&self.cluster_id, cluster_secret.as_deref())
+                        .with_worker_auth_max_staleness(self.worker_auth_max_staleness_secs)
                 } else {
+                    let admin_hash = match store.get_admin_token_hash().await {
+                        Ok(v) => v,
+                        Err(e) => {
+                            error!("admin API: failed to load admin token hash from DB (refusing to fail open): {e}");
+                            return;
+                        }
+                    };
+                    let user_count = match store.count_users().await {
+                        Ok(n) => n,
+                        Err(e) => {
+                            error!("admin API: failed to count users in DB (refusing to fail open): {e}");
+                            return;
+                        }
+                    };
+                    let sso = match store.get_sso_config().await {
+                        Ok(v) => v,
+                        Err(e) => {
+                            error!("admin API: failed to load SSO config from DB (refusing to fail open): {e}");
+                            return;
+                        }
+                    };
                     AuthState::with_cluster_secret(
-                        store.get_admin_token_hash().await.ok().flatten(),
-                        store.count_users().await.unwrap_or(0) > 0,
-                        store.get_sso_config().await.ok().flatten(),
+                        admin_hash,
+                        user_count > 0,
+                        sso,
                         &self.cluster_id,
                         cluster_secret.as_deref(),
                     )
@@ -533,6 +646,14 @@ impl BackgroundService for ApiService {
             );
         } else {
             info!("admin API auth: open (no admin token and no users)");
+        }
+
+        if self.cluster.role() != ClusterRole::Worker {
+            self.applied_state.store(Arc::new(AppliedClusterState {
+                incarnation: self.primary_incarnation.clone(),
+                config_version: initial_cfg_ver,
+                cert_version: self.cert_version.load(Ordering::Acquire),
+            }));
         }
 
         let state = AppState {
@@ -559,10 +680,12 @@ impl BackgroundService for ApiService {
             cert_version: self.cert_version.clone(),
             cluster_events_tx: cluster_events_tx.clone(),
             cluster_snapshot: self.cluster_snapshot.clone(),
+            applied_state: self.applied_state.clone(),
             snapshot_build_lock: Arc::new(Mutex::new(())),
             snapshot_dirty: Arc::new(AtomicBool::new(false)),
             sync_status: self.sync_status.clone(),
             listener_restart_required: self.listener_restart_required.clone(),
+            listener_drift_reasons: self.listener_drift_reasons.clone(),
             ready: self.ready.clone(),
             shutdown_rx: shutdown.clone(),
         };
@@ -597,13 +720,8 @@ impl BackgroundService for ApiService {
                                 .as_ref()
                                 .is_some_and(|s| s.version >= cfg_ver)
                                 && !watch_state.snapshot_dirty.load(Ordering::Acquire);
-                            if !already_built
-                                && let Ok(snap) = refresh_cluster_snapshot(&watch_state).await
-                            {
-                                watch_state.cluster.set_config_version(snap.version);
-                                let _ = watch_state
-                                    .cluster_events_tx
-                                    .send((snap.version, snap.cert_version));
+                            if !already_built {
+                                let _ = publish_cluster_snapshot(&watch_state, true, false).await;
                             }
                         } else {
                             let cert_ver = watch_state.cert_version.load(Ordering::Acquire);
@@ -618,12 +736,7 @@ impl BackgroundService for ApiService {
                         let _ = acme_rx.borrow_and_update();
                         let cert_ver = watch_state.cert_version.fetch_add(1, Ordering::AcqRel) + 1;
                         if watch_state.cluster.role() == ClusterRole::Primary {
-                            if let Ok(snap) = refresh_cluster_snapshot(&watch_state).await {
-                                watch_state.cluster.set_cert_version(snap.cert_version);
-                                let _ = watch_state
-                                    .cluster_events_tx
-                                    .send((snap.version, snap.cert_version));
-                            }
+                            let _ = publish_cluster_snapshot(&watch_state, false, true).await;
                         } else {
                             let cfg_ver = watch_state.config.load().data.version;
                             watch_state.cluster.set_cert_version(cert_ver);
@@ -633,13 +746,8 @@ impl BackgroundService for ApiService {
                     _ = retry_tick.tick() => {
                         if watch_state.cluster.role() == ClusterRole::Primary
                             && watch_state.snapshot_dirty.load(Ordering::Acquire)
-                            && let Ok(snap) = refresh_cluster_snapshot(&watch_state).await
                         {
-                            watch_state.cluster.set_config_version(snap.version);
-                            watch_state.cluster.set_cert_version(snap.cert_version);
-                            let _ = watch_state
-                                .cluster_events_tx
-                                .send((snap.version, snap.cert_version));
+                            let _ = publish_cluster_snapshot(&watch_state, true, true).await;
                         }
                     }
                     _ = watch_shutdown.changed() => break,

@@ -13,7 +13,6 @@ use raahi_cluster::ClusterRole;
 use raahi_core::*;
 use serde::Deserialize;
 use serde_json::{Value, json};
-use std::sync::atomic::Ordering;
 use tokio_stream::wrappers::BroadcastStream;
 use tokio_stream::{Stream, StreamExt};
 
@@ -27,17 +26,11 @@ pub async fn healthz() -> &'static str {
     "ok"
 }
 
-/// Readiness probe: returns `200 OK` when initial authoritative state has been
-/// loaded, configured gossip is running, startup listeners match the replicated
-/// snapshot (R2-8), and snapshot sync is not repeatedly failing (R2-19).
+/// Readiness probe: returns `200 OK` using the exact same readiness evaluation
+/// as `/api/v1/cluster/status` (R2-8, R2-19, R3-7, R3-10, R3-13).
 pub async fn readyz(State(s): State<AppState>) -> impl IntoResponse {
-    let snapshot_ready = s.ready.load(Ordering::Acquire);
-    let gossip_healthy = s.cluster.is_healthy();
-    let listener_restart_required = s.listener_restart_required.load(Ordering::Acquire);
-    let consecutive_sync_failures = s.sync_status.consecutive_failures.load(Ordering::Acquire);
-    let sync_healthy = consecutive_sync_failures < 5;
-    let ok = snapshot_ready && gossip_healthy && !listener_restart_required && sync_healthy;
-    let status = if ok {
+    let r = crate::compute_readiness(&s);
+    let status = if r.ready {
         StatusCode::OK
     } else {
         StatusCode::SERVICE_UNAVAILABLE
@@ -45,11 +38,13 @@ pub async fn readyz(State(s): State<AppState>) -> impl IntoResponse {
     (
         status,
         Json(json!({
-            "ready": ok,
-            "snapshot_ready": snapshot_ready,
-            "gossip_healthy": gossip_healthy,
-            "listener_restart_required": listener_restart_required,
-            "consecutive_sync_failures": consecutive_sync_failures,
+            "ready": r.ready,
+            "snapshot_ready": r.snapshot_ready,
+            "gossip_healthy": r.gossip_healthy,
+            "listener_restart_required": r.listener_restart_required,
+            "listener_drift_reasons": r.listener_drift_reasons,
+            "consecutive_sync_failures": r.consecutive_sync_failures,
+            "auth_stale": r.auth_stale,
         })),
     )
 }
@@ -1751,10 +1746,14 @@ mod settings_tests {
             cert_version: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             cluster_events_tx,
             cluster_snapshot: Arc::new(arc_swap::ArcSwap::from_pointee(None)),
+            applied_state: Arc::new(arc_swap::ArcSwap::from_pointee(
+                crate::AppliedClusterState::default(),
+            )),
             snapshot_build_lock: Arc::new(tokio::sync::Mutex::new(())),
             snapshot_dirty: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             sync_status: Arc::new(raahi_cluster::SnapshotSyncStatus::default()),
             listener_restart_required: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            listener_drift_reasons: Arc::new(std::sync::RwLock::new(Vec::new())),
             ready: Arc::new(std::sync::atomic::AtomicBool::new(!is_worker)),
             shutdown_rx,
         };
@@ -2311,6 +2310,10 @@ mod settings_tests {
 
         // Apply Primary's authoritative auth snapshot (admin token enabled).
         let admin_token = "primary-admin-tok";
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
         state.auth.apply_cluster_auth(
             &ClusterAuthSnapshot {
                 admin_token_hash: Some(crate::sha256_hex(admin_token)),
@@ -2321,8 +2324,9 @@ mod settings_tests {
             },
             "inc-1",
             1,
+            now,
         );
-        state.ready.store(true, Ordering::Release);
+        state.ready.store(true, std::sync::atomic::Ordering::Release);
 
         let ready_ok = app
             .clone()

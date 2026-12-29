@@ -4,7 +4,7 @@ use std::fs::OpenOptions;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use async_trait::async_trait;
@@ -13,7 +13,6 @@ use chacha20poly1305::{ChaCha20Poly1305, Key, Nonce};
 use pingora::server::ShutdownWatch;
 use pingora::services::background::BackgroundService;
 use rand::RngCore;
-use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use thiserror::Error;
 use tokio::sync::{mpsc, watch};
@@ -42,6 +41,15 @@ const MAX_SSE_EVENT_BYTES: usize = 256 * 1024;
 
 const CACHE_MAGIC: &[u8; 4] = b"RHC1";
 const CACHE_NONCE_LEN: usize = 12;
+const CACHE_INNER_VERSION: u8 = 1;
+const CACHE_INNER_HEADER_LEN: usize = 1 + 8; // version (1) + saved_at_unix BE (8)
+const CACHE_TAG_LEN: usize = 16;
+/// Exact byte overhead of the compact binary AEAD cache envelope (R3-4):
+/// `4 (RHC1) + 12 (nonce) + 1 (ver) + 8 (saved_at_unix) + 16 (Poly1305 tag) = 41 bytes`.
+pub const CACHE_ENVELOPE_OVERHEAD: usize =
+    CACHE_MAGIC.len() + CACHE_NONCE_LEN + CACHE_INNER_HEADER_LEN + CACHE_TAG_LEN;
+/// Maximum allowed size of an on-disk authenticated cache file.
+pub const MAX_CACHE_FILE_BYTES: usize = MAX_SNAPSHOT_BYTES + CACHE_ENVELOPE_OVERHEAD;
 
 /// Shared observable sync status exposed in `/api/v1/cluster/status` and `/readyz`.
 #[derive(Debug, Default)]
@@ -87,6 +95,16 @@ pub struct AppliedSnapshot {
 pub trait SnapshotApplier: Send + Sync + 'static {
     fn apply_snapshot_json(&self, bytes: &[u8]) -> Result<AppliedSnapshot, String>;
 
+    /// Apply a verified cached snapshot from disk along with its authenticated
+    /// `saved_at_unix` timestamp so auth freshness reflects the cache's real age (R3-10).
+    fn apply_cached_snapshot_json(
+        &self,
+        bytes: &[u8],
+        _saved_at_unix: u64,
+    ) -> Result<AppliedSnapshot, String> {
+        self.apply_snapshot_json(bytes)
+    }
+
     /// Update Worker advertised revision metadata when Primary returns `304 Not Modified`
     /// with newer revision headers (R2-13) without rebuilding runtime or purging cache.
     fn apply_not_modified_versions(
@@ -96,6 +114,10 @@ pub trait SnapshotApplier: Send + Sync + 'static {
         _cert_version: u64,
     ) {
     }
+
+    /// Notify the applier that the Primary authoritatively confirmed snapshot freshness
+    /// (`200 OK` or `304 Not Modified`) at `confirmed_at_unix` (R3-10).
+    fn confirm_authoritative_sync(&self, _confirmed_at_unix: u64) {}
 }
 
 #[derive(Debug, Error)]
@@ -144,23 +166,26 @@ pub struct CacheAuthConfig {
     pub max_age: Duration,
 }
 
-#[derive(Serialize, Deserialize)]
-struct CacheEnvelopeInner {
-    saved_at_unix: u64,
-    snapshot_bytes: Vec<u8>,
-}
-
 fn cache_aad(cluster_id: &str, primary_url: &str) -> Vec<u8> {
-    format!("raahi-cache-v1:{cluster_id}:{}", primary_url.trim_end_matches('/')).into_bytes()
+    format!(
+        "raahi-cache-v1:{cluster_id}:{}",
+        primary_url.trim_end_matches('/')
+    )
+    .into_bytes()
 }
 
-/// Encrypt and authenticate `snapshot_bytes` for disk persistence (R2-5).
-pub fn seal_cache_envelope(cfg: &CacheAuthConfig, snapshot_bytes: &[u8]) -> Result<Vec<u8>, String> {
-    let inner = CacheEnvelopeInner {
-        saved_at_unix: now_unix_secs(),
-        snapshot_bytes: snapshot_bytes.to_vec(),
-    };
-    let plaintext = serde_json::to_vec(&inner).map_err(|e| format!("encode cache envelope: {e}"))?;
+/// Encrypt and authenticate `snapshot_bytes` using a compact binary plaintext
+/// envelope (`[ver=1][saved_at_unix: u64 BE][raw snapshot bytes]`, zero JSON
+/// byte-array expansion, R3-4) at `saved_at_unix`.
+pub fn seal_cache_envelope_at(
+    cfg: &CacheAuthConfig,
+    snapshot_bytes: &[u8],
+    saved_at_unix: u64,
+) -> Result<Vec<u8>, String> {
+    let mut plaintext = Vec::with_capacity(CACHE_INNER_HEADER_LEN + snapshot_bytes.len());
+    plaintext.push(CACHE_INNER_VERSION);
+    plaintext.extend_from_slice(&saved_at_unix.to_be_bytes());
+    plaintext.extend_from_slice(snapshot_bytes);
     let mut nonce = [0u8; CACHE_NONCE_LEN];
     rand::rng().fill_bytes(&mut nonce);
     let cipher = ChaCha20Poly1305::new(Key::from_slice(&cfg.cache_key));
@@ -181,10 +206,18 @@ pub fn seal_cache_envelope(cfg: &CacheAuthConfig, snapshot_bytes: &[u8]) -> Resu
     Ok(out)
 }
 
-/// Verify and decrypt a disk cache envelope, checking cluster/primary binding and age (R2-5).
-pub fn open_cache_envelope(cfg: &CacheAuthConfig, raw: &[u8]) -> Result<Vec<u8>, String> {
-    if raw.len() <= CACHE_MAGIC.len() + CACHE_NONCE_LEN || &raw[..CACHE_MAGIC.len()] != CACHE_MAGIC
-    {
+/// Encrypt and authenticate `snapshot_bytes` for disk persistence at the current time (R2-5, R3-4).
+pub fn seal_cache_envelope(cfg: &CacheAuthConfig, snapshot_bytes: &[u8]) -> Result<Vec<u8>, String> {
+    seal_cache_envelope_at(cfg, snapshot_bytes, now_unix_secs())
+}
+
+/// Verify and decrypt a disk cache envelope, checking cluster/primary binding and age,
+/// returning `(snapshot_bytes, saved_at_unix)` (R2-5, R3-4, R3-10).
+pub fn open_cache_envelope_with_timestamp(
+    cfg: &CacheAuthConfig,
+    raw: &[u8],
+) -> Result<(Vec<u8>, u64), String> {
+    if raw.len() < CACHE_ENVELOPE_OVERHEAD || &raw[..CACHE_MAGIC.len()] != CACHE_MAGIC {
         return Err("unauthenticated or malformed cache file (missing RHC1 envelope)".into());
     }
     let nonce = Nonce::from_slice(&raw[CACHE_MAGIC.len()..CACHE_MAGIC.len() + CACHE_NONCE_LEN]);
@@ -203,17 +236,33 @@ pub fn open_cache_envelope(cfg: &CacheAuthConfig, raw: &[u8]) -> Result<Vec<u8>,
             "cache envelope authentication failed (wrong cluster secret, cluster ID, or primary URL)"
                 .to_string()
         })?;
-    let inner: CacheEnvelopeInner =
-        serde_json::from_slice(&plaintext).map_err(|e| format!("corrupt cache payload: {e}"))?;
+    if plaintext.len() < CACHE_INNER_HEADER_LEN || plaintext[0] != CACHE_INNER_VERSION {
+        return Err("corrupt or unsupported cache envelope version".into());
+    }
+    let mut ts_bytes = [0u8; 8];
+    ts_bytes.copy_from_slice(&plaintext[1..CACHE_INNER_HEADER_LEN]);
+    let saved_at_unix = u64::from_be_bytes(ts_bytes);
     let now = now_unix_secs();
-    let age_secs = now.saturating_sub(inner.saved_at_unix);
+    let age_secs = now.saturating_sub(saved_at_unix);
     if age_secs > cfg.max_age.as_secs() {
         return Err(format!(
             "cached snapshot expired (age {age_secs}s exceeds max {}s)",
             cfg.max_age.as_secs()
         ));
     }
-    Ok(inner.snapshot_bytes)
+    Ok((plaintext[CACHE_INNER_HEADER_LEN..].to_vec(), saved_at_unix))
+}
+
+/// Verify and decrypt a disk cache envelope, returning the raw snapshot JSON bytes.
+pub fn open_cache_envelope(cfg: &CacheAuthConfig, raw: &[u8]) -> Result<Vec<u8>, String> {
+    open_cache_envelope_with_timestamp(cfg, raw).map(|(bytes, _)| bytes)
+}
+
+#[derive(Default)]
+struct CachePersistState {
+    last_snapshot_bytes: Option<Vec<u8>>,
+    last_written_unix: u64,
+    write_dirty: bool,
 }
 
 /// Background service that keeps a Worker node's config/certs synced with the Primary.
@@ -222,12 +271,14 @@ pub struct SnapshotSyncService {
     rpc_token: Option<String>,
     cache_path: Option<PathBuf>,
     cache_auth: Option<CacheAuthConfig>,
+    cache_refresh_interval: Option<Duration>,
     cluster: ClusterHandle,
     applier: Arc<dyn SnapshotApplier>,
     fallback_poll_interval: Duration,
     http: reqwest::Client,
     initial_state: Option<(AppliedSnapshot, Option<String>)>,
     status: Arc<SnapshotSyncStatus>,
+    persist: Mutex<CachePersistState>,
 }
 
 impl SnapshotSyncService {
@@ -248,17 +299,26 @@ impl SnapshotSyncService {
             rpc_token: rpc_token.filter(|s| !s.is_empty()),
             cache_path,
             cache_auth: None,
+            cache_refresh_interval: None,
             cluster,
             applier,
             fallback_poll_interval: DEFAULT_FALLBACK_POLL_INTERVAL,
             http,
             initial_state: None,
             status: Arc::new(SnapshotSyncStatus::default()),
+            persist: Mutex::new(CachePersistState::default()),
         }
     }
 
     pub fn with_cache_auth(mut self, auth: CacheAuthConfig) -> Self {
         self.cache_auth = Some(auth);
+        self
+    }
+
+    /// Override how often unchanged `304` confirmations refresh the authenticated
+    /// on-disk cache timestamp (defaults to `clamp(max_age / 4, 60s, 3600s)`, R3-6).
+    pub fn with_cache_refresh_interval(mut self, interval: Duration) -> Self {
+        self.cache_refresh_interval = Some(interval);
         self
     }
 
@@ -273,6 +333,30 @@ impl SnapshotSyncService {
         self
     }
 
+    /// Seed the in-memory last-snapshot buffer (e.g. from startup bootstrap) so
+    /// subsequent `304` confirmations can refresh or retry disk persistence (R3-6).
+    pub fn with_initial_snapshot_bytes(
+        self,
+        bytes: Vec<u8>,
+        written_unix: u64,
+        write_dirty: bool,
+    ) -> Self {
+        if let Ok(mut p) = self.persist.lock() {
+            p.last_snapshot_bytes = Some(bytes);
+            p.last_written_unix = written_unix;
+            p.write_dirty = write_dirty;
+        }
+        self
+    }
+
+    /// Export current persistence state for handoff from bootstrap to background sync.
+    pub fn snapshot_persist_state(&self) -> Option<(Vec<u8>, u64, bool)> {
+        let p = self.persist.lock().ok()?;
+        p.last_snapshot_bytes
+            .clone()
+            .map(|b| (b, p.last_written_unix, p.write_dirty))
+    }
+
     pub fn with_status(mut self, status: Arc<SnapshotSyncStatus>) -> Self {
         self.status = status;
         self
@@ -281,6 +365,71 @@ impl SnapshotSyncService {
     pub fn with_fallback_poll_interval(mut self, interval: Duration) -> Self {
         self.fallback_poll_interval = interval;
         self
+    }
+
+    fn effective_cache_refresh_secs(&self) -> u64 {
+        if let Some(d) = self.cache_refresh_interval {
+            return d.as_secs();
+        }
+        match &self.cache_auth {
+            Some(cfg) => (cfg.max_age.as_secs() / 4).clamp(60, 3600),
+            None => 3600,
+        }
+    }
+
+    fn persist_cache_bytes(&self, bytes: &[u8]) {
+        let Some(path) = self.cache_path.as_deref() else {
+            return;
+        };
+        let now = now_unix_secs();
+        let to_write = match &self.cache_auth {
+            Some(cfg) => seal_cache_envelope_at(cfg, bytes, now),
+            None => Ok(bytes.to_vec()),
+        };
+        let ok = match to_write {
+            Ok(encoded) => match write_atomic(path, &encoded) {
+                Ok(()) => true,
+                Err(err) => {
+                    warn!(path = %path.display(), error = %err, "failed to write snapshot cache file");
+                    false
+                }
+            },
+            Err(err) => {
+                warn!(path = %path.display(), error = %err, "failed to seal snapshot cache envelope");
+                false
+            }
+        };
+        if let Ok(mut p) = self.persist.lock() {
+            p.last_snapshot_bytes = Some(bytes.to_vec());
+            if ok {
+                p.last_written_unix = now;
+                p.write_dirty = false;
+            } else {
+                p.write_dirty = true;
+            }
+        }
+    }
+
+    fn maybe_refresh_cache_on_304(&self) {
+        if self.cache_path.is_none() {
+            return;
+        }
+        let now = now_unix_secs();
+        let refresh_secs = self.effective_cache_refresh_secs();
+        let maybe_bytes = {
+            let Ok(p) = self.persist.lock() else {
+                return;
+            };
+            let due = p.write_dirty || now.saturating_sub(p.last_written_unix) >= refresh_secs;
+            if due {
+                p.last_snapshot_bytes.clone()
+            } else {
+                None
+            }
+        };
+        if let Some(bytes) = maybe_bytes {
+            self.persist_cache_bytes(&bytes);
+        }
     }
 
     /// Loads, verifies (AEAD envelope + cluster/primary binding + max age when configured),
@@ -293,26 +442,33 @@ impl SnapshotSyncService {
             return Ok(None);
         }
         let meta = std::fs::metadata(path)?;
-        if meta.len() as usize > MAX_SNAPSHOT_BYTES + 1024 {
-            return Err(SnapshotSyncError::Oversized(MAX_SNAPSHOT_BYTES));
+        if meta.len() as usize > MAX_CACHE_FILE_BYTES {
+            return Err(SnapshotSyncError::Oversized(MAX_CACHE_FILE_BYTES));
         }
         let raw = std::fs::read(path)?;
-        let json_bytes = match &self.cache_auth {
-            Some(cfg) => open_cache_envelope(cfg, &raw).map_err(SnapshotSyncError::InvalidCache)?,
-            None => raw,
+        let (json_bytes, saved_at_unix) = match &self.cache_auth {
+            Some(cfg) => open_cache_envelope_with_timestamp(cfg, &raw)
+                .map_err(SnapshotSyncError::InvalidCache)?,
+            None => (raw, now_unix_secs()),
         };
         if json_bytes.len() > MAX_SNAPSHOT_BYTES {
             return Err(SnapshotSyncError::Oversized(MAX_SNAPSHOT_BYTES));
         }
         let applied = self
             .applier
-            .apply_snapshot_json(&json_bytes)
+            .apply_cached_snapshot_json(&json_bytes, saved_at_unix)
             .map_err(SnapshotSyncError::Apply)?;
+        if let Ok(mut p) = self.persist.lock() {
+            p.last_snapshot_bytes = Some(json_bytes.clone());
+            p.last_written_unix = saved_at_unix;
+            p.write_dirty = false;
+        }
         self.status.record_success(json_bytes.len());
         info!(
             path = %path.display(),
             config_version = applied.config_version,
             cert_version = applied.cert_version,
+            saved_at_unix,
             "loaded verified cached cluster snapshot"
         );
         Ok(Some(applied))
@@ -320,7 +476,21 @@ impl SnapshotSyncService {
 
     /// Pulls a snapshot from Primary (sending `If-None-Match` when `etag` is known),
     /// applies it if modified, and atomically persists an authenticated cache envelope.
+    /// Every error path (including mid-body stream failures) is recorded in `self.status`.
     pub async fn pull_if_modified(
+        &self,
+        etag: Option<&str>,
+    ) -> Result<PullOutcome, SnapshotSyncError> {
+        match self.pull_if_modified_inner(etag).await {
+            Ok(outcome) => Ok(outcome),
+            Err(err) => {
+                self.status.record_failure(&err.to_string());
+                Err(err)
+            }
+        }
+    }
+
+    async fn pull_if_modified_inner(
         &self,
         etag: Option<&str>,
     ) -> Result<PullOutcome, SnapshotSyncError> {
@@ -332,14 +502,9 @@ impl SnapshotSyncService {
         if let Some(tag) = etag {
             req = req.header(reqwest::header::IF_NONE_MATCH, tag);
         }
-        let mut resp = match req.send().await {
-            Ok(r) => r,
-            Err(err) => {
-                self.status.record_failure(&err.to_string());
-                return Err(SnapshotSyncError::Http(err));
-            }
-        };
+        let mut resp = req.send().await?;
         if resp.status() == reqwest::StatusCode::NOT_MODIFIED {
+            let now = now_unix_secs();
             let incarnation = resp
                 .headers()
                 .get(HEADER_INCARNATION)
@@ -362,7 +527,9 @@ impl SnapshotSyncService {
                     cert_v,
                 );
             }
+            self.applier.confirm_authoritative_sync(now);
             self.status.record_success(0);
+            self.maybe_refresh_cache_on_304();
             debug!("cluster snapshot unchanged (304 Not Modified)");
             return Ok(PullOutcome::NotModified {
                 incarnation,
@@ -371,16 +538,12 @@ impl SnapshotSyncService {
             });
         }
         if !resp.status().is_success() {
-            let err = SnapshotSyncError::Status(resp.status());
-            self.status.record_failure(&err.to_string());
-            return Err(err);
+            return Err(SnapshotSyncError::Status(resp.status()));
         }
         if let Some(len) = resp.content_length()
             && len as usize > MAX_SNAPSHOT_BYTES
         {
-            let err = SnapshotSyncError::Oversized(MAX_SNAPSHOT_BYTES);
-            self.status.record_failure(&err.to_string());
-            return Err(err);
+            return Err(SnapshotSyncError::Oversized(MAX_SNAPSHOT_BYTES));
         }
         let new_etag = resp
             .headers()
@@ -391,40 +554,29 @@ impl SnapshotSyncService {
         let mut bytes = Vec::new();
         while let Some(chunk) = resp.chunk().await? {
             if bytes.len().saturating_add(chunk.len()) > MAX_SNAPSHOT_BYTES {
-                let err = SnapshotSyncError::Oversized(MAX_SNAPSHOT_BYTES);
-                self.status.record_failure(&err.to_string());
-                return Err(err);
+                return Err(SnapshotSyncError::Oversized(MAX_SNAPSHOT_BYTES));
             }
             bytes.extend_from_slice(&chunk);
         }
 
-        let applied = match self.applier.apply_snapshot_json(&bytes) {
-            Ok(v) => v,
-            Err(e) => {
-                self.status.record_failure(&e);
-                return Err(SnapshotSyncError::Apply(e));
-            }
-        };
-
+        let applied = self
+            .applier
+            .apply_snapshot_json(&bytes)
+            .map_err(SnapshotSyncError::Apply)?;
+        let now = now_unix_secs();
+        self.applier.confirm_authoritative_sync(now);
         self.status.record_success(bytes.len());
 
-        if applied.changed
-            && let Some(path) = self.cache_path.as_deref()
-        {
-            let to_write = match &self.cache_auth {
-                Some(cfg) => seal_cache_envelope(cfg, &bytes),
-                None => Ok(bytes),
-            };
-            match to_write {
-                Ok(encoded) => {
-                    if let Err(err) = write_atomic(path, &encoded) {
-                        warn!(path = %path.display(), error = %err, "failed to write snapshot cache file");
-                    }
-                }
-                Err(err) => {
-                    warn!(path = %path.display(), error = %err, "failed to seal snapshot cache envelope");
-                }
-            }
+        let should_persist = applied.changed
+            || self
+                .persist
+                .lock()
+                .ok()
+                .is_some_and(|p| p.write_dirty || p.last_snapshot_bytes.is_none());
+        if should_persist {
+            self.persist_cache_bytes(&bytes);
+        } else if let Ok(mut p) = self.persist.lock() {
+            p.last_snapshot_bytes = Some(bytes);
         }
 
         debug!(
@@ -890,29 +1042,30 @@ mod tests {
         // Expired cache rejected.
         let mut zero_age = cfg_a.clone();
         zero_age.max_age = Duration::from_secs(0);
-        // Backdate saved_at_unix by sealing manually with old timestamp.
-        let old_inner = serde_json::to_vec(&CacheEnvelopeInner {
-            saved_at_unix: now_unix_secs().saturating_sub(100),
-            snapshot_bytes: b"{}".to_vec(),
-        })
-        .unwrap();
-        let cipher = ChaCha20Poly1305::new(Key::from_slice(&cfg_a.cache_key));
-        let nonce = [0x33u8; CACHE_NONCE_LEN];
-        let aad = cache_aad(&cfg_a.cluster_id, &cfg_a.primary_url);
-        let ct = cipher
-            .encrypt(
-                Nonce::from_slice(&nonce),
-                Payload {
-                    msg: &old_inner,
-                    aad: &aad,
-                },
-            )
-            .unwrap();
-        let mut old_raw = Vec::new();
-        old_raw.extend_from_slice(CACHE_MAGIC);
-        old_raw.extend_from_slice(&nonce);
-        old_raw.extend_from_slice(&ct);
+        let old_raw =
+            seal_cache_envelope_at(&cfg_a, b"{}", now_unix_secs().saturating_sub(100)).unwrap();
         assert!(open_cache_envelope(&zero_age, &old_raw).is_err());
+    }
+
+    #[test]
+    fn compact_binary_cache_envelope_roundtrips_at_12mb_and_max_32mb() {
+        // R3-4: Every supported snapshot up to MAX_SNAPSHOT_BYTES must produce a cache
+        // file <= MAX_CACHE_FILE_BYTES that round-trips cleanly.
+        let cfg = CacheAuthConfig {
+            cluster_id: "prod".into(),
+            primary_url: "https://primary:9080".into(),
+            cache_key: [0x44; 32],
+            max_age: Duration::from_secs(3600),
+        };
+        for size in [12 * 1024 * 1024usize, MAX_SNAPSHOT_BYTES] {
+            let payload = vec![b'x'; size];
+            let sealed = seal_cache_envelope(&cfg, &payload).unwrap();
+            assert_eq!(sealed.len(), size + CACHE_ENVELOPE_OVERHEAD);
+            assert!(sealed.len() <= MAX_CACHE_FILE_BYTES);
+            let (opened, ts) = open_cache_envelope_with_timestamp(&cfg, &sealed).unwrap();
+            assert_eq!(opened.len(), size);
+            assert!(ts > 0);
+        }
     }
 
     #[test]

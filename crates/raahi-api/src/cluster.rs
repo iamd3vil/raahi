@@ -125,10 +125,41 @@ pub async fn worker_read_only_guard(
 
 /// `GET /internal/cluster/snapshot`: coherent config + TLS cert + auth snapshot for Workers.
 /// Supports `If-None-Match` / `ETag` returning `304 Not Modified` with live version headers (R2-13).
+/// Refuses to serve stale snapshots or `304` freshness confirmations while `snapshot_dirty`
+/// is set and rebuilding fails (R3-3).
 pub async fn snapshot(State(s): State<AppState>, headers: HeaderMap) -> ApiResult<Response> {
-    let snap = match s.cluster_snapshot.load_full().as_ref().clone() {
-        Some(cached) => cached,
-        None => crate::refresh_cluster_snapshot(&s).await?,
+    let snap = if s.snapshot_dirty.load(Ordering::Acquire) {
+        match crate::refresh_cluster_snapshot(&s).await {
+            Ok(fresh) => fresh,
+            Err(err) => {
+                tracing::warn!("refusing stale snapshot while primary snapshot is dirty: {err:?}");
+                return Ok((
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    [(CACHE_CONTROL, "no-store")],
+                    Json(json!({
+                        "error": "authoritative cluster snapshot is dirty and could not be published"
+                    })),
+                )
+                    .into_response());
+            }
+        }
+    } else {
+        match s.cluster_snapshot.load_full().as_ref().clone() {
+            Some(cached) => cached,
+            None => match crate::refresh_cluster_snapshot(&s).await {
+                Ok(fresh) => fresh,
+                Err(_) => {
+                    return Ok((
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        [(CACHE_CONTROL, "no-store")],
+                        Json(json!({
+                            "error": "authoritative cluster snapshot is unavailable"
+                        })),
+                    )
+                        .into_response());
+                }
+            },
+        }
     };
     let etag = snap.etag();
     let version_headers = [
@@ -223,11 +254,21 @@ pub struct SsoResolveBody {
     #[serde(default)]
     name: String,
     role: Role,
+    #[serde(default)]
+    issuer: String,
+    #[serde(default)]
+    client_id: String,
+    #[serde(default)]
+    policy_digest: String,
 }
 
 /// `POST /internal/cluster/sso/resolve`: Primary-only endpoint allowing a Worker
 /// handling an OIDC callback to resolve/auto-provision a user in Primary's SQLite
 /// AND mint an authoritative durable session.
+///
+/// Always validates that SSO is currently enabled on Primary AND that the Worker's
+/// verified `(issuer, client_id, policy_digest)` matches Primary's active SSO config
+/// before resolving even existing accounts (R3-5).
 pub async fn sso_resolve(
     State(s): State<AppState>,
     Json(body): Json<SsoResolveBody>,
@@ -236,18 +277,27 @@ pub async fn sso_resolve(
     if email.is_empty() {
         return Err(ApiError::BadRequest("email is required".into()));
     }
+    let Some(active_cfg) = s.auth.sso.load().as_ref().clone() else {
+        return Err(ApiError::Forbidden("SSO is disabled on primary".into()));
+    };
+    let expected_digest = crate::sso::sso_policy_digest(&active_cfg);
+    if body.issuer != active_cfg.issuer
+        || body.client_id != active_cfg.client_id
+        || !crate::digest_eq(&body.policy_digest, &expected_digest)
+    {
+        return Err(ApiError::Forbidden(
+            "SSO configuration has changed or been disabled; restart sign-in".into(),
+        ));
+    }
     let user = if let Some(existing) = s.store.get_user_by_email(email).await? {
         existing
     } else {
-        let Some(cfg) = s.auth.sso.load().as_ref().clone() else {
-            return Err(ApiError::BadRequest("SSO is not configured".into()));
-        };
-        let Some(allowed_role) = cfg.auto_provision_role else {
+        let Some(allowed_role) = active_cfg.auto_provision_role else {
             return Err(ApiError::BadRequest(
                 "SSO auto-provisioning is disabled".into(),
             ));
         };
-        if !cfg.domain_allowed(email) {
+        if !active_cfg.domain_allowed(email) {
             return Err(ApiError::BadRequest(format!(
                 "{email} is not in an allowed domain"
             )));
@@ -324,23 +374,48 @@ pub async fn auth_logout(
 }
 
 /// `GET /api/v1/cluster/status`: public admin status endpoint for the cluster.
+/// Uses the exact same readiness and applied-revision source of truth as `/readyz` (R3-13).
 pub async fn status(State(s): State<AppState>) -> Json<Value> {
     let peers = s.cluster.peers().await;
     let last_error = s.sync_status.last_error.read().ok().and_then(|g| g.clone());
+    let readiness = crate::compute_readiness(&s);
+    let applied = s.applied_state.load();
+    let incarnation = if !applied.incarnation.is_empty() {
+        applied.incarnation.clone()
+    } else {
+        s.primary_incarnation.clone()
+    };
+    let runtime = s.config.load();
+    let config_version = if applied.config_version > 0 || s.cluster.role() == ClusterRole::Worker {
+        applied.config_version
+    } else {
+        runtime.data.version
+    };
+    let cert_version = if applied.cert_version > 0 || s.cluster.role() == ClusterRole::Worker {
+        applied.cert_version
+    } else {
+        s.cert_version.load(Ordering::Acquire)
+    };
     Json(json!({
         "node_id": s.cluster.node_id(),
         "role": s.cluster.role(),
         "enabled": s.cluster.is_enabled(),
-        "gossip_healthy": s.cluster.is_healthy(),
-        "ready": s.ready.load(Ordering::Acquire),
-        "listener_restart_required": s.listener_restart_required.load(Ordering::Acquire),
+        "gossip_healthy": readiness.gossip_healthy,
+        "gossip_dropped_oversized_packets": s.cluster.dropped_oversized_packets(),
+        "ready": readiness.ready,
+        "snapshot_ready": readiness.snapshot_ready,
+        "auth_stale": readiness.auth_stale,
+        "auth_confirmed_unix": s.auth.auth_confirmed_unix(),
+        "listener_restart_required": readiness.listener_restart_required,
+        "listener_drift_reasons": readiness.listener_drift_reasons,
         "snapshot_dirty": s.snapshot_dirty.load(Ordering::Acquire),
-        "incarnation": s.primary_incarnation,
+        "incarnation": incarnation,
         "primary_url": s.primary_url,
-        "config_version": s.config.load().data.version,
-        "cert_version": s.cert_version.load(Ordering::Acquire),
+        "config_version": config_version,
+        "cert_version": cert_version,
+        "runtime_generation": runtime.generation,
         "snapshot_sync": {
-            "consecutive_failures": s.sync_status.consecutive_failures.load(Ordering::Acquire),
+            "consecutive_failures": readiness.consecutive_sync_failures,
             "last_sync_unix": s.sync_status.last_sync_unix.load(Ordering::Acquire),
             "last_snapshot_bytes": s.sync_status.last_snapshot_bytes.load(Ordering::Acquire),
             "last_error": last_error,
