@@ -84,9 +84,9 @@ impl ConfigPublisher {
 
     pub async fn publish(&self) -> Result<(), DiscoveryError> {
         let _guard = self.lock.lock().await;
-        let snapshot = self.store.build_snapshot().await?;
+        let (snapshot, db_cfg_ver) = self.store.build_snapshot_with_db_version().await?;
         let version = snapshot.version;
-        self.config.store(snapshot);
+        self.config.store_with_db_version(snapshot, db_cfg_ver);
         self.version_tx.send_replace(version);
         Ok(())
     }

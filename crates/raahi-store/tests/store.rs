@@ -1395,3 +1395,117 @@ async fn superseded_acme_issuance_and_failure_cannot_overwrite_declarative_repla
         "R8-2: obsolete ACME failure status for old domain must be discarded"
     );
 }
+
+#[tokio::test]
+async fn backup_imported_acme_certificates_claim_and_renew_despite_json_key_reordering() {
+    // R9-1: Exporting and importing ACME certificates through `serde_json::Value`
+    // persists sorted JSON keys (`{"challenge":...,"directory_url":...}`) instead of
+    // typed struct field order (`{"directory_url":...,"challenge":...}`). Checked ACME
+    // claim acquisition must compare semantically and still guard against stale writes.
+    let src_store = Store::connect(&tmp_db()).await.unwrap();
+    let cfg_with_email = AcmeConfig {
+        directory_url: "staging".into(),
+        challenge: AcmeChallenge::TlsAlpn01,
+        email: Some("ops@example.com".into()),
+    };
+    let cfg_no_email = AcmeConfig {
+        directory_url: "staging".into(),
+        challenge: AcmeChallenge::Dns01,
+        email: None,
+    };
+    src_store
+        .create_certificate(&CertificateSpec {
+            name: "imported-with-email".into(),
+            sni: vec!["email.example.com".into()],
+            cert_pem: String::new(),
+            key_pem: String::new(),
+            acme_config: Some(cfg_with_email.clone()),
+        })
+        .await
+        .unwrap();
+    src_store
+        .create_certificate(&CertificateSpec {
+            name: "imported-no-email".into(),
+            sni: vec!["noemail.example.com".into()],
+            cert_pem: String::new(),
+            key_pem: String::new(),
+            acme_config: Some(cfg_no_email.clone()),
+        })
+        .await
+        .unwrap();
+
+    // Build an ImportDoc using serde_json::Value (reordering keys alphabetically & redacting key_pem).
+    let exported_certs: Vec<serde_json::Value> = src_store
+        .list_certificates()
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|c| {
+            serde_json::json!({
+                "name": c.name,
+                "sni": c.sni,
+                "cert_pem": c.cert_pem,
+                "key_pem": "",
+                "acme_config": serde_json::to_value(&c.acme_config).unwrap(),
+            })
+        })
+        .collect();
+    let backup_doc = ImportDoc {
+        raahi_export_version: 1,
+        services: vec![],
+        discovery_sources: vec![],
+        routes: vec![],
+        stream_routes: vec![],
+        plugins: vec![],
+        consumers: vec![],
+        certificates: exported_certs,
+        wasm_modules: vec![],
+        settings: None,
+        acme: None,
+    };
+
+    let restored = Store::connect(&tmp_db()).await.unwrap();
+    let report = restored.import(&backup_doc).await.unwrap();
+    assert_eq!(report.certificates, 2);
+
+    // Reload typed certificates from the restored store and acquire checked claims on both!
+    let mut issuing = AcmeStatus::pending();
+    issuing.state = AcmeState::Issuing;
+    issuing.last_attempt = Some(chrono::Utc::now());
+    let mut issued = issuing.clone();
+    issued.state = AcmeState::Issued;
+
+    for cert in restored.list_certificates().await.unwrap() {
+        let acme_cfg = cert.acme_config.as_ref().expect("imported acme_config");
+        let claim = restored
+            .try_claim_acme_certificate_checked(
+                cert.id,
+                &cert.sni,
+                acme_cfg,
+                &issuing,
+                chrono::Utc::now() - chrono::Duration::hours(1),
+            )
+            .await
+            .unwrap()
+            .expect("R9-1: checked claim must succeed for backup-imported ACME certificate");
+
+        assert!(
+            restored
+                .update_acme_certificate_if_claimed(&claim, "NEW-CERT", "NEW-KEY", &issued)
+                .await
+                .unwrap(),
+            "R9-1: committing issued PEM with claim captured from imported cert must succeed"
+        );
+        // Re-using the same consumed claim must fail (R8-2 concurrency guarantee preserved!).
+        assert!(
+            !restored
+                .update_acme_certificate_if_claimed(&claim, "STALE-CERT", "STALE-KEY", &issued)
+                .await
+                .unwrap(),
+            "R8-2/R9-1: superseded claim must still be rejected"
+        );
+        let live = restored.get_certificate(cert.id).await.unwrap().unwrap();
+        assert_eq!(live.cert_pem, "NEW-CERT");
+        assert_eq!(live.key_pem, "NEW-KEY");
+    }
+}

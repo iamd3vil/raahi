@@ -98,12 +98,11 @@ pub(crate) fn compute_readiness(s: &AppState) -> ReadinessReport {
     }
 }
 
-/// Tracks committed SQLite `config_version` and `cert_version` watermarks applied to
-/// Primary's live proxy/TLS state and published into `cluster_snapshot` so interrupted
-/// configuration or certificate mutations always recover automatically (R7-2, R7-3).
+/// Tracks committed SQLite `config_version` and `cert_version` watermarks published
+/// into `cluster_snapshot` so interrupted configuration or certificate mutations
+/// always recover automatically (R7-2, R7-3).
 #[derive(Default)]
 pub struct CommittedSyncState {
-    pub applied_db_cfg_version: AtomicU64,
     pub published_db_cfg_version: AtomicU64,
     pub published_db_cert_version: AtomicU64,
 }
@@ -201,16 +200,12 @@ pub async fn reconcile_committed_state(state: &AppState) -> ApiResult<()> {
         return Ok(());
     }
     let (db_cfg, db_cert, db_auth) = state.store.committed_versions().await?;
-    if db_cfg > state.committed_sync.applied_db_cfg_version.load(Ordering::Acquire) {
+    if db_cfg > state.config.applied_db_cfg_version() {
         state
             .publisher
             .publish()
             .await
             .map_err(|e| ApiError::Internal(e.to_string()))?;
-        state
-            .committed_sync
-            .applied_db_cfg_version
-            .fetch_max(db_cfg, Ordering::AcqRel);
     }
     if db_cert > state.cert_handle.applied_version() {
         let (ver, certs, active_id) = state.store.read_certificates_snapshot().await?;
@@ -421,16 +416,11 @@ pub async fn notify_auth_changed(state: &AppState) -> ApiResult<u64> {
 
 /// Rebuild the config snapshot from the store and atomically swap it into the proxy.
 pub async fn reload(state: &AppState) -> ApiResult<()> {
-    let (db_cfg_before, _, _) = state.store.committed_versions().await?;
     state
         .publisher
         .publish()
         .await
         .map_err(|error| ApiError::Internal(error.to_string()))?;
-    state
-        .committed_sync
-        .applied_db_cfg_version
-        .fetch_max(db_cfg_before, Ordering::AcqRel);
     if state.cluster.role() == ClusterRole::Primary {
         publish_cluster_snapshot(state, true, false).await?;
     } else {

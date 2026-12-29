@@ -676,9 +676,11 @@ impl Store {
     }
 
     /// Atomically claim an ACME-managed certificate for issuance ONLY if its persisted
-    /// `(sni, acme_config)` still match the candidate certificate and no active non-stale
-    /// issuance is already running. Returns an [`AcmeClaim`] used to guard the subsequent
-    /// commit or failure-status update against concurrent declarative replacements (R8-2).
+    /// `(sni, acme_config)` semantically match the candidate certificate and no active
+    /// non-stale issuance is already running. Runs inside `BEGIN IMMEDIATE` and captures
+    /// the exact raw persisted JSON strings so backup-imported certificates (whose JSON
+    /// object key order may differ from typed struct serialization) still renew cleanly
+    /// while preserving full R8-2 concurrency protection (R8-2, R9-1).
     pub async fn try_claim_acme_certificate_checked(
         &self,
         id: Id,
@@ -687,36 +689,73 @@ impl Store {
         status: &AcmeStatus,
         stale_before: chrono::DateTime<Utc>,
     ) -> Result<Option<AcmeClaim>, StoreError> {
-        let sni_json = serde_json::to_string(expected_sni)
-            .map_err(|e| StoreError::Invalid(format!("serialize SNI: {e}")))?;
-        let acme_config_json = serde_json::to_string(expected_acme_config)
-            .map_err(|e| StoreError::Invalid(format!("serialize ACME config: {e}")))?;
         let claimed_status_json = serde_json::to_string(status)
             .map_err(|e| StoreError::Invalid(format!("serialize ACME status: {e}")))?;
-        let result = sqlx::query(
-            "UPDATE certificates SET acme_status=? WHERE id=? \
-             AND acme_config IS NOT NULL AND acme_config=? AND sni=? AND (\
-             json_extract(acme_status, '$.state') IS NULL OR \
-             json_extract(acme_status, '$.state') != 'issuing' OR \
-             json_extract(acme_status, '$.last_attempt') < ?)",
-        )
-        .bind(&claimed_status_json)
-        .bind(id)
-        .bind(&acme_config_json)
-        .bind(&sni_json)
-        .bind(stale_before.to_rfc3339())
-        .execute(&self.pool)
-        .await?;
-        if result.rows_affected() == 1 {
-            Ok(Some(AcmeClaim {
-                id,
-                sni_json,
-                acme_config_json,
-                claimed_status_json,
-            }))
-        } else {
-            Ok(None)
+
+        let mut tx = self.begin_write().await?;
+        let row = sqlx::query("SELECT sni, acme_config, acme_status FROM certificates WHERE id=?")
+            .bind(id)
+            .fetch_optional(&mut *tx)
+            .await?;
+        let Some(row) = row else {
+            tx.rollback().await?;
+            return Ok(None);
+        };
+        let raw_sni: String = row.get("sni");
+        let Some(raw_acme_config) = row.get::<Option<String>, _>("acme_config") else {
+            tx.rollback().await?;
+            return Ok(None);
+        };
+        let parsed_sni: Vec<String> = match serde_json::from_str(&raw_sni) {
+            Ok(v) => v,
+            Err(_) => {
+                tx.rollback().await?;
+                return Ok(None);
+            }
+        };
+        let parsed_acme_cfg: AcmeConfig = match serde_json::from_str(&raw_acme_config) {
+            Ok(v) => v,
+            Err(_) => {
+                tx.rollback().await?;
+                return Ok(None);
+            }
+        };
+        if parsed_sni != expected_sni
+            || parsed_acme_cfg.directory_url != expected_acme_config.directory_url
+            || parsed_acme_cfg.challenge != expected_acme_config.challenge
+            || parsed_acme_cfg.email != expected_acme_config.email
+        {
+            tx.rollback().await?;
+            return Ok(None);
         }
+
+        if let Some(raw_status) = row.get::<Option<String>, _>("acme_status")
+            && let Ok(parsed_status) = serde_json::from_str::<AcmeStatus>(&raw_status)
+            && parsed_status.state == AcmeState::Issuing
+            && parsed_status
+                .last_attempt
+                .is_none_or(|ts| ts >= stale_before)
+        {
+            tx.rollback().await?;
+            return Ok(None);
+        }
+
+        let res = sqlx::query("UPDATE certificates SET acme_status=? WHERE id=?")
+            .bind(&claimed_status_json)
+            .bind(id)
+            .execute(&mut *tx)
+            .await?;
+        if res.rows_affected() != 1 {
+            tx.rollback().await?;
+            return Ok(None);
+        }
+        tx.commit().await?;
+        Ok(Some(AcmeClaim {
+            id,
+            sni_json: raw_sni,
+            acme_config_json: raw_acme_config,
+            claimed_status_json,
+        }))
     }
 
     /// Conditionally persist newly issued ACME certificate PEM + status ONLY if the

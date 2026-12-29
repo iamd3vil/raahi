@@ -581,6 +581,16 @@ impl Store {
     /// Build a fresh immutable [`ProxyConfig`] snapshot from the current DB state.
     /// Each call stamps a new monotonic version.
     pub async fn build_snapshot(&self) -> Result<ProxyConfig, StoreError> {
+        self.build_snapshot_with_db_version()
+            .await
+            .map(|(cfg, _)| cfg)
+    }
+
+    /// Build a fresh immutable [`ProxyConfig`] snapshot inside a single SQLite read
+    /// transaction and return it together with the committed `settings.config_version`
+    /// read in that exact same transaction (R9-2).
+    pub async fn build_snapshot_with_db_version(&self) -> Result<(ProxyConfig, u64), StoreError> {
+        use sqlx::Row;
         let mut tx = self.pool.begin().await?;
         let rows = sqlx::query("SELECT * FROM services ORDER BY id")
             .fetch_all(&mut *tx)
@@ -614,6 +624,7 @@ impl Store {
             .fetch_one(&mut *tx)
             .await?;
         let settings = crate::rows::map_settings(&settings_row);
+        let db_config_version = settings_row.get::<i64, _>("config_version").max(0) as u64;
         let rows = sqlx::query("SELECT * FROM wasm_modules ORDER BY id")
             .fetch_all(&mut *tx)
             .await?;
@@ -692,7 +703,7 @@ impl Store {
             settings,
         };
         cfg.compile_path_regexes();
-        Ok(cfg)
+        Ok((cfg, db_config_version))
     }
 
     /// Return the current committed `(config_version, cert_version, auth_version)` from

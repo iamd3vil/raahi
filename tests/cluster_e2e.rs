@@ -3963,7 +3963,7 @@ async fn test_r8_observation_selectivity_and_cold_expired_worker_login_guard() {
             .update_target(
                 target.id,
                 &raahi_core::TargetSpec {
-                    host: target.host,
+                    host: target.host.clone(),
                     port: target.port,
                     weight: 250,
                     priority: target.priority,
@@ -3977,6 +3977,31 @@ async fn test_r8_observation_selectivity_and_cold_expired_worker_login_guard() {
         assert!(config.load().generation > runtime_gen_before);
         let snap_changed = state.cluster_snapshot.load_full().as_ref().clone().unwrap();
         assert_ne!(snap_changed.config_hash, snap_before.config_hash);
+
+        // R9-2: When discovery's shared ConfigPublisher directly publishes a real routing
+        // change, `config.applied_db_cfg_version()` advances atomically so the next
+        // `reconcile_committed_state` tick does NOT rebuild runtime or purge cache a second time!
+        store
+            .update_target(
+                target.id,
+                &raahi_core::TargetSpec {
+                    host: target.host,
+                    port: target.port,
+                    weight: 300,
+                    priority: target.priority,
+                    enabled: target.enabled,
+                },
+            )
+            .await
+            .unwrap();
+        state.publisher.publish().await.unwrap();
+        let gen_after_discovery_publish = config.load().generation;
+        raahi_api::reconcile_committed_state(&state).await.unwrap();
+        assert_eq!(
+            config.load().generation,
+            gen_after_discovery_publish,
+            "R9-2: committed-state reconciliation must not republish or re-purge cache after ConfigPublisher already installed the change"
+        );
     }
 
     // 2. R8-3: Both uninitialized (fail_closed, even with staleness=0) AND expired Workers

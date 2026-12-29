@@ -418,7 +418,7 @@ fn main() -> anyhow::Result<()> {
         .enable_all()
         .build()?;
 
-    let (initial_snapshot, initial_cert_store, store) = setup_rt.block_on(async {
+    let (initial_snapshot, initial_db_cfg_ver, initial_cert_store, store) = setup_rt.block_on(async {
         let store = Store::connect(&cli.db)
             .await
             .with_context(|| format!("open db {}", cli.db))?;
@@ -427,6 +427,7 @@ fn main() -> anyhow::Result<()> {
             // receiving an authoritative snapshot (from Primary or validated cache).
             return Ok::<_, anyhow::Error>((
                 ProxyConfig::default(),
+                0u64,
                 CertHandle::new(CertStore::from_certs(vec![], None)),
                 store,
             ));
@@ -434,14 +435,15 @@ fn main() -> anyhow::Result<()> {
         if cli.seed {
             seed(&store).await?;
         }
-        let snapshot = store.build_snapshot().await?;
+        let (snapshot, db_cfg_ver) = store.build_snapshot_with_db_version().await?;
         let (db_cert_ver, certs, active_cert_id) = store.read_certificates_snapshot().await?;
         let cert_handle = CertHandle::new(CertStore::from_certs(vec![], None));
         cert_handle.store_versioned(CertStore::from_certs(certs, active_cert_id), db_cert_ver);
-        Ok::<_, anyhow::Error>((snapshot, cert_handle, store))
+        Ok::<_, anyhow::Error>((snapshot, db_cfg_ver, cert_handle, store))
     })?;
 
     let config = config_handle(initial_snapshot);
+    config.set_initial_db_cfg_version(initial_db_cfg_ver);
     let metrics = Arc::new(Metrics::new());
     let mut cert_count = initial_cert_store.load().len();
     let cert_handle = initial_cert_store;

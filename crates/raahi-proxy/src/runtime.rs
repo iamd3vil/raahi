@@ -383,12 +383,15 @@ mod tests {
 #[derive(Clone)]
 pub struct ConfigHandle {
     inner: Arc<ArcSwap<RuntimeConfig>>,
+    /// Highest committed SQLite `settings.config_version` installed in this handle (R9-2).
+    applied_db_cfg_version: Arc<AtomicU64>,
 }
 
 impl ConfigHandle {
     pub fn new(initial: RuntimeConfig) -> Self {
         ConfigHandle {
             inner: Arc::new(ArcSwap::from_pointee(initial)),
+            applied_db_cfg_version: Arc::new(AtomicU64::new(0)),
         }
     }
 
@@ -402,6 +405,26 @@ impl ConfigHandle {
         let next = RuntimeConfig::build(data, Some(&prev));
         self.inner.store(Arc::new(next));
         crate::plugins::purge_cache();
+    }
+
+    /// Rebuild the runtime from a snapshot built alongside `db_cfg_version` and
+    /// record the applied SQLite configuration watermark atomically (R9-2).
+    pub fn store_with_db_version(&self, data: ProxyConfig, db_cfg_version: u64) {
+        self.store(data);
+        self.applied_db_cfg_version
+            .fetch_max(db_cfg_version, Ordering::AcqRel);
+    }
+
+    /// Seed the initial SQLite configuration watermark matching the snapshot passed
+    /// into [`ConfigHandle::new`] at startup (R9-2).
+    pub fn set_initial_db_cfg_version(&self, db_cfg_version: u64) {
+        self.applied_db_cfg_version
+            .fetch_max(db_cfg_version, Ordering::AcqRel);
+    }
+
+    /// Highest committed SQLite `settings.config_version` installed in this handle.
+    pub fn applied_db_cfg_version(&self) -> u64 {
+        self.applied_db_cfg_version.load(Ordering::Acquire)
     }
 
     /// Export active local rate-limit counts for all rate-limit plugins.
