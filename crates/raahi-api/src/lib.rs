@@ -131,8 +131,13 @@ pub struct AppState {
     pub snapshot_build_lock: Arc<Mutex<()>>,
     /// Highest config version successfully published into `cluster_snapshot` (R4-1).
     pub published_cfg_version: Arc<AtomicU64>,
-    /// Highest cert/auth version successfully published into `cluster_snapshot` (R4-1).
+    /// Highest certificate counter successfully published into `cluster_snapshot` (R4-1).
     pub published_cert_version: Arc<AtomicU64>,
+    /// Highest committed SQLite `settings.auth_version` successfully published into
+    /// `cluster_snapshot` (eliminates pre-commit publication races, R5-1).
+    pub published_auth_version: Arc<AtomicU64>,
+    /// Count of completed Primary snapshot builds (for observability and coalescing tests, R5-9).
+    pub snapshot_builds: Arc<AtomicU64>,
     /// Wakes Primary's background publication watcher immediately on mutations (R4-1).
     pub snapshot_notify: Arc<Notify>,
     /// Set `true` if a Primary snapshot build fails so the background watcher retries it
@@ -154,43 +159,59 @@ pub struct AppState {
     pub shutdown_rx: watch::Receiver<bool>,
 }
 
-/// Whether Primary's published `cluster_snapshot` is behind authoritative config/auth
-/// revisions or previously failed to build (survives request cancellation, R4-1).
-pub fn snapshot_needs_publish(state: &AppState) -> bool {
+/// Whether Primary's published `cluster_snapshot` is behind authoritative config,
+/// certificate, or committed SQLite `settings.auth_version` revisions, or previously
+/// failed to build (R3-3, R5-1). Returns `Err` if SQLite cannot be queried so callers
+/// fail closed (`503`) rather than serving stale `304` responses.
+pub async fn snapshot_needs_publish(state: &AppState) -> ApiResult<bool> {
     if state.cluster.role() != ClusterRole::Primary {
-        return false;
+        return Ok(false);
     }
-    state.snapshot_dirty.load(Ordering::Acquire)
+    if state.snapshot_dirty.load(Ordering::Acquire)
+        || state.cluster_snapshot.load().is_none()
         || state.cert_version.load(Ordering::Acquire)
             > state.published_cert_version.load(Ordering::Acquire)
         || state.config.load().data.version > state.published_cfg_version.load(Ordering::Acquire)
-}
-
-/// Synchronously advance Primary's authoritative auth revision BEFORE committing an
-/// auth DB mutation and wake the background publisher so cancelling the HTTP request
-/// at any point can NEVER leave an obsolete snapshot marked clean (R4-1).
-pub fn mark_auth_mutation_pending(state: &AppState) {
-    if state.cluster.role() != ClusterRole::Primary {
-        return;
+    {
+        return Ok(true);
     }
-    state.cert_version.fetch_add(1, Ordering::AcqRel);
-    state.snapshot_notify.notify_one();
+    let db_auth_ver = state.store.auth_version().await?;
+    Ok(db_auth_ver > state.published_auth_version.load(Ordering::Acquire))
 }
 
 /// Internal snapshot build executed while holding `state.snapshot_build_lock`.
+/// Coalesces redundant concurrent builds when the already-published snapshot covers
+/// the latest config, certificate, and committed SQLite `auth_version` (R5-9).
 /// Re-checks live `(config_version, cert_version)` after the SQLite read transaction,
-/// retries up to 3 times on concurrent bumps, and REJECTS a final inconsistent attempt
-/// rather than storing a known mismatched snapshot (R3-12, R4-6).
-async fn build_and_store_snapshot_locked(state: &AppState) -> ApiResult<Arc<ClusterSnapshot>> {
+/// retries up to 3 times on concurrent bumps, REJECTS a final inconsistent attempt
+/// (R4-6), and reconciles Primary's in-memory `AuthState` from committed state (R5-2).
+/// Returns `(snapshot, rebuilt)`.
+async fn build_and_store_snapshot_locked(
+    state: &AppState,
+    force_rebuild: bool,
+) -> ApiResult<(Arc<ClusterSnapshot>, bool)> {
+    if !force_rebuild && !state.snapshot_dirty.load(Ordering::Acquire) {
+        let cfg_now = state.config.load().data.version;
+        let cert_now = state.cert_version.load(Ordering::Acquire);
+        if cfg_now == state.published_cfg_version.load(Ordering::Acquire)
+            && cert_now == state.published_cert_version.load(Ordering::Acquire)
+            && let Some(existing) = state.cluster_snapshot.load_full().as_ref().clone()
+            && let Ok(db_auth_ver) = state.store.auth_version().await
+            && db_auth_ver == state.published_auth_version.load(Ordering::Acquire)
+        {
+            return Ok((existing, false));
+        }
+    }
+
     for attempt in 0..3 {
         let cfg_before = state.config.load().data.version;
         let cert_before = state.cert_version.load(Ordering::Acquire);
-        let snap = match state
+        let (snap, auth_ver) = match state
             .store
             .build_cluster_snapshot(&state.primary_incarnation, cfg_before, cert_before)
             .await
         {
-            Ok(s) => s,
+            Ok(pair) => pair,
             Err(e) => {
                 state.snapshot_dirty.store(true, Ordering::Release);
                 state
@@ -234,6 +255,11 @@ async fn build_and_store_snapshot_locked(state: &AppState) -> ApiResult<Arc<Clus
             state.sync_status.record_failure(&msg);
             return Err(ApiError::Internal(msg));
         }
+        if let Some(auth_snap) = snap.auth.as_ref() {
+            state
+                .auth
+                .reconcile_primary_auth_snapshot(auth_snap, auth_ver);
+        }
         let arc = Arc::new(snap);
         state.cluster_snapshot.store(Arc::new(Some(arc.clone())));
         state.applied_state.store(Arc::new(AppliedClusterState {
@@ -243,13 +269,17 @@ async fn build_and_store_snapshot_locked(state: &AppState) -> ApiResult<Arc<Clus
         }));
         state
             .published_cfg_version
-            .store(arc.version, Ordering::Release);
+            .store(cfg_before, Ordering::Release);
         state
             .published_cert_version
-            .store(arc.cert_version, Ordering::Release);
+            .store(cert_before, Ordering::Release);
+        state
+            .published_auth_version
+            .store(auth_ver, Ordering::Release);
         state.snapshot_dirty.store(false, Ordering::Release);
+        state.snapshot_builds.fetch_add(1, Ordering::AcqRel);
         state.sync_status.record_success(serialized.len());
-        return Ok(arc);
+        return Ok((arc, true));
     }
     unreachable!("snapshot build loop always returns within 3 attempts")
 }
@@ -259,40 +289,43 @@ async fn build_and_store_snapshot_locked(state: &AppState) -> ApiResult<Arc<Clus
 /// swap it into `state.cluster_snapshot`, and return it (R2-4, R2-19, R3-12, R4-6).
 pub async fn refresh_cluster_snapshot(state: &AppState) -> ApiResult<Arc<ClusterSnapshot>> {
     let _guard = state.snapshot_build_lock.lock().await;
-    build_and_store_snapshot_locked(state).await
+    let (snap, _) = build_and_store_snapshot_locked(state, true).await?;
+    Ok(snap)
 }
 
 /// Build, store, and publish a Primary snapshot + gossip/SSE notifications under
 /// `snapshot_build_lock` so revision announcements stay strictly ordered with swaps
-/// across mutations, background retries, and HTTP recovery (R3-12, R4-8).
+/// across mutations, background retries, and HTTP recovery, while coalescing
+/// redundant concurrent builds (R3-12, R4-8, R5-1, R5-9).
 pub async fn publish_cluster_snapshot(
     state: &AppState,
     update_cfg: bool,
     update_cert: bool,
 ) -> ApiResult<Arc<ClusterSnapshot>> {
     let _guard = state.snapshot_build_lock.lock().await;
-    let snap = build_and_store_snapshot_locked(state).await?;
-    if update_cfg {
-        state.cluster.set_config_version(snap.version);
+    let (snap, rebuilt) = build_and_store_snapshot_locked(state, false).await?;
+    if rebuilt {
+        if update_cfg {
+            state.cluster.set_config_version(snap.version);
+        }
+        if update_cert {
+            state.cluster.set_cert_version(snap.cert_version);
+        }
+        let _ = state
+            .cluster_events_tx
+            .send((snap.version, snap.cert_version));
     }
-    if update_cert {
-        state.cluster.set_cert_version(snap.cert_version);
-    }
-    let _ = state
-        .cluster_events_tx
-        .send((snap.version, snap.cert_version));
     Ok(snap)
 }
 
-/// Notify Workers after an admin auth/user/session/SSO change on Primary by bumping
-/// `cert_version`, waking the background publisher, and spawning an independent
-/// publication task so HTTP request cancellation can never abort publication (R4-1).
-/// Returns the published (or target) `cert_version`.
+/// Notify Workers after an authoritative SQLite auth/user/session/SSO commit on Primary
+/// (which already atomically incremented `settings.auth_version` inside the DB transaction)
+/// by spawning an independent coalescing publication task so HTTP request cancellation can
+/// never abort publication (R5-1, R5-9). Returns the published effective `cert_version`.
 pub async fn notify_auth_changed(state: &AppState) -> u64 {
     if state.cluster.role() != ClusterRole::Primary {
         return state.cert_version.load(Ordering::Acquire);
     }
-    let cert_ver = state.cert_version.fetch_add(1, Ordering::AcqRel) + 1;
     state.snapshot_notify.notify_one();
     let cloned = state.clone();
     let handle = tokio::spawn(async move { publish_cluster_snapshot(&cloned, true, true).await });
@@ -300,11 +333,11 @@ pub async fn notify_auth_changed(state: &AppState) -> u64 {
         Ok(Ok(snap)) => snap.cert_version,
         Ok(Err(err)) => {
             error!("cluster snapshot refresh after auth change failed: {err:?}");
-            cert_ver
+            state.applied_state.load().cert_version
         }
         Err(join_err) => {
             error!("cluster snapshot publication task panicked: {join_err}");
-            cert_ver
+            state.applied_state.load().cert_version
         }
     }
 }
@@ -746,6 +779,8 @@ impl BackgroundService for ApiService {
             snapshot_build_lock: Arc::new(Mutex::new(())),
             published_cfg_version: Arc::new(AtomicU64::new(0)),
             published_cert_version: Arc::new(AtomicU64::new(0)),
+            published_auth_version: Arc::new(AtomicU64::new(0)),
+            snapshot_builds: Arc::new(AtomicU64::new(0)),
             snapshot_notify: Arc::new(Notify::new()),
             snapshot_dirty: Arc::new(AtomicBool::new(false)),
             sync_status: self.sync_status.clone(),
@@ -762,12 +797,12 @@ impl BackgroundService for ApiService {
             error!("admin API: initial cluster snapshot build failed: {err:?}");
         }
 
-        // Propagate Discovery config publishes, ACME cert renewals, pending auth
-        // publications (R4-1), and dirty snapshot retries to cluster metadata + SSE.
+        // Propagate Discovery config publishes, ACME cert renewals, committed SQLite
+        // auth updates (R5-1, R5-2), and dirty snapshot retries to cluster metadata + SSE.
         let watch_state = state.clone();
         let mut watch_shutdown = shutdown.clone();
         let watcher = tokio::spawn(async move {
-            let mut retry_tick = tokio::time::interval(Duration::from_secs(5));
+            let mut retry_tick = tokio::time::interval(Duration::from_secs(1));
             retry_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             retry_tick.tick().await;
             loop {
@@ -778,7 +813,7 @@ impl BackgroundService for ApiService {
                         }
                         let cfg_ver = *pub_rx.borrow_and_update();
                         if watch_state.cluster.role() == ClusterRole::Primary {
-                            if snapshot_needs_publish(&watch_state) {
+                            if snapshot_needs_publish(&watch_state).await.unwrap_or(true) {
                                 let _ = publish_cluster_snapshot(&watch_state, true, true).await;
                             }
                         } else {
@@ -803,14 +838,14 @@ impl BackgroundService for ApiService {
                     }
                     _ = watch_state.snapshot_notify.notified() => {
                         if watch_state.cluster.role() == ClusterRole::Primary
-                            && snapshot_needs_publish(&watch_state)
+                            && snapshot_needs_publish(&watch_state).await.unwrap_or(true)
                         {
                             let _ = publish_cluster_snapshot(&watch_state, true, true).await;
                         }
                     }
                     _ = retry_tick.tick() => {
                         if watch_state.cluster.role() == ClusterRole::Primary
-                            && snapshot_needs_publish(&watch_state)
+                            && snapshot_needs_publish(&watch_state).await.unwrap_or(true)
                         {
                             let _ = publish_cluster_snapshot(&watch_state, true, true).await;
                         }

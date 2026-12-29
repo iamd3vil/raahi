@@ -230,6 +230,8 @@ async fn spawn_api_ext(
         snapshot_dirty: Arc::new(AtomicBool::new(false)),
         published_cfg_version: Arc::new(AtomicU64::new(0)),
         published_cert_version: Arc::new(AtomicU64::new(0)),
+        published_auth_version: Arc::new(AtomicU64::new(0)),
+        snapshot_builds: Arc::new(AtomicU64::new(0)),
         snapshot_notify: Arc::new(tokio::sync::Notify::new()),
         sync_status: Arc::new(SnapshotSyncStatus::default()),
         listener_restart_required,
@@ -1115,6 +1117,8 @@ async fn test_cluster_metrics_and_requests_scatter_gather() {
             snapshot_dirty: Arc::new(AtomicBool::new(false)),
             published_cfg_version: Arc::new(AtomicU64::new(0)),
             published_cert_version: Arc::new(AtomicU64::new(0)),
+            published_auth_version: Arc::new(AtomicU64::new(0)),
+            snapshot_builds: Arc::new(AtomicU64::new(0)),
             snapshot_notify: Arc::new(tokio::sync::Notify::new()),
             sync_status: Arc::new(SnapshotSyncStatus::default()),
             listener_restart_required: Arc::new(AtomicBool::new(false)),
@@ -2397,6 +2401,8 @@ async fn test_r3_dirty_snapshot_503_listener_drift_and_auth_staleness() {
             snapshot_dirty: Arc::new(AtomicBool::new(false)),
             published_cfg_version: Arc::new(AtomicU64::new(0)),
             published_cert_version: Arc::new(AtomicU64::new(0)),
+            published_auth_version: Arc::new(AtomicU64::new(0)),
+            snapshot_builds: Arc::new(AtomicU64::new(0)),
             snapshot_notify: Arc::new(tokio::sync::Notify::new()),
             sync_status: Arc::new(SnapshotSyncStatus::default()),
             listener_restart_required: Arc::new(AtomicBool::new(false)),
@@ -2570,6 +2576,8 @@ async fn test_r3_dirty_snapshot_503_listener_drift_and_auth_staleness() {
             snapshot_dirty: Arc::new(AtomicBool::new(false)),
             published_cfg_version: Arc::new(AtomicU64::new(0)),
             published_cert_version: Arc::new(AtomicU64::new(0)),
+            published_auth_version: Arc::new(AtomicU64::new(0)),
+            snapshot_builds: Arc::new(AtomicU64::new(0)),
             snapshot_notify: Arc::new(tokio::sync::Notify::new()),
             sync_status: Arc::new(SnapshotSyncStatus::default()),
             listener_restart_required: worker_mismatch,
@@ -2699,6 +2707,8 @@ async fn test_r4_publication_recovery_sse_revocation_http3_bind_and_alpn_gating(
             snapshot_dirty: Arc::new(AtomicBool::new(false)),
             published_cfg_version: Arc::new(AtomicU64::new(0)),
             published_cert_version: Arc::new(AtomicU64::new(0)),
+            published_auth_version: Arc::new(AtomicU64::new(0)),
+            snapshot_builds: Arc::new(AtomicU64::new(0)),
             snapshot_notify: Arc::new(tokio::sync::Notify::new()),
             sync_status: Arc::new(SnapshotSyncStatus::default()),
             listener_restart_required: Arc::new(AtomicBool::new(false)),
@@ -2712,7 +2722,6 @@ async fn test_r4_publication_recovery_sse_revocation_http3_bind_and_alpn_gating(
         // Drain any initial event.
         while events_rx.try_recv().is_ok() {}
 
-        let state_for_test = state.clone();
         let app = build_router(state);
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
@@ -2720,42 +2729,6 @@ async fn test_r4_publication_recovery_sse_revocation_http3_bind_and_alpn_gating(
             let _ = axum::serve(listener, app).await;
         });
         let client = reqwest::Client::new();
-
-        // R4-1 & R4-8: Simulate a handler that marked auth mutation pending and committed
-        // a SQLite auth write, then was cancelled before notify_auth_changed could run.
-        // Pulling /internal/cluster/snapshot with the old ETag must recover via unified
-        // publish_cluster_snapshot, returning 200 with the new user (never stale 304) AND
-        // emitting a cluster SSE event so all other Workers converge!
-        raahi_api::mark_auth_mutation_pending(&state_for_test);
-        store
-            .create_user("r4-user@example.com", "R4 User", raahi_core::Role::Viewer, None)
-            .await
-            .unwrap();
-        let recovered = client
-            .get(format!("http://{addr}/internal/cluster/snapshot"))
-            .header(CLUSTER_SECRET_HEADER, &rpc_token)
-            .header(reqwest::header::IF_NONE_MATCH, &initial_etag)
-            .send()
-            .await
-            .unwrap();
-        assert_eq!(recovered.status(), reqwest::StatusCode::OK);
-        let recovered_etag = recovered
-            .headers()
-            .get(reqwest::header::ETAG)
-            .unwrap()
-            .to_str()
-            .unwrap()
-            .to_string();
-        assert_ne!(recovered_etag, initial_etag);
-        let recovered_body = recovered.text().await.unwrap();
-        assert!(
-            recovered_body.contains("r4-user@example.com"),
-            "R4-1: recovered snapshot must contain the committed auth change"
-        );
-        assert!(
-            events_rx.try_recv().is_ok(),
-            "R4-8: snapshot handler recovery must emit cluster SSE notification for other Workers"
-        );
 
         // R4-7: Runtime HTTP/3 bind failure marks /readyz 503 and /api/v1/cluster/status not ready.
         http3_bind_failed.store(true, Ordering::Release);
@@ -2825,9 +2798,59 @@ async fn test_r4_publication_recovery_sse_revocation_http3_bind_and_alpn_gating(
             "R4-5: open /api/v1/events SSE stream must terminate when admin token is rotated"
         );
 
-        // R4-1: If a pending auth mutation cannot be published (DB closed), snapshot MUST return 503.
+        // R4-1, R4-8, R5-1: Simulate a handler that committed a SQLite auth write and
+        // was cancelled before notify_auth_changed could run. Drain prior SSE events first,
+        // then pull /internal/cluster/snapshot with the previous ETag -> must recover via
+        // unified publish_cluster_snapshot (200 OK with new user) AND emit SSE notification!
+        let prev_resp = client
+            .get(format!("http://{addr}/internal/cluster/snapshot"))
+            .header(CLUSTER_SECRET_HEADER, &rpc_token)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(prev_resp.status(), reqwest::StatusCode::OK);
+        let prev_etag = prev_resp
+            .headers()
+            .get(reqwest::header::ETAG)
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .to_string();
+        assert_ne!(prev_etag, initial_etag);
+        while events_rx.try_recv().is_ok() {}
+
+        store
+            .create_user("r4-user@example.com", "R4 User", raahi_core::Role::Viewer, None)
+            .await
+            .unwrap();
+        let recovered = client
+            .get(format!("http://{addr}/internal/cluster/snapshot"))
+            .header(CLUSTER_SECRET_HEADER, &rpc_token)
+            .header(reqwest::header::IF_NONE_MATCH, &prev_etag)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(recovered.status(), reqwest::StatusCode::OK);
+        let recovered_etag = recovered
+            .headers()
+            .get(reqwest::header::ETAG)
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .to_string();
+        assert_ne!(recovered_etag, prev_etag);
+        let recovered_body = recovered.text().await.unwrap();
+        assert!(
+            recovered_body.contains("r4-user@example.com"),
+            "R4-1/R5-1: recovered snapshot must contain the committed auth change"
+        );
+        assert!(
+            events_rx.try_recv().is_ok(),
+            "R4-8: snapshot handler recovery must emit cluster SSE notification for other Workers"
+        );
+
+        // R4-1/R5-1: If SQLite becomes unavailable, snapshot check MUST fail closed with 503.
         store.pool().close().await;
-        raahi_api::mark_auth_mutation_pending(&state_for_test);
         let unpublishable = client
             .get(format!("http://{addr}/internal/cluster/snapshot"))
             .header(CLUSTER_SECRET_HEADER, &rpc_token)
@@ -2838,7 +2861,7 @@ async fn test_r4_publication_recovery_sse_revocation_http3_bind_and_alpn_gating(
         assert_eq!(
             unpublishable.status(),
             reqwest::StatusCode::SERVICE_UNAVAILABLE,
-            "R4-1: pending auth mutation with closed DB must return 503, never stale 304"
+            "R4-1/R5-1: unavailable DB must return 503, never stale 304"
         );
         srv.abort();
     }
@@ -2941,4 +2964,298 @@ async fn test_r4_publication_recovery_sse_revocation_http3_bind_and_alpn_gating(
         node_a.stop().await;
         node_b.stop().await;
     }
+}
+
+// ============================================================================
+// Test 10: Round 5 Regressions (R5-1 pre-commit publication ordering, R5-2 Primary
+//          auth reconciliation after cancelled first-user & token rotation, R5-9
+//          concurrent auth publication coalescing)
+// ============================================================================
+#[tokio::test]
+async fn test_r5_committed_auth_version_primary_reconcile_and_coalescing() {
+    let secret = "r5-secret".to_string();
+    let cluster_id = "r5-checks";
+    let rpc_token = derive_rpc_token(cluster_id, &secret);
+
+    let store = Store::connect("sqlite::memory:").await.unwrap();
+    let config = config_handle(store.build_snapshot().await.unwrap());
+    let (_, discovery_handle, publisher, discovery_registry) =
+        DiscoveryService::new("sqlite::memory:".into(), store.clone(), config.clone());
+    let (_, primary_handle) = ClusterService::new(
+        ClusterConfig {
+            role: ClusterRole::Primary,
+            node_id: "r5-primary".into(),
+            cluster_id: cluster_id.into(),
+            secret: Some(secret.clone()),
+            ..Default::default()
+        },
+        ClusterBridges::default(),
+    );
+    let (tx, mut events_rx) = broadcast::channel(32);
+    let (_sd_tx, sd_rx) = watch::channel(false);
+    let auth = Arc::new(AuthState::with_cluster_secret(
+        None,
+        false,
+        None,
+        cluster_id,
+        Some(secret.as_str()),
+    ));
+    let snapshot_builds = Arc::new(AtomicU64::new(0));
+    let state = AppState {
+        store: store.clone(),
+        config,
+        metrics: Arc::new(Metrics::new()),
+        cert_handle: CertHandle::new(CertStore::from_certs(vec![], None)),
+        acme_handle: AcmeHandle::default(),
+        discovery_handle,
+        discovery_registry,
+        publisher,
+        ui_dir: None,
+        auth: auth.clone(),
+        cluster: primary_handle,
+        peer_client: PeerClient::default_with_secret(Some(derive_telemetry_token(
+            cluster_id, &secret,
+        ))),
+        cluster_rpc_token: Some(rpc_token.clone()),
+        cluster_telemetry_token: Some(derive_telemetry_token(cluster_id, &secret)),
+        primary_incarnation: "inc-r5".into(),
+        primary_url: None,
+        cert_version: Arc::new(AtomicU64::new(0)),
+        cluster_events_tx: tx,
+        cluster_snapshot: Arc::new(ArcSwap::from_pointee(None)),
+        applied_state: Arc::new(ArcSwap::from_pointee(AppliedClusterState::default())),
+        snapshot_build_lock: Arc::new(tokio::sync::Mutex::new(())),
+        snapshot_dirty: Arc::new(AtomicBool::new(false)),
+        published_cfg_version: Arc::new(AtomicU64::new(0)),
+        published_cert_version: Arc::new(AtomicU64::new(0)),
+        published_auth_version: Arc::new(AtomicU64::new(0)),
+        snapshot_builds: snapshot_builds.clone(),
+        snapshot_notify: Arc::new(tokio::sync::Notify::new()),
+        sync_status: Arc::new(SnapshotSyncStatus::default()),
+        listener_restart_required: Arc::new(AtomicBool::new(false)),
+        listener_drift_reasons: Arc::new(RwLock::new(Vec::new())),
+        http3_bind_failed: Arc::new(AtomicBool::new(false)),
+        ready: Arc::new(AtomicBool::new(true)),
+        shutdown_rx: sd_rx,
+    };
+
+    let s0 = raahi_api::publish_cluster_snapshot(&state, true, true)
+        .await
+        .unwrap();
+    let e0 = s0.etag();
+    while events_rx.try_recv().is_ok() {}
+
+    let state_for_test = state.clone();
+    let app = build_router(state);
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let srv = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    let client = reqwest::Client::new();
+
+    // Initially open mode works (no users, no token).
+    assert_eq!(
+        client
+            .get(format!("http://{addr}/api/v1/services"))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        reqwest::StatusCode::OK
+    );
+
+    // R5-1 & R5-2: Simulate a publication running BEFORE the SQLite write commits,
+    // followed by the first admin user committing in SQLite and the handler cancelling
+    // BEFORE updating `auth.has_users` or calling `notify_auth_changed`!
+    let _precommit = raahi_api::publish_cluster_snapshot(&state_for_test, true, true)
+        .await
+        .unwrap();
+    let u1 = store
+        .create_user("first-admin@example.com", "Admin", raahi_core::Role::Admin, Some("pw-hash-1"))
+        .await
+        .unwrap();
+    // Notice `auth.has_users` is STILL `false` before reconciliation — Primary must NOT
+    // stay open! The very next unauthenticated request must reconcile from SQLite and return 401!
+    assert_eq!(
+        client
+            .get(format!("http://{addr}/api/v1/services"))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        reqwest::StatusCode::UNAUTHORIZED,
+        "R5-2: Primary must reconcile committed first user from SQLite immediately"
+    );
+
+    // R5-1: Pulling /internal/cluster/snapshot with pre-commit ETag E0 MUST return 200 (never 304)
+    // and include the committed user AND emit an SSE notification!
+    let post_u1 = client
+        .get(format!("http://{addr}/internal/cluster/snapshot"))
+        .header(CLUSTER_SECRET_HEADER, &rpc_token)
+        .header(reqwest::header::IF_NONE_MATCH, &e0)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(post_u1.status(), reqwest::StatusCode::OK);
+    assert!(post_u1.text().await.unwrap().contains("first-admin@example.com"));
+    assert!(events_rx.try_recv().is_ok());
+
+    // Delete u1 directly in SQLite so we can bootstrap an admin token + real password user via HTTP.
+    store.delete_user(u1.id).await.unwrap();
+    let tok_resp: Value = client
+        .post(format!("http://{addr}/api/v1/admin/token"))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let old_token = tok_resp["token"].as_str().unwrap().to_string();
+    assert_eq!(
+        client
+            .get(format!("http://{addr}/api/v1/services"))
+            .header(reqwest::header::AUTHORIZATION, format!("Bearer {old_token}"))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        reqwest::StatusCode::OK
+    );
+
+    // R5-1 (password reset ordering): Create real user u2, log in to mint a durable session,
+    // publish snapshot E2, run a pre-commit publish, then reset password directly in SQLite
+    // WITHOUT calling notify_auth_changed -> snapshot poll with E2 MUST return 200 with
+    // active_sessions emptied (never stale 304!).
+    let u2_val: Value = client
+        .post(format!("http://{addr}/api/v1/users"))
+        .header(reqwest::header::AUTHORIZATION, format!("Bearer {old_token}"))
+        .json(&json!({
+            "email": "reset-user@example.com",
+            "name": "Reset User",
+            "role": "admin",
+            "password": "initial-password-123"
+        }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let u2_id = u2_val["id"].as_i64().unwrap();
+    let login_ok = client
+        .post(format!("http://{addr}/api/v1/auth/login"))
+        .json(&json!({
+            "email": "reset-user@example.com",
+            "password": "initial-password-123"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(login_ok.status(), reqwest::StatusCode::OK);
+
+    let s2 = raahi_api::publish_cluster_snapshot(&state_for_test, true, true)
+        .await
+        .unwrap();
+    let e2 = s2.etag();
+    assert_eq!(s2.auth.as_ref().unwrap().active_sessions.len(), 1);
+    let _precommit2 = raahi_api::publish_cluster_snapshot(&state_for_test, true, true)
+        .await
+        .unwrap();
+    store
+        .update_user_and_clear_sessions(
+            u2_id,
+            "reset-user@example.com",
+            "Reset User",
+            raahi_core::Role::Admin,
+            Some("pw-hash-2"),
+        )
+        .await
+        .unwrap();
+    let post_reset = client
+        .get(format!("http://{addr}/internal/cluster/snapshot"))
+        .header(CLUSTER_SECRET_HEADER, &rpc_token)
+        .header(reqwest::header::IF_NONE_MATCH, &e2)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        post_reset.status(),
+        reqwest::StatusCode::OK,
+        "R5-1: committed password reset after pre-commit publish must invalidate ETag"
+    );
+    let reset_snap: ClusterSnapshot = post_reset.json().await.unwrap();
+    assert!(
+        reset_snap.auth.as_ref().unwrap().active_sessions.is_empty(),
+        "R5-1: cleared session must be absent from recovered snapshot"
+    );
+
+    // R5-2 (cancelled token rotation): Commit a new admin token directly in SQLite
+    // WITHOUT updating `auth.admin_hash` -> old token must be rejected immediately!
+    store
+        .set_admin_token_hash(Some("rotated-hash-in-sqlite-only"))
+        .await
+        .unwrap();
+    assert_eq!(
+        client
+            .get(format!("http://{addr}/api/v1/services"))
+            .header(reqwest::header::AUTHORIZATION, format!("Bearer {old_token}"))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        reqwest::StatusCode::UNAUTHORIZED,
+        "R5-2: Primary must reject old admin token immediately after committed SQLite rotation"
+    );
+
+    // R5-9: Coalescing concurrent auth publications — commit 5 auth mutations, then fire
+    // 8 concurrent `notify_auth_changed` calls -> snapshot_builds must increase by far fewer than 8!
+    for i in 0..5 {
+        store
+            .create_user(
+                &format!("coalesce-{i}@example.com"),
+                "Coalesce",
+                raahi_core::Role::Viewer,
+                None,
+            )
+            .await
+            .unwrap();
+    }
+    let builds_before = snapshot_builds.load(Ordering::Acquire);
+    let mut handles = Vec::new();
+    for _ in 0..8 {
+        let st = state_for_test.clone();
+        handles.push(tokio::spawn(async move {
+            raahi_api::notify_auth_changed(&st).await
+        }));
+    }
+    for h in handles {
+        h.await.unwrap();
+    }
+    let builds_delta = snapshot_builds.load(Ordering::Acquire) - builds_before;
+    assert!(
+        (1..=2).contains(&builds_delta),
+        "R5-9: 8 concurrent notify_auth_changed calls should coalesce into 1-2 snapshot builds, got {builds_delta}"
+    );
+    let latest = state_for_test
+        .cluster_snapshot
+        .load_full()
+        .as_ref()
+        .clone()
+        .unwrap();
+    assert!(
+        latest
+            .auth
+            .as_ref()
+            .unwrap()
+            .users
+            .iter()
+            .any(|u| u.email == "coalesce-4@example.com")
+    );
+
+    srv.abort();
 }

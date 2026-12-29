@@ -51,8 +51,11 @@ const MAX_CACHE_FUTURE_SKEW_SECS: u64 = 60;
 /// `4 (RHC2) + 12 (nonce) + 1 (ver) + 8 (saved_at_unix) + 16 (Poly1305 tag) = 41 bytes`.
 pub const CACHE_ENVELOPE_OVERHEAD: usize =
     CACHE_MAGIC.len() + CACHE_NONCE_LEN + CACHE_INNER_HEADER_LEN + CACHE_TAG_LEN;
-/// Maximum allowed size of an on-disk authenticated cache file.
+/// Maximum allowed size of an on-disk authenticated cache file (`RHC2` compact binary).
 pub const MAX_CACHE_FILE_BYTES: usize = MAX_SNAPSHOT_BYTES + CACHE_ENVELOPE_OVERHEAD;
+/// Upper bound on historical `RHC1` JSON cache files where `Vec<u8>` expands ~4x in JSON
+/// before decryption; decoded snapshot size is still strictly bounded by `MAX_SNAPSHOT_BYTES` (R5-3).
+const MAX_LEGACY_RHC1_FILE_BYTES: usize = MAX_SNAPSHOT_BYTES * 4 + 4096;
 
 /// Shared observable sync status exposed in `/api/v1/cluster/status` and `/readyz`.
 #[derive(Debug, Default)]
@@ -255,12 +258,27 @@ pub fn open_cache_envelope_with_timestamp(
                 .to_string()
         })?;
     let (snapshot_bytes, saved_at_unix) = if is_legacy_v1 {
-        let inner: LegacyCacheEnvelopeInner = serde_json::from_slice(&plaintext)
-            .map_err(|e| format!("corrupt legacy RHC1 cache payload: {e}"))?;
-        if inner.snapshot_bytes.len() > MAX_SNAPSHOT_BYTES {
-            return Err("legacy cached snapshot exceeds MAX_SNAPSHOT_BYTES".into());
+        // R5-3: Historical `RHC1` envelopes exist in two representations:
+        //   1. Round 4 compact binary (`version=1 || saved_at_unix BE(8) || raw_json`),
+        //   2. Round 3 JSON (`{"saved_at_unix": ..., "snapshot_bytes": [...]}`).
+        // Distinguish them after AEAD authentication succeeds.
+        if plaintext.len() >= CACHE_INNER_HEADER_LEN && plaintext[0] == CACHE_INNER_VERSION {
+            let mut ts_bytes = [0u8; 8];
+            ts_bytes.copy_from_slice(&plaintext[1..CACHE_INNER_HEADER_LEN]);
+            let ts = u64::from_be_bytes(ts_bytes);
+            let bytes = plaintext[CACHE_INNER_HEADER_LEN..].to_vec();
+            if bytes.len() > MAX_SNAPSHOT_BYTES {
+                return Err("legacy binary RHC1 cached snapshot exceeds MAX_SNAPSHOT_BYTES".into());
+            }
+            (bytes, ts)
+        } else {
+            let inner: LegacyCacheEnvelopeInner = serde_json::from_slice(&plaintext)
+                .map_err(|e| format!("corrupt legacy RHC1 cache payload: {e}"))?;
+            if inner.snapshot_bytes.len() > MAX_SNAPSHOT_BYTES {
+                return Err("legacy cached snapshot exceeds MAX_SNAPSHOT_BYTES".into());
+            }
+            (inner.snapshot_bytes, inner.saved_at_unix)
         }
-        (inner.snapshot_bytes, inner.saved_at_unix)
     } else {
         if plaintext.len() < CACHE_INNER_HEADER_LEN || plaintext[0] != CACHE_INNER_VERSION {
             return Err("corrupt or unsupported cache envelope version".into());
@@ -305,6 +323,7 @@ pub struct SnapshotSyncService {
     cache_path: Option<PathBuf>,
     cache_auth: Option<CacheAuthConfig>,
     cache_refresh_interval: Option<Duration>,
+    auth_max_staleness: Option<Duration>,
     cluster: ClusterHandle,
     applier: Arc<dyn SnapshotApplier>,
     fallback_poll_interval: Duration,
@@ -333,6 +352,7 @@ impl SnapshotSyncService {
             cache_path,
             cache_auth: None,
             cache_refresh_interval: None,
+            auth_max_staleness: None,
             cluster,
             applier,
             fallback_poll_interval: DEFAULT_FALLBACK_POLL_INTERVAL,
@@ -400,6 +420,15 @@ impl SnapshotSyncService {
         self
     }
 
+    /// Coordinate periodic freshness polls with Worker authorization max staleness
+    /// so healthy unchanged clusters renew authorization well before expiry (R5-6).
+    pub fn with_auth_max_staleness(mut self, max_staleness: Duration) -> Self {
+        if !max_staleness.is_zero() {
+            self.auth_max_staleness = Some(max_staleness);
+        }
+        self
+    }
+
     fn effective_cache_refresh_secs(&self) -> u64 {
         if let Some(d) = self.cache_refresh_interval {
             return d.as_secs();
@@ -413,14 +442,20 @@ impl SnapshotSyncService {
     }
 
     fn effective_fallback_poll_interval(&self) -> Duration {
-        let base = self.fallback_poll_interval;
-        match &self.cache_auth {
-            Some(cfg) if cfg.max_age.as_secs() > 0 => {
-                let cap = Duration::from_secs((cfg.max_age.as_secs() / 3).max(1));
-                base.min(cap)
-            }
-            _ => base,
+        let mut interval = self.fallback_poll_interval;
+        if let Some(cfg) = &self.cache_auth
+            && cfg.max_age.as_secs() > 0
+        {
+            let cap = Duration::from_secs((cfg.max_age.as_secs() / 3).max(1));
+            interval = interval.min(cap);
         }
+        if let Some(auth_max) = self.auth_max_staleness
+            && auth_max.as_secs() > 0
+        {
+            let cap = Duration::from_secs((auth_max.as_secs() / 3).max(1));
+            interval = interval.min(cap);
+        }
+        interval
     }
 
     fn persist_cache_bytes(&self, bytes: &[u8]) {
@@ -488,8 +523,22 @@ impl SnapshotSyncService {
             return Ok(None);
         }
         let meta = std::fs::metadata(path)?;
-        if meta.len() as usize > MAX_CACHE_FILE_BYTES {
-            return Err(SnapshotSyncError::Oversized(MAX_CACHE_FILE_BYTES));
+        // Peek magic bytes first so historical RHC1 JSON files (whose JSON byte-array
+        // representation can exceed MAX_CACHE_FILE_BYTES) can still be read for migration,
+        // while compact RHC2 files stay strictly bounded by MAX_CACHE_FILE_BYTES (R5-3).
+        let is_legacy_magic = {
+            use std::io::Read;
+            let mut f = std::fs::File::open(path)?;
+            let mut hdr = [0u8; 4];
+            f.read_exact(&mut hdr).is_ok() && &hdr == CACHE_MAGIC_V1_LEGACY
+        };
+        let file_limit = if is_legacy_magic {
+            MAX_LEGACY_RHC1_FILE_BYTES
+        } else {
+            MAX_CACHE_FILE_BYTES
+        };
+        if meta.len() as usize > file_limit {
+            return Err(SnapshotSyncError::Oversized(file_limit));
         }
         let raw = std::fs::read(path)?;
         let migrated_from_legacy = raw.starts_with(CACHE_MAGIC_V1_LEGACY);
@@ -1126,11 +1175,36 @@ mod tests {
             open_cache_envelope_with_timestamp(&cfg_a, &legacy_raw).unwrap();
         assert_eq!(opened_legacy, br#"{"legacy":true}"#);
         assert_eq!(ts_legacy, now);
+
+        // Legacy RHC1 compact binary envelope (produced by Round 4 commit 56962f2)
+        // must also decrypt cleanly and migrate to RHC2 (R5-3).
+        let mut r4_plain = Vec::new();
+        r4_plain.push(CACHE_INNER_VERSION);
+        r4_plain.extend_from_slice(&now.to_be_bytes());
+        r4_plain.extend_from_slice(br#"{"round4_binary":true}"#);
+        let r4_nonce = [0x88u8; CACHE_NONCE_LEN];
+        let r4_ct = cipher
+            .encrypt(
+                Nonce::from_slice(&r4_nonce),
+                Payload {
+                    msg: &r4_plain,
+                    aad: &aad,
+                },
+            )
+            .unwrap();
+        let mut r4_raw = Vec::new();
+        r4_raw.extend_from_slice(CACHE_MAGIC_V1_LEGACY);
+        r4_raw.extend_from_slice(&r4_nonce);
+        r4_raw.extend_from_slice(&r4_ct);
+        let (opened_r4, ts_r4) = open_cache_envelope_with_timestamp(&cfg_a, &r4_raw).unwrap();
+        assert_eq!(opened_r4, br#"{"round4_binary":true}"#);
+        assert_eq!(ts_r4, now);
     }
 
     #[test]
-    fn short_cache_lifetime_clamps_refresh_and_poll_intervals() {
-        // R4-13: A 45-second cache lifetime must refresh (< 45s) and poll (< 45s).
+    fn short_cache_lifetime_and_auth_staleness_clamp_refresh_and_poll_intervals() {
+        // R4-13 & R5-6: Short cache lifetimes AND short worker_auth_max_staleness_secs
+        // must clamp the periodic fallback poll interval below expiry.
         struct NoopApplier;
         impl SnapshotApplier for NoopApplier {
             fn apply_snapshot_json(&self, _: &[u8]) -> Result<AppliedSnapshot, String> {
@@ -1152,6 +1226,12 @@ mod tests {
         });
         assert_eq!(svc.effective_cache_refresh_secs(), 11);
         assert_eq!(svc.effective_fallback_poll_interval(), Duration::from_secs(15));
+
+        let strict_auth_svc = svc.with_auth_max_staleness(Duration::from_secs(10));
+        assert_eq!(
+            strict_auth_svc.effective_fallback_poll_interval(),
+            Duration::from_secs(3)
+        );
     }
 
     #[test]

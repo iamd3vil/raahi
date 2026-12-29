@@ -18,8 +18,8 @@ use raahi_core::SsoConfig;
 use serde::{Deserialize, Serialize};
 
 use crate::auth::{
-    MintedClusterSession, SESSION_TTL_SECS, cookie_value, is_https, random_hex, session_cookie,
-    start_session,
+    MintedClusterSession, SESSION_TTL_SECS, cookie_value, is_https, mint_sso_session_atomic,
+    random_hex, reconcile_primary_auth_if_stale, session_cookie,
 };
 use crate::error::{ApiError, ApiResult};
 use crate::{AppState, digest_eq};
@@ -205,6 +205,7 @@ fn ui_error(msg: &str) -> Response {
 
 /// Begin the login: stash state/nonce/PKCE and redirect to the provider.
 pub async fn start(State(s): State<AppState>, headers: HeaderMap) -> ApiResult<Response> {
+    reconcile_primary_auth_if_stale(&s).await?;
     let cfg = s
         .auth
         .current_sso()
@@ -402,63 +403,24 @@ async fn resolve_and_start_session(
         return Ok(session_cookie(headers, &minted.session_token, SESSION_TTL_SECS));
     }
 
-    // Re-validate active SSO policy immediately before resolving/minting a Primary-local
-    // session so disabling or rotating SSO mid-callback cannot mint a session (R4-2).
+    // Atomically validate persisted SSO policy, resolve/auto-provision the user,
+    // insert the durable session, and bump `settings.auth_version` in one SQLite
+    // write transaction (closes R5-7 policy-change race).
     let expected_digest = sso_policy_digest(cfg);
-    let still_active = s
-        .auth
-        .current_sso()
-        .is_some_and(|live| digest_eq(&sso_policy_digest(&live), &expected_digest));
-    if !still_active {
-        return Err("SSO configuration changed or was disabled during sign-in".into());
+    let name = claims
+        .name
+        .clone()
+        .or_else(|| claims.preferred_username.clone())
+        .unwrap_or_default();
+    match mint_sso_session_atomic(s, email, &name, &expected_digest, None).await {
+        Ok(Ok(minted)) => Ok(session_cookie(
+            headers,
+            &minted.session_token,
+            SESSION_TTL_SECS,
+        )),
+        Ok(Err(msg)) => Err(msg),
+        Err(e) => Err(format!("could not create a session: {e:?}")),
     }
-
-    let user = if let Some(u) = s
-        .store
-        .get_user_by_email(email)
-        .await
-        .map_err(|e| e.to_string())?
-    {
-        u
-    } else {
-        let Some(role) = cfg.auto_provision_role else {
-            return Err(format!(
-                "no Raahi account for {email}; ask an admin to add you"
-            ));
-        };
-        if !cfg.domain_allowed(email) {
-            return Err(format!("{email} is not in an allowed domain"));
-        }
-        let name = claims
-            .name
-            .clone()
-            .or_else(|| claims.preferred_username.clone())
-            .unwrap_or_default();
-        crate::mark_auth_mutation_pending(s);
-        let user = s
-            .store
-            .create_user(email, name.trim(), role, None)
-            .await
-            .map_err(|e| e.to_string())?;
-        s.auth
-            .has_users
-            .store(true, std::sync::atomic::Ordering::Relaxed);
-        s.auth.bump_auth_generation();
-        crate::notify_auth_changed(s).await;
-        tracing::info!("sso: auto-provisioned {} as {}", user.email, role.as_str());
-        user
-    };
-    // Final check immediately before minting the durable session (R4-2).
-    let still_active_final = s
-        .auth
-        .current_sso()
-        .is_some_and(|live| digest_eq(&sso_policy_digest(&live), &expected_digest));
-    if !still_active_final {
-        return Err("SSO configuration changed or was disabled during sign-in".into());
-    }
-    start_session(s, headers, &user)
-        .await
-        .map_err(|e| format!("could not create a session: {e:?}"))
 }
 
 /// Provider redirect target: exchange the code, verify the id_token, sign in.
@@ -492,6 +454,10 @@ async fn callback_inner(s: &AppState, headers: &HeaderMap, q: CallbackQuery) -> 
     };
     if !digest_eq(&flow.state, &state) {
         return ui_error("sign-in expired or state mismatch; try again");
+    }
+    if let Err(err) = reconcile_primary_auth_if_stale(s).await {
+        tracing::error!("sso callback auth reconciliation failed: {err:?}");
+        return ui_error("SSO temporarily unavailable; try again");
     }
     let Some(cfg) = s.auth.current_sso() else {
         return ui_error("SSO is not configured");
@@ -833,6 +799,8 @@ mod tests {
             snapshot_dirty: Arc::new(AtomicBool::new(false)),
             published_cfg_version: Arc::new(AtomicU64::new(0)),
             published_cert_version: Arc::new(AtomicU64::new(0)),
+            published_auth_version: Arc::new(AtomicU64::new(0)),
+            snapshot_builds: Arc::new(AtomicU64::new(0)),
             snapshot_notify: Arc::new(Notify::new()),
             sync_status: Arc::new(raahi_cluster::SnapshotSyncStatus::default()),
             listener_restart_required: Arc::new(AtomicBool::new(false)),

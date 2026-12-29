@@ -579,10 +579,12 @@ impl Store {
     }
 
     pub async fn set_admin_token_hash(&self, hash: Option<&str>) -> Result<(), StoreError> {
-        sqlx::query("UPDATE settings SET admin_token_hash = ? WHERE id = 1")
-            .bind(hash)
-            .execute(&self.pool)
-            .await?;
+        sqlx::query(
+            "UPDATE settings SET admin_token_hash = ?, auth_version = auth_version + 1 WHERE id = 1",
+        )
+        .bind(hash)
+        .execute(&self.pool)
+        .await?;
         Ok(())
     }
 

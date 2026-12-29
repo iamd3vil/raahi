@@ -230,11 +230,17 @@ fn validate_cluster_settings(
     primary_url: Option<&str>,
     peer_admin_url: Option<&str>,
     allow_insecure_http: bool,
+    acme_alpn_min_peers: usize,
 ) -> anyhow::Result<(Option<String>, Option<String>)> {
     let clustered = gossip_addr.is_some() || role != ClusterRole::Standalone;
     if clustered && cluster_secret.is_none_or(|s| s.trim().is_empty()) {
         anyhow::bail!(
             "--cluster-secret (or RAAHI_CLUSTER_SECRET / --cluster-secret-file) is required when clustering or gossip is enabled"
+        );
+    }
+    if acme_alpn_min_peers > 0 && gossip_addr.is_none() {
+        anyhow::bail!(
+            "--acme-alpn-min-peers={acme_alpn_min_peers} requires --gossip-addr to be configured"
         );
     }
 
@@ -392,6 +398,7 @@ fn main() -> anyhow::Result<()> {
         cli.primary_url.as_deref(),
         cli.peer_admin_url.as_deref(),
         cli.allow_insecure_cluster_http,
+        cli.acme_alpn_min_peers,
     )?;
     let cluster_node_id = cli
         .cluster_node_id
@@ -506,9 +513,9 @@ fn main() -> anyhow::Result<()> {
         cluster_handle.set_incarnation(&primary_incarnation);
     }
 
-    // Wire ACME TLS-ALPN-01 propagation barrier when gossip is enabled so Primary
-    // waits for live peers to acknowledge the exact challenge digest before calling set_ready().
-    if cluster_handle.is_enabled() {
+    // Wire ACME TLS-ALPN-01 propagation barrier whenever gossip is enabled or a
+    // positive minimum peer count is configured so Primary never bypasses it (R5-4).
+    if cluster_handle.is_enabled() || cli.acme_alpn_min_peers > 0 {
         let barrier_cluster = cluster_handle.clone();
         alpn_challenges.set_propagation_barrier(Arc::new(move |domain: &str, expected_digest: &str| {
             let cluster = barrier_cluster.clone();
@@ -663,6 +670,7 @@ fn main() -> anyhow::Result<()> {
     let http3_enabled = cli.http3.unwrap_or(settings.http3_enabled);
     let http3_bind_addr = resolve_http3_bind_addr(http3_enabled, https_addr.as_deref())?;
     let http3_alt_svc = http3_bind_addr.and_then(|addr| alt_svc_header_for_addr(&addr.to_string()));
+    let http3_active = Arc::new(AtomicBool::new(false));
     let split_counter = Arc::new(AtomicUsize::new(0));
 
     let proxy = RaahiProxy {
@@ -671,6 +679,7 @@ fn main() -> anyhow::Result<()> {
         log_tx: log_tx.clone(),
         split_counter: split_counter.clone(),
         http3_alt_svc: http3_alt_svc.clone(),
+        http3_active: http3_bind_addr.map(|_| http3_active.clone()),
     };
     let threads = cli.threads.unwrap_or_else(|| {
         std::thread::available_parallelism()
@@ -705,6 +714,7 @@ fn main() -> anyhow::Result<()> {
             log_tx,
             split_counter,
             http3_alt_svc,
+            http3_active: Some(http3_active.clone()),
         };
         let mut h3_svc = background_service(
             "http3",
@@ -714,7 +724,8 @@ fn main() -> anyhow::Result<()> {
                 server.configuration.clone(),
                 h3_proxy,
             )
-            .with_bind_failed_flag(http3_bind_failed.clone()),
+            .with_bind_failed_flag(http3_bind_failed.clone())
+            .with_active_flag(http3_active),
         );
         h3_svc.threads = Some(threads);
         server.add_service(h3_svc);
@@ -800,7 +811,8 @@ fn main() -> anyhow::Result<()> {
             cluster_handle,
             snapshot_applier,
         )
-        .with_status(sync_status);
+        .with_status(sync_status)
+        .with_auth_max_staleness(Duration::from_secs(cli.worker_auth_max_staleness_secs));
         if let Some(ca) = cache_auth {
             bg_sync = bg_sync.with_cache_auth(ca);
         }
@@ -897,18 +909,27 @@ mod tests {
         );
         // Standalone without gossip succeeds without a cluster secret.
         assert!(
-            validate_cluster_settings(ClusterRole::Standalone, None, None, None, None, false)
+            validate_cluster_settings(ClusterRole::Standalone, None, None, None, None, false, 0)
                 .is_ok()
         );
 
         // Clustering/gossip MUST require a secret.
         let addr: SocketAddr = "127.0.0.1:7946".parse().unwrap();
         assert!(
-            validate_cluster_settings(ClusterRole::Standalone, Some(addr), None, None, None, false)
-                .is_err()
+            validate_cluster_settings(
+                ClusterRole::Standalone,
+                Some(addr),
+                None,
+                None,
+                None,
+                false,
+                0,
+            )
+            .is_err()
         );
         assert!(
-            validate_cluster_settings(ClusterRole::Primary, None, None, None, None, false).is_err()
+            validate_cluster_settings(ClusterRole::Primary, None, None, None, None, false, 0)
+                .is_err()
         );
         assert!(
             validate_cluster_settings(
@@ -918,8 +939,35 @@ mod tests {
                 Some("http://127.0.0.1:9080"),
                 None,
                 false,
+                0,
             )
             .is_err()
+        );
+
+        // R5-4: --acme-alpn-min-peers > 0 without --gossip-addr must fail startup validation!
+        assert!(
+            validate_cluster_settings(
+                ClusterRole::Primary,
+                None,
+                Some("secret"),
+                None,
+                None,
+                false,
+                2,
+            )
+            .is_err()
+        );
+        assert!(
+            validate_cluster_settings(
+                ClusterRole::Primary,
+                Some(addr),
+                Some("secret"),
+                None,
+                None,
+                false,
+                2,
+            )
+            .is_ok()
         );
 
         // Non-loopback plaintext HTTP rejected unless --allow-insecure-cluster-http is set (R2-7).
@@ -931,6 +979,7 @@ mod tests {
                 Some("http://10.0.0.5:9080"),
                 None,
                 false,
+                0,
             )
             .is_err()
         );
@@ -942,6 +991,7 @@ mod tests {
                 Some("http://10.0.0.5:9080"),
                 None,
                 true,
+                0,
             )
             .is_ok()
         );
@@ -953,6 +1003,7 @@ mod tests {
                 Some("https://10.0.0.5:9080"),
                 None,
                 false,
+                0,
             )
             .is_ok()
         );

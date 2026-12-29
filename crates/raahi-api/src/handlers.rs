@@ -173,6 +173,7 @@ mod static_authorization_tests {
                 role,
                 method: AuthMethod::Session,
                 user: None,
+                session_hash: None,
             };
             assert!(authorize_service_write(&principal, &proxy, None).is_ok());
             for (spec, stored) in [
@@ -1794,6 +1795,8 @@ mod settings_tests {
             snapshot_build_lock: Arc::new(tokio::sync::Mutex::new(())),
             published_cfg_version: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             published_cert_version: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            published_auth_version: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            snapshot_builds: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             snapshot_notify: Arc::new(tokio::sync::Notify::new()),
             snapshot_dirty: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             sync_status: Arc::new(raahi_cluster::SnapshotSyncStatus::default()),

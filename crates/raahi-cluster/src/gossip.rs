@@ -558,6 +558,8 @@ struct SyncState {
     peer_kv_versions: HashMap<(String, String), Version>,
     /// Retained purge generation history keyed by incarnation `"{node_id}:{gen}"`.
     peer_purge_gens: HashMap<String, u64>,
+    /// Rotating offset for fair login-failure clear tombstone encoding (R5-10).
+    login_tombstone_rotation: usize,
     /// Per-peer installed ALPN domain -> `(kv_version, Some(cert_digest) if valid & installed)`.
     peer_alpn_installed: HashMap<String, BTreeMap<String, (Version, Option<String>)>>,
     live_peer_ids: HashSet<String>,
@@ -585,6 +587,7 @@ impl SyncState {
             peer_rl_versions: HashMap::new(),
             peer_kv_versions: HashMap::new(),
             peer_purge_gens: HashMap::new(),
+            login_tombstone_rotation: 0,
             peer_alpn_installed: HashMap::new(),
             live_peer_ids: HashSet::new(),
         }
@@ -706,6 +709,11 @@ async fn sync_once(
     let cert_ver = handle.inner.cert_version.load(Ordering::Acquire);
     let purge_gen = handle.inner.purge_gen.load(Ordering::Acquire);
 
+    // Distributed rate-limit gossip key format (v1 clustering wire contract, R5-8):
+    //   `rl:<plugin_id>:<sender_instance>:<epoch>`
+    // Homogeneous clusters emit this 4-part format; receivers also accept legacy 3-part
+    // `rl:<plugin_id>:<epoch>` keys as a fallback. Upgrading across an incompatible pre-release
+    // gossip schema requires a coordinated rollout.
     let rl_exports = bridges.rate_limit.export_local(MAX_EXPORT_KEYS_PER_PLUGIN);
     let mut new_rl: HashMap<String, String> = HashMap::new();
     for item in rl_exports {
@@ -724,7 +732,12 @@ async fn sync_once(
     let mut new_lf: HashMap<String, String> = HashMap::new();
     if !lf_counts.is_empty() {
         let key = format!("{PREFIX_LOGIN_FAILURE}{lf_epoch}");
-        new_lf.insert(key, encode_login_counts(&lf_counts, MAX_KV_PAYLOAD_BYTES));
+        let rotation = state.login_tombstone_rotation;
+        state.login_tombstone_rotation = state.login_tombstone_rotation.wrapping_add(7);
+        new_lf.insert(
+            key,
+            encode_login_counts(&lf_counts, MAX_KV_PAYLOAD_BYTES, rotation),
+        );
     }
 
     let local_revs = bridges.session_revocations.export_local();

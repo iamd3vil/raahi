@@ -23,7 +23,10 @@ use tokio_stream::Stream;
 use tokio_stream::wrappers::BroadcastStream;
 
 use crate::AppState;
-use crate::auth::{MintedClusterSession, mint_authoritative_session, verify_credentials_and_mint};
+use crate::auth::{
+    MintedClusterSession, mint_sso_session_atomic, reconcile_primary_auth_if_stale,
+    verify_credentials_and_mint,
+};
 use crate::error::{ApiError, ApiResult};
 
 /// Middleware protecting privileged Primary replication & auth RPC endpoints
@@ -129,7 +132,23 @@ pub async fn worker_read_only_guard(
 /// config/auth revisions are ahead of the published snapshot or rebuilding fails (R3-3, R4-1).
 /// Recovery uses the unified `publish_cluster_snapshot` path so gossip & SSE also update (R4-8).
 pub async fn snapshot(State(s): State<AppState>, headers: HeaderMap) -> ApiResult<Response> {
-    let snap = if crate::snapshot_needs_publish(&s) {
+    let needs_publish = match crate::snapshot_needs_publish(&s).await {
+        Ok(flag) => flag,
+        Err(err) => {
+            tracing::warn!(
+                "refusing stale snapshot while checking authoritative auth revision: {err:?}"
+            );
+            return Ok((
+                StatusCode::SERVICE_UNAVAILABLE,
+                [(CACHE_CONTROL, "no-store")],
+                Json(json!({
+                    "error": "authoritative cluster snapshot status could not be verified"
+                })),
+            )
+                .into_response());
+        }
+    };
+    let snap = if needs_publish {
         match crate::publish_cluster_snapshot(&s, true, true).await {
             Ok(fresh) => fresh,
             Err(err) => {
@@ -288,7 +307,8 @@ pub async fn sso_resolve(
     if email.is_empty() {
         return Err(ApiError::BadRequest("email is required".into()));
     }
-    let Some(active_cfg) = s.auth.sso.load().as_ref().clone() else {
+    reconcile_primary_auth_if_stale(&s).await?;
+    let Some(active_cfg) = s.auth.current_sso() else {
         return Err(ApiError::Forbidden("SSO is disabled on primary".into()));
     };
     let expected_digest = crate::sso::sso_policy_digest(&active_cfg);
@@ -300,41 +320,16 @@ pub async fn sso_resolve(
             "SSO configuration has changed or been disabled; restart sign-in".into(),
         ));
     }
-    let user = if let Some(existing) = s.store.get_user_by_email(email).await? {
-        existing
-    } else {
-        let Some(allowed_role) = active_cfg.auto_provision_role else {
-            return Err(ApiError::BadRequest(
-                "SSO auto-provisioning is disabled".into(),
-            ));
-        };
-        if !active_cfg.domain_allowed(email) {
-            return Err(ApiError::BadRequest(format!(
-                "{email} is not in an allowed domain"
-            )));
+    match mint_sso_session_atomic(&s, email, &body.name, &expected_digest, Some(body.role)).await? {
+        Ok(minted) => Ok(Json(minted)),
+        Err(reason) => {
+            if reason.contains("changed or was disabled") {
+                Err(ApiError::Forbidden(reason))
+            } else {
+                Err(ApiError::BadRequest(reason))
+            }
         }
-        let effective_role = allowed_role.min(body.role);
-        crate::mark_auth_mutation_pending(&s);
-        let user = s
-            .store
-            .create_user(email, body.name.trim(), effective_role, None)
-            .await?;
-        s.auth.has_users.store(true, Ordering::Relaxed);
-        s.auth.bump_auth_generation();
-        user
-    };
-    // Final SSO policy re-validation right before minting an authoritative session (R4-2).
-    let still_active = s
-        .auth
-        .current_sso()
-        .is_some_and(|live| crate::digest_eq(&crate::sso::sso_policy_digest(&live), &expected_digest));
-    if !still_active {
-        return Err(ApiError::Forbidden(
-            "SSO configuration changed or was disabled during sign-in".into(),
-        ));
     }
-    let minted = mint_authoritative_session(&s, &user).await?;
-    Ok(Json(minted))
 }
 
 #[derive(Deserialize)]
@@ -386,7 +381,6 @@ pub async fn auth_logout(
     State(s): State<AppState>,
     Json(body): Json<InternalLogoutBody>,
 ) -> ApiResult<Json<Value>> {
-    crate::mark_auth_mutation_pending(&s);
     if !body.sid.is_empty() && body.exp_unix > 0 {
         s.auth.revoke_session(&body.sid, body.exp_unix);
     }
@@ -421,6 +415,7 @@ pub async fn status(State(s): State<AppState>) -> Json<Value> {
     } else {
         s.cert_version.load(Ordering::Acquire)
     };
+    let snapshot_dirty = crate::snapshot_needs_publish(&s).await.unwrap_or(true);
     Json(json!({
         "node_id": s.cluster.node_id(),
         "role": s.cluster.role(),
@@ -434,7 +429,7 @@ pub async fn status(State(s): State<AppState>) -> Json<Value> {
         "listener_restart_required": readiness.listener_restart_required,
         "listener_drift_reasons": readiness.listener_drift_reasons,
         "http3_bind_failed": readiness.http3_bind_failed,
-        "snapshot_dirty": crate::snapshot_needs_publish(&s),
+        "snapshot_dirty": snapshot_dirty,
         "incarnation": incarnation,
         "primary_url": s.primary_url,
         "config_version": config_version,

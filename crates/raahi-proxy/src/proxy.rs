@@ -3,7 +3,7 @@
 //! rewriting, and access logging. Reads the hot-swappable [`ConfigHandle`] each request.
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use async_trait::async_trait;
@@ -33,6 +33,23 @@ pub struct RaahiProxy {
     pub split_counter: Arc<AtomicUsize>,
     /// Optional `Alt-Svc` header value advertised on TLS responses (e.g. `h3=":8443"; ma=86400`).
     pub http3_alt_svc: Option<String>,
+    /// Optional runtime activity flag set by [`crate::Http3Service`] while bound; when
+    /// `Some(flag)` and `false`, `Alt-Svc` advertisement is suppressed (R5-11).
+    pub http3_active: Option<Arc<AtomicBool>>,
+}
+
+impl RaahiProxy {
+    /// Returns the `Alt-Svc` header value only if HTTP/3 is configured and currently active.
+    pub fn effective_http3_alt_svc(&self) -> Option<&str> {
+        if self
+            .http3_active
+            .as_ref()
+            .is_some_and(|active| !active.load(Ordering::Acquire))
+        {
+            return None;
+        }
+        self.http3_alt_svc.as_deref()
+    }
 }
 
 /// Format an `Alt-Svc` header value advertising HTTP/3 on the port of `addr`.
@@ -469,7 +486,7 @@ impl ProxyHttp for RaahiProxy {
                 }
             }
             if ctx.is_tls
-                && let Some(alt_svc) = self.http3_alt_svc.as_deref()
+                && let Some(alt_svc) = self.effective_http3_alt_svc()
                 && !r
                     .headers
                     .iter()
@@ -685,7 +702,7 @@ impl ProxyHttp for RaahiProxy {
         }
         if ctx.is_tls
             && !upstream_response.headers.contains_key("alt-svc")
-            && let Some(alt_svc) = self.http3_alt_svc.as_deref()
+            && let Some(alt_svc) = self.effective_http3_alt_svc()
         {
             let _ = upstream_response.insert_header("alt-svc", alt_svc);
         }

@@ -202,6 +202,11 @@ pub struct AuthState {
     /// Whether any user rows exist (auth is enforced iff token or users).
     pub has_users: AtomicBool,
     pub sso: ArcSwap<Option<SsoConfig>>,
+    /// Highest SQLite `settings.auth_version` reconciled into Primary's live
+    /// `admin_hash` / `has_users` / `sso` fields (eliminates post-cancellation
+    /// divergence between SQLite and Primary memory, R5-2).
+    primary_auth_version: AtomicU64,
+    primary_reconcile_lock: Mutex<()>,
     /// Atomic replicated auth view on Workers (single ArcSwap swap on update).
     worker_view: ArcSwap<WorkerAuthView>,
     /// Unix timestamp of the last authoritative confirmation from Primary (or cached
@@ -259,6 +264,8 @@ impl AuthState {
             admin_hash: ArcSwap::from_pointee(admin_hash),
             has_users: AtomicBool::new(has_users),
             sso: ArcSwap::from_pointee(sso),
+            primary_auth_version: AtomicU64::new(0),
+            primary_reconcile_lock: Mutex::new(()),
             worker_view: ArcSwap::from_pointee(WorkerAuthView::default()),
             auth_confirmed_unix: AtomicU64::new(0),
             auth_confirmed_instant: Mutex::new(None),
@@ -620,11 +627,82 @@ impl AuthState {
         *self.discovery.lock().unwrap() = None;
     }
 
+    /// Highest SQLite `settings.auth_version` reflected in Primary's in-memory auth state.
+    pub fn primary_auth_version(&self) -> u64 {
+        self.primary_auth_version.load(Ordering::Acquire)
+    }
+
+    /// Reconcile Primary/Standalone in-memory authorization fields (`admin_hash`,
+    /// `has_users`, `sso`) from committed SQLite state if `auth_version` is newer
+    /// (prevents cancelled handlers from leaving Primary auth stale, R5-2).
+    pub fn reconcile_primary_auth_fields(
+        &self,
+        auth_version: u64,
+        admin_hash: Option<String>,
+        has_users: bool,
+        sso: Option<SsoConfig>,
+    ) {
+        if self.worker_mode {
+            return;
+        }
+        let _guard = self.primary_reconcile_lock.lock().unwrap();
+        let current_ver = self.primary_auth_version.load(Ordering::Acquire);
+        if auth_version < current_ver {
+            return;
+        }
+        let mut changed = false;
+        if self.admin_hash.load().as_ref() != &admin_hash {
+            self.admin_hash.store(Arc::new(admin_hash));
+            changed = true;
+        }
+        if self.has_users.load(Ordering::Acquire) != has_users {
+            self.has_users.store(has_users, Ordering::Release);
+            changed = true;
+        }
+        let prev_sso_digest = self
+            .sso
+            .load()
+            .as_ref()
+            .as_ref()
+            .map(crate::sso::sso_policy_digest);
+        let new_sso_digest = sso.as_ref().map(crate::sso::sso_policy_digest);
+        if prev_sso_digest != new_sso_digest {
+            self.set_sso(sso);
+            changed = true;
+        }
+        self.primary_auth_version
+            .store(auth_version, Ordering::Release);
+        drop(_guard);
+        if changed {
+            self.bump_auth_generation();
+        }
+    }
+
+    /// Reconcile Primary's in-memory auth state from a freshly built [`ClusterAuthSnapshot`].
+    pub fn reconcile_primary_auth_snapshot(&self, snap: &ClusterAuthSnapshot, auth_version: u64) {
+        self.reconcile_primary_auth_fields(
+            auth_version,
+            snap.admin_token_hash.clone(),
+            snap.has_users,
+            snap.sso.clone(),
+        );
+    }
+
     pub(crate) fn seal_cluster_session(&self, user: &User) -> Option<(String, String, u64)> {
-        let key = self.cluster_session_key?;
         let sid = random_hex(16);
-        let sid_hash = sha256_hex(&sid);
         let exp_unix = now_unix_secs().saturating_add(SESSION_TTL_SECS as u64);
+        let (cookie, sid_hash) = self.seal_cluster_session_with_sid(user, sid, exp_unix)?;
+        Some((cookie, sid_hash, exp_unix))
+    }
+
+    pub(crate) fn seal_cluster_session_with_sid(
+        &self,
+        user: &User,
+        sid: String,
+        exp_unix: u64,
+    ) -> Option<(String, String)> {
+        let key = self.cluster_session_key?;
+        let sid_hash = sha256_hex(&sid);
         let claims = ClusterSessionClaims {
             cluster_id: self.cluster_id.clone(),
             sid,
@@ -646,7 +724,11 @@ impl AuthState {
         raw.extend_from_slice(&nonce_bytes);
         raw.extend_from_slice(&ciphertext);
         let encoded = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(&raw);
-        Some((format!("{CLUSTER_SESSION_PREFIX}{encoded}"), sid_hash, exp_unix))
+        Some((format!("{CLUSTER_SESSION_PREFIX}{encoded}"), sid_hash))
+    }
+
+    pub(crate) fn has_cluster_session_key(&self) -> bool {
+        self.cluster_session_key.is_some()
     }
 
     pub(crate) fn open_cluster_session(&self, cookie: &str) -> Option<ClusterSessionClaims> {
@@ -962,6 +1044,10 @@ pub struct Principal {
     pub role: Role,
     pub method: AuthMethod,
     pub user: Option<User>,
+    /// Verified active session token hash (for mandatory session checks on sensitive
+    /// self-service mutations like `change_password`, R5-5).
+    #[serde(skip)]
+    pub(crate) session_hash: Option<String>,
 }
 
 fn unauthorized(msg: &str) -> Response {
@@ -1055,6 +1141,25 @@ pub fn required_role(method: &Method, path: &str, query: Option<&str>) -> Role {
     if is_read { Role::Viewer } else { Role::Editor }
 }
 
+/// Reconcile Primary/Standalone in-memory `AuthState` whenever SQLite's committed
+/// `settings.auth_version` is ahead of memory (R5-2). Cheap PK lookup on admin requests.
+pub(crate) async fn reconcile_primary_auth_if_stale(state: &AppState) -> ApiResult<()> {
+    if state.cluster.role() == ClusterRole::Worker {
+        return Ok(());
+    }
+    let db_ver = state.store.auth_version().await?;
+    if db_ver > state.auth.primary_auth_version() {
+        let snap = state.store.read_primary_auth_snapshot().await?;
+        state.auth.reconcile_primary_auth_fields(
+            snap.auth_version,
+            snap.admin_token_hash,
+            snap.has_users,
+            snap.sso,
+        );
+    }
+    Ok(())
+}
+
 /// Takes headers and query (not the request) so the future stays `Send`: the body
 /// type is not `Sync`, and a `&Request` would be held across the session lookup.
 pub(crate) async fn authenticate(
@@ -1062,12 +1167,17 @@ pub(crate) async fn authenticate(
     headers: &HeaderMap,
     query: Option<&str>,
 ) -> Result<Principal, Response> {
-    if state.cluster.role() == ClusterRole::Worker && state.auth.is_auth_stale() {
-        return Err((
-            StatusCode::SERVICE_UNAVAILABLE,
-            Json(json!({ "error": "worker authorization state is stale; primary unreachable" })),
-        )
-            .into_response());
+    if state.cluster.role() == ClusterRole::Worker {
+        if state.auth.is_auth_stale() {
+            return Err((
+                StatusCode::SERVICE_UNAVAILABLE,
+                Json(json!({ "error": "worker authorization state is stale; primary unreachable" })),
+            )
+                .into_response());
+        }
+    } else if let Err(err) = reconcile_primary_auth_if_stale(state).await {
+        tracing::error!("primary auth reconciliation failed: {err:?}");
+        return Err(err.into_response());
     }
 
     if !state.auth.enabled() {
@@ -1075,6 +1185,7 @@ pub(crate) async fn authenticate(
             role: Role::Admin,
             method: AuthMethod::Open,
             user: None,
+            session_hash: None,
         });
     }
 
@@ -1085,6 +1196,7 @@ pub(crate) async fn authenticate(
                 role: Role::Admin,
                 method: AuthMethod::Token,
                 user: None,
+                session_hash: None,
             }),
             _ => Err(unauthorized("invalid admin token")),
         };
@@ -1123,6 +1235,7 @@ pub(crate) async fn authenticate(
                 role: user.role,
                 method: AuthMethod::Session,
                 user: Some(user),
+                session_hash: Some(sid_hash),
             });
         }
 
@@ -1130,11 +1243,13 @@ pub(crate) async fn authenticate(
             return Err(unauthorized("session expired or invalid; sign in again"));
         }
 
-        return match state.store.session_user(&sha256_hex(&cookie)).await {
+        let local_hash = sha256_hex(&cookie);
+        return match state.store.session_user(&local_hash).await {
             Ok(Some(user)) => Ok(Principal {
                 role: user.role,
                 method: AuthMethod::Session,
                 user: Some(user),
+                session_hash: Some(local_hash),
             }),
             Ok(None) => Err(unauthorized("session expired or invalid; sign in again")),
             Err(e) => {
@@ -1251,62 +1366,6 @@ pub struct MintedClusterSession {
     pub cert_version: u64,
 }
 
-/// Mint a durable session on Primary/Standalone and return its raw token + metadata.
-///
-/// Workers MUST NEVER mint sessions locally (R2-1); they delegate to Primary instead.
-pub async fn mint_authoritative_session(
-    state: &AppState,
-    user: &User,
-) -> ApiResult<MintedClusterSession> {
-    if state.cluster.role() == ClusterRole::Worker {
-        return Err(ApiError::Internal(
-            "worker nodes must not mint sessions locally".into(),
-        ));
-    }
-    if let Some((token, sid_hash, exp_unix)) = state.auth.seal_cluster_session(user) {
-        crate::mark_auth_mutation_pending(state);
-        state
-            .store
-            .create_session(
-                &sid_hash,
-                user.id,
-                chrono::Duration::seconds(SESSION_TTL_SECS),
-            )
-            .await?;
-        state.store.touch_user_login(user.id).await?;
-        let cert_version = crate::notify_auth_changed(state).await;
-        return Ok(MintedClusterSession {
-            user: user.clone(),
-            session_token: token,
-            sid_hash,
-            expires_at_unix: exp_unix,
-            primary_incarnation: state.primary_incarnation.clone(),
-            cert_version,
-        });
-    }
-
-    let token = random_hex(32);
-    let sid_hash = sha256_hex(&token);
-    let exp_unix = now_unix_secs().saturating_add(SESSION_TTL_SECS as u64);
-    state
-        .store
-        .create_session(
-            &sid_hash,
-            user.id,
-            chrono::Duration::seconds(SESSION_TTL_SECS),
-        )
-        .await?;
-    state.store.touch_user_login(user.id).await?;
-    Ok(MintedClusterSession {
-        user: user.clone(),
-        session_token: token,
-        sid_hash,
-        expires_at_unix: exp_unix,
-        primary_incarnation: state.primary_incarnation.clone(),
-        cert_version: 0,
-    })
-}
-
 /// Conditionally mint a durable password-authenticated session ONLY if
 /// `users.password_hash` still equals `expected_hash` inside a single SQLite
 /// transaction (eliminates concurrent password-reset race, R3-2).
@@ -1321,7 +1380,6 @@ pub(crate) async fn mint_authoritative_session_if_password_matches(
         ));
     }
     if let Some((token, sid_hash, exp_unix)) = state.auth.seal_cluster_session(user) {
-        crate::mark_auth_mutation_pending(state);
         let Some(live_user) = state
             .store
             .create_session_if_password_matches(
@@ -1370,14 +1428,94 @@ pub(crate) async fn mint_authoritative_session_if_password_matches(
     }))
 }
 
-/// Create a session for `user` on Primary/Standalone and produce the matching `Set-Cookie` value.
-pub async fn start_session(
+/// Atomically validate persisted SSO policy, resolve/auto-provision the user, insert
+/// the durable session, and bump `settings.auth_version` inside a single SQLite write
+/// transaction, then seal and return the session (eliminates R5-7 policy-change race).
+pub(crate) async fn mint_sso_session_atomic(
     state: &AppState,
-    headers: &HeaderMap,
-    user: &User,
-) -> ApiResult<String> {
-    let minted = mint_authoritative_session(state, user).await?;
-    Ok(session_cookie(headers, &minted.session_token, SESSION_TTL_SECS))
+    email: &str,
+    name: &str,
+    expected_digest: &str,
+    role_cap: Option<Role>,
+) -> ApiResult<Result<MintedClusterSession, String>> {
+    if state.cluster.role() == ClusterRole::Worker {
+        return Err(ApiError::Internal(
+            "worker nodes must not mint SSO sessions locally".into(),
+        ));
+    }
+    let use_cluster_cookie = state.auth.has_cluster_session_key();
+    let sid = if use_cluster_cookie {
+        random_hex(16)
+    } else {
+        random_hex(32)
+    };
+    let sid_hash = sha256_hex(&sid);
+    let expected = expected_digest.to_string();
+
+    let tx_res = state
+        .store
+        .resolve_sso_user_and_create_session(
+            email,
+            name,
+            &sid_hash,
+            chrono::Duration::seconds(SESSION_TTL_SECS),
+            move |live_sso| {
+                let Some(mut live) = live_sso.cloned() else {
+                    return Err("SSO configuration changed or was disabled during sign-in".into());
+                };
+                if !digest_eq(&crate::sso::sso_policy_digest(&live), &expected) {
+                    return Err("SSO configuration changed or was disabled during sign-in".into());
+                }
+                if let (Some(allowed), Some(cap)) = (live.auto_provision_role, role_cap) {
+                    live.auto_provision_role = Some(allowed.min(cap));
+                }
+                Ok(live)
+            },
+        )
+        .await?;
+
+    let (user, expires_at, provisioned) = match tx_res {
+        Ok(triple) => triple,
+        Err(reason) => return Ok(Err(reason)),
+    };
+
+    if provisioned {
+        state.auth.has_users.store(true, Ordering::Release);
+        state.auth.bump_auth_generation();
+        tracing::info!(
+            "sso: auto-provisioned {} as {}",
+            user.email,
+            user.role.as_str()
+        );
+    }
+
+    let exp_unix = expires_at.timestamp().max(0) as u64;
+    let session_token = if use_cluster_cookie {
+        let Some((cookie, _)) = state
+            .auth
+            .seal_cluster_session_with_sid(&user, sid, exp_unix)
+        else {
+            return Err(ApiError::Internal("failed to seal cluster session".into()));
+        };
+        cookie
+    } else {
+        sid
+    };
+
+    let cert_version = if state.cluster.role() == ClusterRole::Primary {
+        crate::notify_auth_changed(state).await
+    } else {
+        0
+    };
+
+    Ok(Ok(MintedClusterSession {
+        user,
+        session_token,
+        sid_hash,
+        expires_at_unix: exp_unix,
+        primary_incarnation: state.primary_incarnation.clone(),
+        cert_version,
+    }))
 }
 
 /// Verify credentials against Primary's SQLite database and mint a durable session.
@@ -1623,7 +1761,6 @@ pub async fn logout(State(s): State<AppState>, headers: HeaderMap) -> ApiResult<
                     }
                 }
             } else {
-                crate::mark_auth_mutation_pending(&s);
                 s.store.delete_session(&sid_hash).await?;
                 crate::notify_auth_changed(&s).await;
             }
@@ -1654,7 +1791,7 @@ pub struct ChangePasswordBody {
 /// Self-service password change for session users. The current password is
 /// required whenever one is set (SSO-only accounts may set their first password).
 /// Conditionally updates the hash inside a single SQLite transaction only if both
-/// the verified password hash and the initiating session remain current (R4-3).
+/// the verified password hash and the mandatory initiating session remain current (R4-3, R5-5).
 pub async fn change_password(
     State(s): State<AppState>,
     Extension(p): Extension<Principal>,
@@ -1664,6 +1801,11 @@ pub async fn change_password(
     let user = p
         .user
         .ok_or_else(|| ApiError::BadRequest("password change requires a signed-in user".into()))?;
+    let Some(active_session_hash) = p.session_hash.as_deref() else {
+        return Ok(unauthorized(
+            "active session required before changing password",
+        ));
+    };
     validate_password(&body.new_password)?;
     let expected_hash = s.store.get_user_password_hash(user.id).await?;
     if let Some(hash) = expected_hash.clone()
@@ -1671,15 +1813,16 @@ pub async fn change_password(
     {
         return Err(ApiError::BadRequest("current password is incorrect".into()));
     }
-    let active_session_hash = cookie_value(&headers, SESSION_COOKIE).and_then(|c| {
-        if c.starts_with(CLUSTER_SESSION_PREFIX) {
-            s.auth
-                .open_cluster_session(&c)
-                .map(|claims| sha256_hex(&claims.sid))
-        } else {
-            Some(sha256_hex(&c))
-        }
-    });
+    // Re-check in-memory cluster session revocation/expiry after bcrypt completes
+    // (never allow a revoked cookie to skip session verification, R5-5).
+    if let Some(c) = cookie_value(&headers, SESSION_COOKIE)
+        && c.starts_with(CLUSTER_SESSION_PREFIX)
+        && s.auth.open_cluster_session(&c).is_none()
+    {
+        return Ok(unauthorized(
+            "session expired or revoked; sign in again before changing password",
+        ));
+    }
     let new_hash = hash_password(body.new_password).await?;
     let updated = s
         .store
@@ -1687,7 +1830,7 @@ pub async fn change_password(
             user.id,
             expected_hash.as_deref(),
             &new_hash,
-            active_session_hash.as_deref(),
+            active_session_hash,
         )
         .await?;
     if !updated {
@@ -1695,6 +1838,8 @@ pub async fn change_password(
             "credentials or session changed; sign in again before changing password",
         ));
     }
+    s.auth.bump_auth_generation();
+    crate::notify_auth_changed(&s).await;
     Ok(Json(json!({ "updated": true })).into_response())
 }
 
@@ -1721,12 +1866,11 @@ pub async fn create_user(
             "a password is required until SSO is configured".into(),
         ));
     }
-    crate::mark_auth_mutation_pending(&s);
     let user = s
         .store
         .create_user(&spec.email, spec.name.trim(), spec.role, hash.as_deref())
         .await?;
-    s.auth.has_users.store(true, Ordering::Relaxed);
+    s.auth.has_users.store(true, Ordering::Release);
     s.auth.bump_auth_generation();
     crate::notify_auth_changed(&s).await;
     Ok(Json(user))
@@ -1764,7 +1908,6 @@ pub async fn update_user(
         }
         _ => None,
     };
-    crate::mark_auth_mutation_pending(&s);
     let user = s
         .store
         .update_user_and_clear_sessions(
@@ -1784,12 +1927,11 @@ pub async fn update_user(
 pub async fn delete_user(State(s): State<AppState>, Path(id): Path<Id>) -> ApiResult<Json<Value>> {
     let current = s.store.get_user(id).await?.ok_or(ApiError::NotFound)?;
     ensure_not_last_admin(&s, &current, None).await?;
-    crate::mark_auth_mutation_pending(&s);
     if !s.store.delete_user(id).await? {
         return Err(ApiError::NotFound);
     }
     let remaining = s.store.count_users().await?;
-    s.auth.has_users.store(remaining > 0, Ordering::Relaxed);
+    s.auth.has_users.store(remaining > 0, Ordering::Release);
     s.auth.bump_auth_generation();
     crate::notify_auth_changed(&s).await;
     Ok(Json(json!({ "deleted": true })))
@@ -1801,7 +1943,6 @@ pub async fn delete_user(State(s): State<AppState>, Path(id): Path<Id>) -> ApiRe
 pub async fn create_admin_token(State(s): State<AppState>) -> ApiResult<Json<Value>> {
     let token = random_hex(32);
     let hash = sha256_hex(&token);
-    crate::mark_auth_mutation_pending(&s);
     s.store.set_admin_token_hash(Some(&hash)).await?;
     s.auth.admin_hash.store(Arc::new(Some(hash)));
     s.auth.bump_auth_generation();
@@ -1814,7 +1955,6 @@ pub async fn create_admin_token(State(s): State<AppState>) -> ApiResult<Json<Val
 
 /// Disable token auth. Users (if any) keep protecting the API.
 pub async fn delete_admin_token(State(s): State<AppState>) -> ApiResult<Json<Value>> {
-    crate::mark_auth_mutation_pending(&s);
     s.store.set_admin_token_hash(None).await?;
     s.auth.admin_hash.store(Arc::new(None));
     s.auth.bump_auth_generation();
@@ -1898,7 +2038,6 @@ pub async fn set_sso_config(
             .filter(|d| !d.is_empty())
             .collect(),
     };
-    crate::mark_auth_mutation_pending(&s);
     s.store.set_sso_config(Some(&cfg)).await?;
     s.auth.set_sso(Some(cfg.clone()));
     s.auth.bump_auth_generation();
@@ -1907,7 +2046,6 @@ pub async fn set_sso_config(
 }
 
 pub async fn delete_sso_config(State(s): State<AppState>) -> ApiResult<Json<Value>> {
-    crate::mark_auth_mutation_pending(&s);
     s.store.set_sso_config(None).await?;
     s.auth.set_sso(None);
     s.auth.bump_auth_generation();
@@ -2232,6 +2370,151 @@ mod tests {
             resolved.role,
             Role::Viewer,
             "R4-4: pending session must never inherit older higher replicated role"
+        );
+    }
+
+    #[tokio::test]
+    async fn revoked_cluster_session_cannot_complete_self_service_password_change() {
+        // R5-5: Revoking a clustered session after middleware auth (so open_cluster_session
+        // returns None) must NEVER disable the active-session check in change_password.
+        let store = raahi_store::Store::connect("sqlite::memory:").await.unwrap();
+        let old_hash = hash_password("initial-password-123".into()).await.unwrap();
+        let user = store
+            .create_user("selfpw@example.com", "Self", Role::Viewer, Some(&old_hash))
+            .await
+            .unwrap();
+        let config = raahi_proxy::config_handle(raahi_core::ProxyConfig::default());
+        let (_, discovery_handle, publisher, discovery_registry) =
+            raahi_discovery::DiscoveryService::new(
+                "sqlite::memory:".into(),
+                store.clone(),
+                config.clone(),
+            );
+        let (tx, _) = tokio::sync::broadcast::channel(8);
+        let (_sd_tx, sd_rx) = tokio::sync::watch::channel(false);
+        let auth = Arc::new(AuthState::with_cluster_secret(
+            None,
+            true,
+            None,
+            "cluster-pw",
+            Some("secret-pw"),
+        ));
+        let state = AppState {
+            store: store.clone(),
+            config,
+            metrics: Arc::new(raahi_proxy::Metrics::new()),
+            cert_handle: raahi_proxy::CertHandle::new(raahi_proxy::CertStore::from_certs(
+                vec![],
+                None,
+            )),
+            acme_handle: raahi_acme::AcmeHandle::default(),
+            discovery_handle,
+            discovery_registry,
+            publisher,
+            ui_dir: None,
+            auth: auth.clone(),
+            cluster: raahi_cluster::ClusterHandle::standalone("primary"),
+            peer_client: raahi_cluster::PeerClient::default_with_secret(None),
+            cluster_rpc_token: None,
+            cluster_telemetry_token: None,
+            primary_incarnation: "inc-pw".into(),
+            primary_url: None,
+            cert_version: Arc::new(AtomicU64::new(0)),
+            cluster_events_tx: tx,
+            cluster_snapshot: Arc::new(ArcSwap::from_pointee(None)),
+            applied_state: Arc::new(ArcSwap::from_pointee(
+                crate::AppliedClusterState::default(),
+            )),
+            snapshot_build_lock: Arc::new(tokio::sync::Mutex::new(())),
+            snapshot_dirty: Arc::new(AtomicBool::new(false)),
+            published_cfg_version: Arc::new(AtomicU64::new(0)),
+            published_cert_version: Arc::new(AtomicU64::new(0)),
+            published_auth_version: Arc::new(AtomicU64::new(0)),
+            snapshot_builds: Arc::new(AtomicU64::new(0)),
+            snapshot_notify: Arc::new(tokio::sync::Notify::new()),
+            sync_status: Arc::new(raahi_cluster::SnapshotSyncStatus::default()),
+            listener_restart_required: Arc::new(AtomicBool::new(false)),
+            listener_drift_reasons: Arc::new(std::sync::RwLock::new(Vec::new())),
+            http3_bind_failed: Arc::new(AtomicBool::new(false)),
+            ready: Arc::new(AtomicBool::new(true)),
+            shutdown_rx: sd_rx,
+        };
+
+        let (cookie, sid_hash, exp) = auth.seal_cluster_session(&user).unwrap();
+        let claims = auth.open_cluster_session(&cookie).unwrap();
+        store
+            .create_session(&sid_hash, user.id, chrono::Duration::hours(1))
+            .await
+            .unwrap();
+
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            axum::http::header::COOKIE,
+            format!("{SESSION_COOKIE}={cookie}").parse().unwrap(),
+        );
+
+        // Authenticate first (simulating middleware passing before concurrent logout).
+        let principal = authenticate(&state, &headers, None).await.unwrap();
+        assert_eq!(principal.session_hash.as_deref(), Some(sid_hash.as_str()));
+
+        // Case 1: Session is revoked in-memory via gossip (open_cluster_session -> None)
+        // even while DB row still exists: change_password MUST return 401!
+        auth.revoke_session(&claims.sid, exp);
+        assert!(auth.open_cluster_session(&cookie).is_none());
+        let resp = change_password(
+            State(state.clone()),
+            Extension(principal.clone()),
+            headers.clone(),
+            Json(ChangePasswordBody {
+                current_password: "initial-password-123".into(),
+                new_password: "hijacked-password-999".into(),
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            resp.status(),
+            StatusCode::UNAUTHORIZED,
+            "R5-5: revoked cluster session must return 401 and never skip session check"
+        );
+        assert_eq!(
+            store.get_user_password_hash(user.id).await.unwrap().as_deref(),
+            Some(old_hash.as_str())
+        );
+
+        // Case 2: Fresh session deleted from SQLite (even if cookie header is absent) ->
+        // mandatory active_session_hash check in SQLite still rejects with 401!
+        let (cookie2, sid_hash2, _) = auth.seal_cluster_session(&user).unwrap();
+        store
+            .create_session(&sid_hash2, user.id, chrono::Duration::hours(1))
+            .await
+            .unwrap();
+        let mut headers2 = HeaderMap::new();
+        headers2.insert(
+            axum::http::header::COOKIE,
+            format!("{SESSION_COOKIE}={cookie2}").parse().unwrap(),
+        );
+        let principal2 = authenticate(&state, &headers2, None).await.unwrap();
+        store.delete_session(&sid_hash2).await.unwrap();
+        let resp2 = change_password(
+            State(state),
+            Extension(principal2),
+            HeaderMap::new(),
+            Json(ChangePasswordBody {
+                current_password: "initial-password-123".into(),
+                new_password: "hijacked-password-999".into(),
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            resp2.status(),
+            StatusCode::UNAUTHORIZED,
+            "R5-5: deleted SQLite session must return 401 even without cookie header"
+        );
+        assert_eq!(
+            store.get_user_password_hash(user.id).await.unwrap().as_deref(),
+            Some(old_hash.as_str())
         );
     }
 }

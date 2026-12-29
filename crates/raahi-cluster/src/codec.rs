@@ -50,10 +50,16 @@ pub fn encode_counts(counts: &[(String, u32)], max_bytes: usize) -> String {
     out
 }
 
-/// Encodes login-failure `(key, count)` pairs while reserving up to 25% of
-/// `max_bytes` specifically for `count == 0` per-IP clear tombstones (`ip#gen`)
-/// so saturated high-cardinality failure lists cannot starve intentional clears (R4-12).
-pub fn encode_login_counts(counts: &[(String, u32)], max_bytes: usize) -> String {
+/// Encodes login-failure `(key, count)` pairs while reserving at least 25% of
+/// `max_bytes` specifically for `count == 0` per-IP clear tombstones (`ip#gen`),
+/// rotating tombstone order by `rotation_offset` across successive gossip ticks
+/// so high-cardinality tombstones never permanently starve one another, and
+/// spilling remaining tombstones into any unused active-entry space (R4-12, R5-10).
+pub fn encode_login_counts(
+    counts: &[(String, u32)],
+    max_bytes: usize,
+    rotation_offset: usize,
+) -> String {
     if counts.is_empty() {
         return "[]".to_string();
     }
@@ -69,6 +75,10 @@ pub fn encode_login_counts(counts: &[(String, u32)], max_bytes: usize) -> String
         .collect();
     active.sort_unstable_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(b.0)));
     tombstones.sort_unstable_by(|a, b| a.0.cmp(b.0));
+    if !tombstones.is_empty() {
+        let shift = rotation_offset % tombstones.len();
+        tombstones.rotate_left(shift);
+    }
 
     let tombstone_budget = if tombstones.is_empty() {
         0
@@ -80,15 +90,16 @@ pub fn encode_login_counts(counts: &[(String, u32)], max_bytes: usize) -> String
     out.push('[');
     let mut first = true;
 
-    // 1. Pack tombstones first within the reserved tombstone budget so per-IP clears
-    //    are never starved behind high-cardinality active failures.
+    // 1. Pack tombstones first within the reserved tombstone budget (fairly rotated).
     let mut tomb_used = 0usize;
+    let mut deferred_tombstones: Vec<(&str, u32)> = Vec::new();
     for (key, count) in tombstones {
         let Ok(entry) = serde_json::to_string(&(key, count)) else {
             continue;
         };
         let extra = entry.len() + usize::from(!first);
         if tomb_used + extra > tombstone_budget || out.len() + extra + 1 > max_bytes {
+            deferred_tombstones.push((key, count));
             continue;
         }
         if !first {
@@ -101,6 +112,22 @@ pub fn encode_login_counts(counts: &[(String, u32)], max_bytes: usize) -> String
 
     // 2. Fill the remaining budget with the hottest active failure IPs.
     for (key, count) in active {
+        let Ok(entry) = serde_json::to_string(&(key, count)) else {
+            continue;
+        };
+        let extra = entry.len() + usize::from(!first);
+        if out.len() + extra + 1 > max_bytes {
+            continue;
+        }
+        if !first {
+            out.push(',');
+        }
+        out.push_str(&entry);
+        first = false;
+    }
+
+    // 3. Spill any deferred tombstones into unused active-entry space (R5-10).
+    for (key, count) in deferred_tombstones {
         let Ok(entry) = serde_json::to_string(&(key, count)) else {
             continue;
         };
@@ -199,7 +226,7 @@ mod tests {
             .map(|i| (format!("198.51.100.{}:{}", i / 256, i % 256), 5 + (i % 5)))
             .collect();
         input.push(("203.0.113.9#1".to_string(), 0));
-        let encoded = encode_login_counts(&input, MAX_KV_PAYLOAD_BYTES);
+        let encoded = encode_login_counts(&input, MAX_KV_PAYLOAD_BYTES, 0);
         assert!(encoded.len() <= MAX_KV_PAYLOAD_BYTES);
         let decoded = decode_counts(&encoded).unwrap();
         assert!(
@@ -207,5 +234,43 @@ mod tests {
             "clear tombstone must survive saturated 2 KiB payload"
         );
         assert!(decoded.iter().any(|(_, c)| *c >= 9));
+    }
+
+    #[test]
+    fn login_counts_rotates_high_cardinality_tombstones_and_uses_spare_space() {
+        // R5-10: When tombstones alone exceed the 25% reserve, rotating across ticks
+        // eventually covers every tombstone, and spare active budget accommodates extra clears.
+        let mut input: Vec<(String, u32)> = (0..120)
+            .map(|i| (format!("198.51.100.{i:03}#1"), 0))
+            .collect();
+        // Saturate active entries too so we exercise pure 25%-reserve rotation.
+        for i in 0..200 {
+            input.push((format!("203.0.113.{i:03}"), 7));
+        }
+        let mut seen = std::collections::HashSet::new();
+        for tick in 0..120 {
+            let encoded = encode_login_counts(&input, MAX_KV_PAYLOAD_BYTES, tick * 15);
+            assert!(encoded.len() <= MAX_KV_PAYLOAD_BYTES);
+            for (k, c) in decode_counts(&encoded).unwrap() {
+                if c == 0 {
+                    seen.insert(k);
+                }
+            }
+            if seen.len() == 120 {
+                break;
+            }
+        }
+        assert_eq!(seen.len(), 120, "all 120 tombstones must be covered via rotation");
+
+        // With no active entries, deferred tombstones spill into the unused active space.
+        let tombstones_only: Vec<(String, u32)> = (0..120)
+            .map(|i| (format!("198.51.100.{i:03}#1"), 0))
+            .collect();
+        let spilled = encode_login_counts(&tombstones_only, MAX_KV_PAYLOAD_BYTES, 0);
+        let spilled_count = decode_counts(&spilled).unwrap().len();
+        assert!(
+            spilled_count > 40,
+            "deferred tombstones should spill into unused active space, got {spilled_count}"
+        );
     }
 }

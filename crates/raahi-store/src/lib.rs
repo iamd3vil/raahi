@@ -25,7 +25,7 @@ use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions};
 
 pub use declarative::{ApplyReport, ChangeAction, ConfigChange};
 pub use discovery::ReconcileResult;
-pub use users::normalize_email;
+pub use users::{PrimaryAuthStateSnapshot, normalize_email};
 
 static MIGRATOR: sqlx::migrate::Migrator = sqlx::migrate!("./migrations");
 
@@ -687,13 +687,14 @@ impl Store {
 
     /// Build a complete, transactionally coherent [`ClusterSnapshot`] (routing config,
     /// certificates, settings, admin token hash, users, SSO config, and active sessions)
-    /// from a single SQLite read transaction.
+    /// from a single SQLite read transaction, together with the committed `auth_version`
+    /// read in that exact same transaction (R5-1, R5-2).
     pub async fn build_cluster_snapshot(
         &self,
         primary_incarnation: &str,
         config_version: u64,
         cert_version: u64,
-    ) -> Result<ClusterSnapshot, StoreError> {
+    ) -> Result<(ClusterSnapshot, u64), StoreError> {
         use sqlx::Row;
 
         let mut tx = self.pool.begin().await?;
@@ -744,6 +745,7 @@ impl Store {
             .await?;
         let settings = crate::rows::map_settings(&settings_row);
         let admin_token_hash: Option<String> = settings_row.get("admin_token_hash");
+        let auth_version = settings_row.get::<i64, _>("auth_version").max(0) as u64;
         let sso: Option<SsoConfig> = settings_row
             .get::<Option<String>, _>("sso_config")
             .and_then(|s| serde_json::from_str(&s).ok());
@@ -855,7 +857,7 @@ impl Store {
         let mut snap = ClusterSnapshot {
             primary_incarnation: primary_incarnation.to_string(),
             version: config_version,
-            cert_version,
+            cert_version: cert_version.saturating_add(auth_version),
             config_hash: String::new(),
             cert_hash: String::new(),
             config,
@@ -870,6 +872,6 @@ impl Store {
             }),
         };
         snap.compute_hashes();
-        Ok(snap)
+        Ok((snap, auth_version))
     }
 }

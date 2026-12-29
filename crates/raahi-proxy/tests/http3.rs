@@ -169,6 +169,7 @@ fn build_proxy(
         log_tx,
         split_counter: Default::default(),
         http3_alt_svc,
+        http3_active: None,
     };
     (proxy, log_drain)
 }

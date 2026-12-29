@@ -693,6 +693,7 @@ pub struct Http3Service {
     pub server_conf: Arc<ServerConf>,
     proxy: Mutex<Option<RaahiProxy>>,
     bind_failed: Option<Arc<std::sync::atomic::AtomicBool>>,
+    active: Option<Arc<std::sync::atomic::AtomicBool>>,
 }
 
 impl Http3Service {
@@ -709,6 +710,7 @@ impl Http3Service {
             server_conf,
             proxy: Mutex::new(Some(proxy)),
             bind_failed: None,
+            active: None,
         }
     }
 
@@ -718,9 +720,25 @@ impl Http3Service {
         self
     }
 
+    /// Attach a shared runtime activity flag set to `true` only while the QUIC UDP
+    /// endpoint is bound and serving, gating `Alt-Svc` advertisement (R5-11).
+    pub fn with_active_flag(mut self, flag: Arc<std::sync::atomic::AtomicBool>) -> Self {
+        self.active = Some(flag);
+        self
+    }
+
     fn mark_bind_failed(&self) {
         if let Some(flag) = &self.bind_failed {
             flag.store(true, std::sync::atomic::Ordering::Release);
+        }
+        if let Some(flag) = &self.active {
+            flag.store(false, std::sync::atomic::Ordering::Release);
+        }
+    }
+
+    fn set_active(&self, active: bool) {
+        if let Some(flag) = &self.active {
+            flag.store(active, std::sync::atomic::Ordering::Release);
         }
     }
 
@@ -747,6 +765,7 @@ impl Http3Service {
             return None;
         };
         let http_proxy = Arc::new(http_proxy(&self.server_conf, proxy));
+        self.set_active(true);
         tracing::info!(addr = %bound_addr, "HTTP/3 QUIC listener started");
         Some((endpoint, bound_addr, http_proxy))
     }
@@ -781,12 +800,14 @@ impl BackgroundService for Http3Service {
         ready_notifier.notify_ready();
         if let Some((endpoint, bound_addr, http_proxy)) = prepared {
             run_endpoint(endpoint, bound_addr, http_proxy, shutdown).await;
+            self.set_active(false);
         }
     }
 
     async fn start(&self, shutdown: ShutdownWatch) {
         if let Some((endpoint, bound_addr, http_proxy)) = self.prepare_runtime() {
             run_endpoint(endpoint, bound_addr, http_proxy, shutdown).await;
+            self.set_active(false);
         }
     }
 }
@@ -1233,5 +1254,45 @@ mod tests {
             .body(())
             .unwrap();
         assert!(validate_h3_request(&dup_host).is_err());
+    }
+
+    #[tokio::test]
+    async fn occupied_udp_port_marks_bind_failed_and_suppresses_alt_svc() {
+        // R4-7 & R5-11: When the HTTP/3 UDP port is already occupied, Http3Service marks
+        // `bind_failed = true` and leaves `active = false`, suppressing Alt-Svc advertisement.
+        crate::install_crypto_provider();
+        let occupied = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let addr = occupied.local_addr().unwrap();
+
+        let bind_failed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let active = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (log_tx, _log_rx) = crate::httplog::log_channel();
+        let proxy = RaahiProxy {
+            config: crate::config_handle(raahi_core::ProxyConfig::default()),
+            metrics: Arc::new(crate::Metrics::new()),
+            log_tx,
+            split_counter: Default::default(),
+            http3_alt_svc: crate::alt_svc_header_for_addr(&addr.to_string()),
+            http3_active: Some(active.clone()),
+        };
+        assert_eq!(
+            proxy.effective_http3_alt_svc(),
+            None,
+            "Alt-Svc must be suppressed while HTTP/3 is inactive"
+        );
+
+        let svc = Http3Service::new(
+            addr,
+            CertHandle::new(crate::CertStore::from_certs(vec![], None)),
+            Arc::new(ServerConf::default()),
+            proxy,
+        )
+        .with_bind_failed_flag(bind_failed.clone())
+        .with_active_flag(active.clone());
+
+        assert!(svc.prepare_runtime().is_none());
+        assert!(bind_failed.load(std::sync::atomic::Ordering::Acquire));
+        assert!(!active.load(std::sync::atomic::Ordering::Acquire));
+        drop(occupied);
     }
 }
