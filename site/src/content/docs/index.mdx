@@ -25,9 +25,9 @@ hero:
 
 import { Card, CardGrid, LinkCard } from '@astrojs/starlight/components';
 
-Raahi sits in front of your applications and sends each request to the right upstream. It handles certificates, health checks, policy, and traffic distribution in one service.
+Raahi sits in front of your applications and sends each request to the right upstream. It handles certificates, health checks, policy, and traffic distribution in one binary.
 
-Route and policy changes take effect without restarting the proxy.
+Start with a single node, or add workers when you need more instances. Route, certificate, and policy changes take effect without restarting the proxy.
 
 ## What Raahi handles
 
@@ -44,15 +44,22 @@ Route and policy changes take effect without restarting the proxy.
   <Card title="Load balancing and safe rollouts" icon="chart-bar">
     Remove unhealthy targets, balance requests across backends, and shift a percentage of traffic to a canary service.
   </Card>
+  <Card title="Multi-instance clustering" icon="server">
+    Replicate routes, certificates, and WASM modules from one primary to workers, and share rate limits and cache purges over encrypted gossip.
+  </Card>
+  <Card title="Static hosting and WASM plugins" icon="puzzle">
+    Serve static sites and single-page apps directly from the proxy, or run custom request and response hooks in sandboxed WebAssembly.
+  </Card>
 </CardGrid>
 
 ## Why run Raahi
 
 - **Changes do not interrupt traffic.** Route, target, plugin, and certificate updates apply while the proxy keeps serving requests.
+- **No external database to run.** A single node keeps its state in SQLite; a cluster replicates snapshots to workers and shares rate limits over UDP gossip without adding network hops to requests.
 - **The common controls are built in.** TLS, authentication, rate limiting, caching, health checks, and metrics do not require a separate plugin marketplace.
-- **You can operate it without editing config files.** Use the web UI for daily work and the REST API for automation, backups, and GitOps.
+- **You can operate it without editing config files.** Use the web UI for daily work, the REST API for automation, or YAML and HUML files for GitOps.
 - **One service handles L7 and L4 traffic.** Use host and path routing for web applications, plus raw TCP listeners for databases and other protocols.
-- **The state is easy to back up.** Raahi stores its configuration in one SQLite database and supports explicit export and restore endpoints.
+- **The state is easy to back up.** Back up the SQLite file directly, or export and restore the full configuration through the API.
 
 ## How requests move
 
@@ -69,9 +76,10 @@ request -> route -> policy -> load balancer -> healthy target
   <LinkCard title="Publish an application" href="/guides/add-an-application/" description="Create an upstream, domain route, HTTPS redirect, and access rules together." />
   <LinkCard title="Understand route matching" href="/concepts/routes-and-matching/" description="See how hostnames, paths, methods, headers, and priorities select a route." />
   <LinkCard title="Configure production" href="/operations/configuration/" description="Set listener addresses, worker threads, logging, backups, and restart boundaries." />
-  <LinkCard title="Run a multi-instance cluster" href="/guides/clustering/" description="Share rate limits, sync config and certificates to Workers, and scale without a shared database." />
+  <LinkCard title="Run a cluster" href="/guides/clustering/" description="Sync config and certificates to workers and share rate limits across nodes." />
+  <LinkCard title="Use config files" href="/guides/config-files/" description="Manage routes, services, and plugins in YAML or HUML with raahi apply." />
 </CardGrid>
 
 :::note[Current limits]
-Raahi does not proxy gRPC traffic yet. Multi-instance clustering uses a static Primary role for configuration writes without automatic leader failover.
+Raahi does not proxy gRPC traffic yet. In a cluster, one static primary handles configuration writes; there is no automatic leader failover.
 :::
