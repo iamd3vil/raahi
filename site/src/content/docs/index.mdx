@@ -1,10 +1,10 @@
 ---
 title: Raahi
-description: A fast, self-hosted reverse proxy and API gateway for HTTP, HTTPS, WebSocket, and TCP traffic.
+description: A fast, self-hosted reverse proxy, static web server, and API gateway for HTTP, HTTPS, WebSocket, and TCP traffic.
 template: splash
 hero:
-  title: A fast reverse proxy and API gateway.
-  tagline: Route HTTP, HTTPS, WebSocket, and TCP traffic. Add TLS, load balancing, authentication, rate limits, caching, and traffic controls from a web UI or API.
+  title: A fast reverse proxy, static web server, and API gateway.
+  tagline: Serve static sites and route HTTP, HTTPS, WebSocket, and TCP traffic from one binary. Configure everything from a YAML or HUML file, the REST API, or the optional web UI.
   image:
     file: ../../assets/hero.svg
     alt: A request passing through a route and its policies to two healthy upstream targets.
@@ -13,8 +13,8 @@ hero:
       link: /start-here/quickstart/
       icon: right-arrow
       variant: primary
-    - text: See what it can do
-      link: /#what-raahi-handles
+    - text: Serve a static site
+      link: /guides/static-sites/
       icon: open-book
       variant: minimal
     - text: API reference
@@ -25,59 +25,90 @@ hero:
 
 import { Card, CardGrid, LinkCard } from '@astrojs/starlight/components';
 
-Raahi sits in front of your applications and sends each request to the right upstream. It handles certificates, health checks, policy, and traffic distribution in one binary.
+Raahi sits in front of your applications and static sites. It serves local directories directly, proxies traffic to upstream backends, manages TLS certificates, enforces rate limits and auth, and scales across multiple nodes without an external database.
 
-Start with a single node, or add workers when you need more instances. Route, certificate, and policy changes take effect without restarting the proxy.
+Start with a config file, manage it over the API, or use the built-in web UI when you want one. Changes to routes, certificates, and policies apply live without restarting.
+
+## One config file, static sites and upstreams together
+
+Drop a YAML or HUML file in place and start Raahi directly:
+
+```yaml
+raahi_config: 1
+
+services:
+  - name: website
+    kind: static
+    root: /srv/www/site
+    spa_fallback: true
+
+  - name: api
+    health_path: /healthz
+    targets:
+      - { host: 127.0.0.1, port: 3000 }
+    plugins:
+      - { type: rate-limit, config: { limit: 100, window_secs: 1 } }
+
+routes:
+  - { name: website, service: website, hosts: [example.com], paths: [/] }
+  - { name: api, service: api, hosts: [example.com], paths: [/api] }
+```
+
+```bash
+raahi --config raahi.yaml
+```
+
+Everything you can configure in the API or web UI — listeners, static roots, upstreams, routes, plugins, WASM modules, ACME credentials, certificates, users, and SSO — fits in the same file.
 
 ## What Raahi handles
 
 <CardGrid>
+  <Card title="Static sites and SPAs" icon="document">
+    Serve local directories directly from HTTP, HTTPS, and HTTP/3 with index pages, SPA fallback, ETags, byte ranges, and atomic symlink deploys.
+  </Card>
   <Card title="HTTP, WebSocket, and TCP routing" icon="seti:config">
     Route by hostname, path, method, or header. Proxy WebSockets over HTTP and raw TCP services through dedicated listeners.
   </Card>
   <Card title="TLS without certificate chores" icon="approve-check-circle">
     Serve the right certificate for each hostname. Issue and renew certificates through Let's Encrypt, ZeroSSL, or another ACME provider.
   </Card>
-  <Card title="Traffic policy at the proxy" icon="lock">
-    Add API keys, Basic auth, JWT verification, ACLs, IP rules, rate limits, CORS, redirects, caching, compression, and request transforms.
+  <Card title="Traffic policy and WASM plugins" icon="lock">
+    Built-in API keys, Basic auth, JWT, ACLs, IP rules, rate limits, CORS, caching, compression, transforms, and sandboxed WebAssembly hooks.
   </Card>
   <Card title="Load balancing and safe rollouts" icon="chart-bar">
     Remove unhealthy targets, balance requests across backends, and shift a percentage of traffic to a canary service.
   </Card>
   <Card title="Multi-instance clustering" icon="server">
-    Replicate routes, certificates, and WASM modules from one primary to workers, and share rate limits and cache purges over encrypted gossip.
-  </Card>
-  <Card title="Static hosting and WASM plugins" icon="puzzle">
-    Serve static sites and single-page apps directly from the proxy, or run custom request and response hooks in sandboxed WebAssembly.
+    Replicate config, certificates, and WASM modules from one primary to workers, and share rate limits and cache purges over encrypted gossip.
   </Card>
 </CardGrid>
 
 ## Why run Raahi
 
+- **Config file, API, or UI — your choice.** Every setting works identically through a config file (`raahi --config` or `raahi apply`), the REST API, and the optional web UI.
 - **Changes do not interrupt traffic.** Route, target, plugin, and certificate updates apply while the proxy keeps serving requests.
 - **No external database to run.** A single node keeps its state in SQLite; a cluster replicates snapshots to workers and shares rate limits over UDP gossip without adding network hops to requests.
-- **The common controls are built in.** TLS, authentication, rate limiting, caching, health checks, and metrics do not require a separate plugin marketplace.
-- **You can operate it without editing config files.** Use the web UI for daily work, the REST API for automation, or YAML and HUML files for GitOps.
-- **One service handles L7 and L4 traffic.** Use host and path routing for web applications, plus raw TCP listeners for databases and other protocols.
-- **The state is easy to back up.** Back up the SQLite file directly, or export and restore the full configuration through the API.
+- **The common controls are built in.** Static hosting, TLS, authentication, rate limiting, caching, health checks, and metrics live in one binary.
+- **One service handles L7 and L4 traffic.** Use host and path routing for web applications and static sites, plus raw TCP listeners for databases and other protocols.
+- **The state is easy to back up.** Back up the SQLite file directly, dump a declarative config file with `raahi dump`, or export and restore through the API.
 
 ## How requests move
 
-A **service** describes an upstream application. **Targets** are the servers behind it. A **route** decides which requests reach the service. **Plugins** add authentication, limits, caching, transforms, and other policy.
+A **service** is either an upstream application or a local static directory. **Targets** are the servers behind an upstream service. A **route** decides which requests reach the service. **Plugins** add authentication, limits, caching, transforms, and other policy.
 
 ```text
-request -> route -> policy -> load balancer -> healthy target
+request -> route -> policy -> static directory or healthy target
 ```
 
 ## Start with a task
 
 <CardGrid stagger>
-  <LinkCard title="Run it locally" href="/start-here/quickstart/" description="Start Raahi, add two upstreams, and send a request through the proxy." />
+  <LinkCard title="Run it locally" href="/start-here/quickstart/" description="Start Raahi with a config file or demo route and send traffic through it." />
+  <LinkCard title="Serve a static site" href="/guides/static-sites/" description="Host a local directory or SPA directly with index pages, ETags, and byte ranges." />
+  <LinkCard title="Manage with config files" href="/guides/config-files/" description="Define listeners, routes, static sites, ACME, WASM, and auth in YAML or HUML." />
   <LinkCard title="Publish an application" href="/guides/add-an-application/" description="Create an upstream, domain route, HTTPS redirect, and access rules together." />
-  <LinkCard title="Understand route matching" href="/concepts/routes-and-matching/" description="See how hostnames, paths, methods, headers, and priorities select a route." />
-  <LinkCard title="Configure production" href="/operations/configuration/" description="Set listener addresses, worker threads, logging, backups, and restart boundaries." />
   <LinkCard title="Run a cluster" href="/guides/clustering/" description="Sync config and certificates to workers and share rate limits across nodes." />
-  <LinkCard title="Use config files" href="/guides/config-files/" description="Manage routes, services, and plugins in YAML or HUML with raahi apply." />
+  <LinkCard title="Configure production" href="/operations/configuration/" description="Set listener addresses, worker threads, logging, backups, and restart boundaries." />
 </CardGrid>
 
 :::note[Current limits]

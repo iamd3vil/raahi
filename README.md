@@ -65,14 +65,18 @@ The proxy and management API share one binary, backed by SQLite. Each successful
 
 Configure Raahi however fits your workflow:
 
-- **Web UI** at `http://127.0.0.1:9080` for day-to-day changes and live inspection.
+- **Config files** in YAML, HUML, or JSON — boot directly with `raahi --config raahi.yaml`, apply live with `raahi apply -f raahi.yaml`, or dump with `raahi dump`. Covers listeners, static sites, upstreams, routes, plugins, WASM modules, ACME credentials, certificates, users, and SSO. See the [config files guide](https://raahi.sarat.dev/guides/config-files/).
 - **REST API** under `/api/v1`, with `/docs`, `/openapi.yaml`, `/healthz`, `/readyz`, and `/metrics` served by every instance. See the [API guide](https://raahi.sarat.dev/api/overview/) and [OpenAPI spec](docs/openapi.yaml).
-- **Config files** in YAML, HUML, or JSON, applied with `raahi apply -f raahi.yaml` and exported with `raahi dump`. See the [config files guide](https://raahi.sarat.dev/guides/config-files/).
+- **Web UI** (optional) at `http://127.0.0.1:9080` for day-to-day changes and live inspection.
 
 ```yaml
 raahi_config: 1
 
 services:
+  - name: website
+    kind: static
+    root: /srv/www/site
+    spa_fallback: true
   - name: orders
     health_path: /healthz
     targets:
@@ -82,10 +86,8 @@ services:
       - { type: rate-limit, config: { limit: 100, window_secs: 1 } }
 
 routes:
-  - name: orders-api
-    service: orders
-    hosts: [api.example.com]
-    paths: [/orders]
+  - { name: website, service: website, hosts: [example.com], paths: [/] }
+  - { name: orders-api, service: orders, hosts: [api.example.com], paths: [/orders] }
 ```
 
 Run `raahi --help` or check the [configuration reference](https://raahi.sarat.dev/operations/configuration/) for startup flags and environment variables.

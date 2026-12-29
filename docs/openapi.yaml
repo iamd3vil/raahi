@@ -2309,6 +2309,71 @@ components:
       required: [raahi_config]
       properties:
         raahi_config: {type: integer, enum: [1]}
+        settings:
+          type: object
+          additionalProperties: false
+          description: Global listener and default proxy settings. Omitted fields keep stored values.
+          properties:
+            proxy_http_addr: {type: string, example: '0.0.0.0:8080'}
+            proxy_https_addr: {type: string, description: Set to empty string to disable HTTPS.}
+            admin_addr: {type: string, example: '127.0.0.1:9080'}
+            default_lb: {$ref: '#/components/schemas/LbAlgorithm'}
+            active_certificate: {type: string, description: Default HTTPS certificate name. Set to empty string to clear.}
+            http3_enabled: {type: boolean}
+        acme:
+          type: object
+          additionalProperties: false
+          properties:
+            cloudflare_api_token: {type: string, description: Omit to keep stored token; set to empty string to clear.}
+            eab:
+              type: array
+              items:
+                type: object
+                additionalProperties: false
+                required: [directory_url, key_id]
+                properties:
+                  directory_url: {type: string}
+                  key_id: {type: string}
+                  hmac_key: {type: string, description: Omit to keep stored key for an existing directory.}
+        wasm_modules:
+          type: array
+          items:
+            type: object
+            additionalProperties: false
+            required: [name]
+            properties:
+              name: {type: string}
+              description: {type: string}
+              file: {type: string, description: Local .wasm or .wat path resolved by raahi apply and raahi --config.}
+              wasm_base64: {type: string, format: byte}
+              wat: {type: string}
+        auth:
+          type: object
+          additionalProperties: false
+          properties:
+            admin_token: {type: string, description: Plaintext admin token (hashed on apply). Set to empty string to clear.}
+            sso:
+              type: object
+              additionalProperties: false
+              properties:
+                enabled: {type: boolean, default: true}
+                issuer: {type: string}
+                client_id: {type: string}
+                client_secret: {type: string, description: Omit to keep stored secret.}
+                label: {type: string}
+                auto_provision_role: {$ref: '#/components/schemas/Role', nullable: true}
+                allowed_domains: {type: array, items: {type: string}}
+            users:
+              type: array
+              items:
+                type: object
+                additionalProperties: false
+                required: [email, role]
+                properties:
+                  email: {type: string, format: email}
+                  name: {type: string}
+                  role: {$ref: '#/components/schemas/Role'}
+                  password: {type: string, description: Plaintext password (min 8 chars). Omit to keep stored hash.}
         services: {type: array, items: {$ref: '#/components/schemas/ConfigService'}}
         routes: {type: array, items: {$ref: '#/components/schemas/ConfigRoute'}}
         stream_routes:
@@ -2457,7 +2522,7 @@ components:
             required: [action, kind, name]
             properties:
               action: {type: string, enum: [create, update, delete]}
-              kind: {type: string, enum: [service, target, discovery_source, route, stream_route, plugin, consumer, credential, certificate]}
+              kind: {type: string, enum: [settings, acme, acme_eab, wasm_module, admin_token, sso, user, service, target, discovery_source, route, stream_route, plugin, consumer, credential, certificate]}
               name: {type: string, example: key-auth on route billing}
         note: {type: string, description: Set when stream routes changed. Listener changes take effect on restart.}
     ImportReport:

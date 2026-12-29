@@ -7,13 +7,15 @@
 
 use std::collections::{HashMap, HashSet};
 
+use base64::Engine;
 use raahi_core::*;
 use serde::Serialize;
-use sqlx::SqliteConnection;
+use sqlx::{Row, SqliteConnection};
 
 use crate::crud::map_err;
 use crate::discovery::{insert_discovery_source, update_discovery_source_in};
 use crate::rows::*;
+use crate::users::{bump_auth_version_tx, normalize_email};
 use crate::{Store, StoreError};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -36,6 +38,13 @@ pub struct ConfigChange {
 pub struct ApplyReport {
     pub dry_run: bool,
     pub changes: Vec<ConfigChange>,
+    /// True when listener addresses or `http3_enabled` changed in `settings`
+    /// (requires a restart to bind new sockets).
+    #[serde(skip)]
+    pub listeners_changed: bool,
+    /// True when `settings.active_certificate` changed.
+    #[serde(skip)]
+    pub active_cert_changed: bool,
 }
 
 impl ApplyReport {
@@ -140,8 +149,17 @@ impl Store {
                 apply_discovery(&mut tx, id, &cs.name, &[], &mut report).await?;
                 upsert_service(&mut tx, &current_services, cs, &mut report).await?;
             }
+            if let Some(wasm_modules) = &doc.wasm_modules {
+                upsert_wasm_modules(&mut tx, wasm_modules, &mut report).await?;
+            }
+            if let Some(acme) = &doc.acme {
+                apply_acme(&mut tx, acme, &mut report).await?;
+            }
             if let Some(certs) = &doc.certificates {
                 apply_certificates(&mut tx, certs, &mut report).await?;
+            }
+            if let Some(settings) = &doc.settings {
+                apply_settings(&mut tx, settings, &mut report).await?;
             }
             let mut route_ids = HashMap::new();
             if let Some(routes) = &doc.routes {
@@ -162,8 +180,14 @@ impl Store {
                     apply_plugins(&mut tx, owner, &r.plugins, &mut report).await?;
                 }
             }
+            if let Some(wasm_modules) = &doc.wasm_modules {
+                delete_undeclared_wasm_modules(&mut tx, wasm_modules, &mut report).await?;
+            }
             if let Some(consumers) = &doc.consumers {
                 apply_consumers(&mut tx, consumers, &mut report).await?;
+            }
+            if let Some(auth) = &doc.auth {
+                apply_auth(&mut tx, auth, &mut report).await?;
             }
             if let Some(services) = &doc.services {
                 delete_undeclared_services(&mut tx, &current_services, services, &mut report)
@@ -230,8 +254,76 @@ impl Store {
             });
         }
 
+        let certificates = self.list_certificates().await?;
+        let settings = self.get_settings().await?;
+        let active_certificate = settings
+            .active_certificate_id
+            .and_then(|id| certificates.iter().find(|c| c.id == id))
+            .map(|c| c.name.clone())
+            .unwrap_or_default();
+        let eab = self
+            .list_acme_eab()
+            .await?
+            .into_iter()
+            .map(|e| ConfigAcmeEab {
+                directory_url: e.directory_url,
+                key_id: e.key_id,
+                hmac_key: None,
+            })
+            .collect();
+        let wasm_modules = self
+            .list_wasm_modules()
+            .await?
+            .into_iter()
+            .map(|m| ConfigWasmModule {
+                name: m.name,
+                description: m.description,
+                file: None,
+                wasm_base64: None,
+                wat: None,
+            })
+            .collect();
+        let sso = self.get_sso_config().await?.map(|s| ConfigSso {
+            enabled: true,
+            issuer: s.issuer,
+            client_id: s.client_id,
+            client_secret: None,
+            label: s.label,
+            auto_provision_role: s.auto_provision_role,
+            allowed_domains: s.allowed_domains,
+        });
+        let users = self
+            .list_users()
+            .await?
+            .into_iter()
+            .map(|u| ConfigUser {
+                email: u.email,
+                name: u.name,
+                role: u.role,
+                password: None,
+            })
+            .collect();
+
         Ok(ConfigDoc {
             raahi_config: CONFIG_VERSION,
+            settings: Some(ConfigSettings {
+                proxy_http_addr: Some(settings.proxy_http_addr),
+                proxy_https_addr: Some(settings.proxy_https_addr.unwrap_or_default()),
+                admin_addr: Some(settings.admin_addr),
+                default_lb: Some(settings.default_lb),
+                active_certificate: Some(active_certificate),
+                http3_enabled: Some(settings.http3_enabled),
+            }),
+            acme: Some(ConfigAcme {
+                cloudflare_api_token: None,
+                eab: Some(eab),
+            }),
+            wasm_modules: Some(wasm_modules),
+            auth: Some(ConfigAuth {
+                admin_token: None,
+                sso,
+                users: Some(users),
+            }),
             services: Some(
                 services
                     .iter()
@@ -324,8 +416,7 @@ impl Store {
             plugins: Some(plugins_where(&|p| p.scope == PluginScope::Global)),
             consumers: Some(consumers),
             certificates: Some(
-                self.list_certificates()
-                    .await?
+                certificates
                     .into_iter()
                     .map(|c| ConfigCertificate {
                         name: c.name,
@@ -394,6 +485,26 @@ fn check_doc(doc: &ConfigDoc) -> Result<(), StoreError> {
         "certificate",
         doc.certificates.iter().flatten().map(|c| c.name.clone()),
     )?;
+    unique(
+        "wasm module",
+        doc.wasm_modules
+            .iter()
+            .flatten()
+            .map(|m| m.name.trim().to_string()),
+    )?;
+    if let Some(acme) = &doc.acme
+        && let Some(eab) = &acme.eab
+    {
+        unique(
+            "acme eab directory",
+            eab.iter().map(|e| e.directory_url.trim().to_string()),
+        )?;
+    }
+    if let Some(auth) = &doc.auth
+        && let Some(users) = &auth.users
+    {
+        unique("user", users.iter().map(|u| normalize_email(&u.email)))?;
+    }
     Ok(())
 }
 
@@ -1162,6 +1273,504 @@ async fn delete_undeclared_services(
             .execute(&mut *conn)
             .await?;
         report.push(Delete, "service", &s.name);
+    }
+    Ok(())
+}
+
+async fn upsert_wasm_modules(
+    conn: &mut SqliteConnection,
+    declared: &[ConfigWasmModule],
+    report: &mut ApplyReport,
+) -> Result<(), StoreError> {
+    let existing: Vec<WasmModule> = sqlx::query("SELECT * FROM wasm_modules ORDER BY id")
+        .fetch_all(&mut *conn)
+        .await?
+        .iter()
+        .map(map_wasm_module)
+        .collect();
+
+    for d in declared {
+        let name = d.name.trim();
+        let decoded = match &d.wasm_base64 {
+            Some(b64) if !b64.trim().is_empty() => Some(
+                base64::engine::general_purpose::STANDARD
+                    .decode(b64.trim())
+                    .map_err(|e| {
+                        StoreError::Invalid(format!("wasm module '{name}': invalid base64: {e}"))
+                    })?,
+            ),
+            _ => None,
+        };
+        match existing.iter().find(|e| e.name == name) {
+            Some(e) => {
+                let bytes_changed = decoded.as_ref().is_some_and(|b| b != &e.wasm);
+                let desc_changed = e.description != d.description;
+                if bytes_changed || desc_changed {
+                    let bytes = decoded.as_deref().unwrap_or(&e.wasm);
+                    sqlx::query("UPDATE wasm_modules SET description=?, wasm=? WHERE id=?")
+                        .bind(&d.description)
+                        .bind(bytes)
+                        .bind(e.id)
+                        .execute(&mut *conn)
+                        .await
+                        .map_err(map_err)?;
+                    report.push(Update, "wasm_module", name);
+                }
+            }
+            None => {
+                let bytes = decoded.ok_or_else(|| {
+                    StoreError::Invalid(format!(
+                        "wasm module '{name}': provide file, wasm_base64, or wat"
+                    ))
+                })?;
+                sqlx::query(
+                    "INSERT INTO wasm_modules (name, description, wasm, created_at) \
+                     VALUES (?,?,?,datetime('now'))",
+                )
+                .bind(name)
+                .bind(&d.description)
+                .bind(&bytes)
+                .execute(&mut *conn)
+                .await
+                .map_err(map_err)?;
+                report.push(Create, "wasm_module", name);
+            }
+        }
+    }
+    Ok(())
+}
+
+async fn delete_undeclared_wasm_modules(
+    conn: &mut SqliteConnection,
+    declared: &[ConfigWasmModule],
+    report: &mut ApplyReport,
+) -> Result<(), StoreError> {
+    let existing: Vec<WasmModule> = sqlx::query("SELECT * FROM wasm_modules ORDER BY id")
+        .fetch_all(&mut *conn)
+        .await?
+        .iter()
+        .map(map_wasm_module)
+        .collect();
+    let plugins: Vec<Plugin> = sqlx::query("SELECT * FROM plugins")
+        .fetch_all(&mut *conn)
+        .await?
+        .iter()
+        .map(map_plugin)
+        .collect();
+
+    for m in existing {
+        if declared.iter().any(|d| d.name.trim() == m.name) {
+            continue;
+        }
+        let in_use = plugins.iter().any(|p| {
+            p.plugin_type == PluginType::Wasm && p.config["module"].as_str() == Some(&m.name)
+        });
+        if in_use {
+            return Err(StoreError::Invalid(format!(
+                "wasm module '{}' is not in the file but a wasm plugin still uses it",
+                m.name
+            )));
+        }
+        sqlx::query("DELETE FROM wasm_modules WHERE id=?")
+            .bind(m.id)
+            .execute(&mut *conn)
+            .await?;
+        report.push(Delete, "wasm_module", &m.name);
+    }
+    Ok(())
+}
+
+async fn apply_acme(
+    conn: &mut SqliteConnection,
+    acme: &ConfigAcme,
+    report: &mut ApplyReport,
+) -> Result<(), StoreError> {
+    if let Some(token) = &acme.cloudflare_api_token {
+        let current: Option<String> =
+            sqlx::query("SELECT cloudflare_api_token FROM settings WHERE id=1")
+                .fetch_optional(&mut *conn)
+                .await?
+                .and_then(|r| r.get("cloudflare_api_token"));
+        let trimmed = token.trim();
+        let next = if trimmed.is_empty() {
+            None
+        } else {
+            Some(trimmed.to_string())
+        };
+        if current != next {
+            sqlx::query("UPDATE settings SET cloudflare_api_token=? WHERE id=1")
+                .bind(&next)
+                .execute(&mut *conn)
+                .await?;
+            let action = match (&current, &next) {
+                (None, Some(_)) => Create,
+                (Some(_), None) => Delete,
+                _ => Update,
+            };
+            report.push(action, "acme", "cloudflare_api_token");
+        }
+    }
+
+    if let Some(declared) = &acme.eab {
+        let existing: Vec<AcmeEabCredentials> = sqlx::query(
+            "SELECT directory_url, key_id, hmac_key FROM acme_eab ORDER BY directory_url",
+        )
+        .fetch_all(&mut *conn)
+        .await?
+        .into_iter()
+        .map(|r| AcmeEabCredentials {
+            directory_url: r.get("directory_url"),
+            key_id: r.get("key_id"),
+            hmac_key: r.get("hmac_key"),
+        })
+        .collect();
+
+        for e in &existing {
+            if !declared
+                .iter()
+                .any(|d| d.directory_url.trim() == e.directory_url)
+            {
+                sqlx::query("DELETE FROM acme_eab WHERE directory_url=?")
+                    .bind(&e.directory_url)
+                    .execute(&mut *conn)
+                    .await?;
+                report.push(Delete, "acme_eab", &e.directory_url);
+            }
+        }
+
+        for d in declared {
+            let dir = d.directory_url.trim();
+            let key_id = d.key_id.trim();
+            if key_id.is_empty() {
+                return Err(StoreError::Invalid(format!(
+                    "acme eab '{dir}': key_id is required"
+                )));
+            }
+            match existing.iter().find(|e| e.directory_url == dir) {
+                Some(e) => {
+                    let next_hmac = d
+                        .hmac_key
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or(&e.hmac_key);
+                    if e.key_id != key_id || e.hmac_key != next_hmac {
+                        sqlx::query(
+                            "UPDATE acme_eab SET key_id=?, hmac_key=? WHERE directory_url=?",
+                        )
+                        .bind(key_id)
+                        .bind(next_hmac)
+                        .bind(dir)
+                        .execute(&mut *conn)
+                        .await?;
+                        report.push(Update, "acme_eab", dir);
+                    }
+                }
+                None => {
+                    let hmac_key = d
+                        .hmac_key
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .ok_or_else(|| {
+                            StoreError::Invalid(format!("acme eab '{dir}': hmac_key is required"))
+                        })?;
+                    sqlx::query(
+                        "INSERT INTO acme_eab (directory_url, key_id, hmac_key) VALUES (?,?,?)",
+                    )
+                    .bind(dir)
+                    .bind(key_id)
+                    .bind(hmac_key)
+                    .execute(&mut *conn)
+                    .await?;
+                    report.push(Create, "acme_eab", dir);
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+async fn apply_settings(
+    conn: &mut SqliteConnection,
+    declared: &ConfigSettings,
+    report: &mut ApplyReport,
+) -> Result<(), StoreError> {
+    let current = sqlx::query("SELECT * FROM settings WHERE id = 1")
+        .fetch_optional(&mut *conn)
+        .await?
+        .as_ref()
+        .map(map_settings)
+        .unwrap_or_default();
+
+    let proxy_http_addr = match &declared.proxy_http_addr {
+        Some(addr) => {
+            let trimmed = addr.trim();
+            if trimmed.is_empty() {
+                return Err(StoreError::Invalid(
+                    "settings.proxy_http_addr cannot be empty".into(),
+                ));
+            }
+            trimmed.to_string()
+        }
+        None => current.proxy_http_addr.clone(),
+    };
+    let proxy_https_addr = match &declared.proxy_https_addr {
+        Some(addr) => {
+            let trimmed = addr.trim();
+            if trimmed.is_empty() {
+                None
+            } else {
+                Some(trimmed.to_string())
+            }
+        }
+        None => current.proxy_https_addr.clone(),
+    };
+    let admin_addr = match &declared.admin_addr {
+        Some(addr) => {
+            let trimmed = addr.trim();
+            if trimmed.is_empty() {
+                return Err(StoreError::Invalid(
+                    "settings.admin_addr cannot be empty".into(),
+                ));
+            }
+            trimmed.to_string()
+        }
+        None => current.admin_addr.clone(),
+    };
+    let default_lb = declared.default_lb.unwrap_or(current.default_lb);
+    let http3_enabled = declared.http3_enabled.unwrap_or(current.http3_enabled);
+
+    let active_certificate_id = match &declared.active_certificate {
+        Some(name) => {
+            let trimmed = name.trim();
+            if trimmed.is_empty() {
+                None
+            } else {
+                let row = sqlx::query("SELECT id FROM certificates WHERE name=?")
+                    .bind(trimmed)
+                    .fetch_optional(&mut *conn)
+                    .await?;
+                let id: Id = row
+                    .ok_or_else(|| {
+                        StoreError::Invalid(format!(
+                            "settings.active_certificate: unknown certificate '{trimmed}'"
+                        ))
+                    })?
+                    .get("id");
+                Some(id)
+            }
+        }
+        None => current.active_certificate_id,
+    };
+
+    let listeners_changed = proxy_http_addr != current.proxy_http_addr
+        || proxy_https_addr != current.proxy_https_addr
+        || admin_addr != current.admin_addr
+        || http3_enabled != current.http3_enabled;
+    let active_cert_changed = active_certificate_id != current.active_certificate_id;
+    let changed = listeners_changed || active_cert_changed || default_lb != current.default_lb;
+
+    if changed {
+        sqlx::query(
+            "UPDATE settings SET proxy_http_addr=?, proxy_https_addr=?, admin_addr=?, \
+             default_lb=?, active_certificate_id=?, http3_enabled=? WHERE id=1",
+        )
+        .bind(&proxy_http_addr)
+        .bind(&proxy_https_addr)
+        .bind(&admin_addr)
+        .bind(default_lb.as_str())
+        .bind(active_certificate_id)
+        .bind(http3_enabled as i64)
+        .execute(&mut *conn)
+        .await
+        .map_err(map_err)?;
+        report.listeners_changed = listeners_changed;
+        report.active_cert_changed = active_cert_changed;
+        report.push(Update, "settings", "global");
+    }
+    Ok(())
+}
+
+async fn apply_auth(
+    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    auth: &ConfigAuth,
+    report: &mut ApplyReport,
+) -> Result<(), StoreError> {
+    let mut auth_changed = false;
+
+    if let Some(token_hash) = &auth.admin_token {
+        let current: Option<String> =
+            sqlx::query("SELECT admin_token_hash FROM settings WHERE id=1")
+                .fetch_optional(&mut **tx)
+                .await?
+                .and_then(|r| r.get("admin_token_hash"));
+        let next = if token_hash.is_empty() {
+            None
+        } else {
+            Some(token_hash.clone())
+        };
+        if current != next {
+            sqlx::query("UPDATE settings SET admin_token_hash=? WHERE id=1")
+                .bind(&next)
+                .execute(&mut **tx)
+                .await?;
+            let action = match (&current, &next) {
+                (None, Some(_)) => Create,
+                (Some(_), None) => Delete,
+                _ => Update,
+            };
+            report.push(action, "admin_token", "admin");
+            auth_changed = true;
+        }
+    }
+
+    if let Some(sso) = &auth.sso {
+        let current: Option<SsoConfig> = sqlx::query("SELECT sso_config FROM settings WHERE id=1")
+            .fetch_optional(&mut **tx)
+            .await?
+            .and_then(|r| r.get::<Option<String>, _>("sso_config"))
+            .and_then(|s| serde_json::from_str(&s).ok());
+        if !sso.enabled {
+            if current.is_some() {
+                sqlx::query("UPDATE settings SET sso_config=NULL WHERE id=1")
+                    .execute(&mut **tx)
+                    .await?;
+                report.push(Delete, "sso", "oidc");
+                auth_changed = true;
+            }
+        } else {
+            let client_secret = match sso.client_secret.as_deref().filter(|v| !v.is_empty()) {
+                Some(v) => v.to_string(),
+                None => current
+                    .as_ref()
+                    .map(|c| c.client_secret.clone())
+                    .filter(|v| !v.is_empty())
+                    .ok_or_else(|| {
+                        StoreError::Invalid("auth.sso: client_secret is required".into())
+                    })?,
+            };
+            let next = SsoConfig {
+                issuer: sso.issuer.trim().trim_end_matches('/').to_string(),
+                client_id: sso.client_id.trim().to_string(),
+                client_secret,
+                label: sso.label.trim().to_string(),
+                auto_provision_role: sso.auto_provision_role,
+                allowed_domains: sso
+                    .allowed_domains
+                    .iter()
+                    .map(|d| d.trim().trim_start_matches('@').to_ascii_lowercase())
+                    .filter(|d| !d.is_empty())
+                    .collect(),
+            };
+            let current_json = current
+                .as_ref()
+                .map(|c| serde_json::to_string(c).unwrap_or_default());
+            let next_json = serde_json::to_string(&next).unwrap_or_default();
+            if current_json.as_deref() != Some(next_json.as_str()) {
+                sqlx::query("UPDATE settings SET sso_config=? WHERE id=1")
+                    .bind(&next_json)
+                    .execute(&mut **tx)
+                    .await?;
+                let action = if current.is_none() { Create } else { Update };
+                report.push(action, "sso", "oidc");
+                auth_changed = true;
+            }
+        }
+    }
+
+    if let Some(declared) = &auth.users {
+        let existing_rows =
+            sqlx::query("SELECT id, email, name, role, password_hash FROM users ORDER BY id")
+                .fetch_all(&mut **tx)
+                .await?;
+        struct ExistingUser {
+            id: Id,
+            email: String,
+            name: String,
+            role: Role,
+            password_hash: Option<String>,
+        }
+        let existing: Vec<ExistingUser> = existing_rows
+            .into_iter()
+            .map(|r| ExistingUser {
+                id: r.get("id"),
+                email: r.get("email"),
+                name: r.get("name"),
+                role: r.get::<String, _>("role").parse().unwrap_or(Role::Viewer),
+                password_hash: r.get("password_hash"),
+            })
+            .collect();
+
+        let existing_has_admin = existing.iter().any(|u| u.role == Role::Admin);
+        let declared_has_admin = declared.iter().any(|u| u.role == Role::Admin);
+        if existing_has_admin && !declared_has_admin {
+            return Err(StoreError::Invalid("cannot remove the last admin".into()));
+        }
+
+        // Delete undeclared users (ON DELETE CASCADE removes their sessions).
+        for e in &existing {
+            if !declared
+                .iter()
+                .any(|d| normalize_email(&d.email) == e.email)
+            {
+                sqlx::query("DELETE FROM users WHERE id=?")
+                    .bind(e.id)
+                    .execute(&mut **tx)
+                    .await?;
+                report.push(Delete, "user", &e.email);
+                auth_changed = true;
+            }
+        }
+
+        for d in declared {
+            let email = normalize_email(&d.email);
+            let name = d.name.trim();
+            match existing.iter().find(|e| e.email == email) {
+                Some(e) => {
+                    let password_changed = d
+                        .password
+                        .as_deref()
+                        .is_some_and(|h| e.password_hash.as_deref() != Some(h));
+                    let next_hash = d.password.as_deref().or(e.password_hash.as_deref());
+                    if e.name != name || e.role != d.role || password_changed {
+                        sqlx::query("UPDATE users SET name=?, role=?, password_hash=? WHERE id=?")
+                            .bind(name)
+                            .bind(d.role.as_str())
+                            .bind(next_hash)
+                            .bind(e.id)
+                            .execute(&mut **tx)
+                            .await?;
+                        if password_changed {
+                            sqlx::query("DELETE FROM sessions WHERE user_id=?")
+                                .bind(e.id)
+                                .execute(&mut **tx)
+                                .await?;
+                        }
+                        report.push(Update, "user", &email);
+                        auth_changed = true;
+                    }
+                }
+                None => {
+                    sqlx::query(
+                        "INSERT INTO users (email, name, role, password_hash) VALUES (?,?,?,?)",
+                    )
+                    .bind(&email)
+                    .bind(name)
+                    .bind(d.role.as_str())
+                    .bind(d.password.as_deref())
+                    .execute(&mut **tx)
+                    .await
+                    .map_err(map_err)?;
+                    report.push(Create, "user", &email);
+                    auth_changed = true;
+                }
+            }
+        }
+    }
+
+    if auth_changed {
+        bump_auth_version_tx(tx).await?;
     }
     Ok(())
 }

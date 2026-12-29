@@ -199,13 +199,15 @@ certificates:
 Quote wildcard hosts such as `"*.example.com"`. A bare `*` starts a YAML alias and the file
 fails to parse.
 
-Apply it with the `raahi` binary. It reads the admin URL from `RAAHI_URL`, which defaults to
-`http://127.0.0.1:9080`, and the admin token from `RAAHI_TOKEN`.
+Boot directly from a config file with `raahi --config raahi.yaml`, or apply live to a
+running instance with `raahi apply`. `raahi apply` reads the admin URL from `RAAHI_URL`
+(default `http://127.0.0.1:9080`) and the admin token from `RAAHI_TOKEN`.
 
 ```bash
-raahi apply -f raahi.yaml --dry-run   # print the plan, change nothing
+raahi --config raahi.yaml              # apply on startup before serving traffic
+raahi apply -f raahi.yaml --dry-run    # print the plan, change nothing
 raahi apply -f raahi.yaml
-raahi dump --format huml > raahi.huml # current state as a starting file
+raahi dump --format huml > raahi.huml  # current state as a starting file
 ```
 
 Apply compares the file with the database and changes only what differs, in one transaction.
@@ -223,9 +225,13 @@ Apply compares the file with the database and changes only what differs, in one 
 - If the file leaves out a credential `secret` or a certificate's `cert_pem` and `key_pem`,
   Raahi keeps the stored values. That is why a dump re-applies as a no-op. New basic-auth and
   jwt credentials need a secret.
-- The file doesn't cover settings, WASM modules, ACME accounts and EAB credentials, the
-  Cloudflare token, or users. Manage those through the API or UI. Use `/export` and `/import`
-  for full backups.
+- The file supports full control-plane configuration: `settings` (listeners, `http3_enabled`,
+  `default_lb`, `active_certificate`), `acme` (`cloudflare_api_token` and `eab`),
+  `wasm_modules` (`file`, `wasm_base64`, or `wat`), `auth` (`admin_token`, `sso`, and `users`),
+  plus `services` (proxy and static), `routes`, `stream_routes`, `plugins`, `consumers`, and
+  `certificates`. Omitted secret fields and WASM bytes keep their stored values on existing
+  entries so `raahi dump` re-applies as a no-op. Use `/export` and `/import` for full backups
+  including issued ACME account keys.
 
 The CLI isn't required. `POST /api/v1/config/apply` takes the file directly with
 `Content-Type: application/yaml`, `application/huml`, or `application/json`, and accepts

@@ -1368,7 +1368,7 @@ pub fn random_hex(bytes: usize) -> String {
     buf.iter().map(|b| format!("{b:02x}")).collect()
 }
 
-async fn hash_password(password: String) -> ApiResult<String> {
+pub(crate) async fn hash_password(password: String) -> ApiResult<String> {
     tokio::task::spawn_blocking(move || bcrypt::hash(password, bcrypt::DEFAULT_COST))
         .await
         .map_err(|e| ApiError::Internal(e.to_string()))?
@@ -1389,7 +1389,7 @@ pub(crate) async fn verify_password(auth: &AuthState, password: String, hash: St
     .unwrap_or(false)
 }
 
-fn validate_password(p: &str) -> ApiResult<()> {
+pub(crate) fn validate_password(p: &str) -> ApiResult<()> {
     if p.chars().count() < MIN_PASSWORD_LEN {
         return Err(ApiError::BadRequest(format!(
             "password must be at least {MIN_PASSWORD_LEN} characters"
@@ -1398,7 +1398,7 @@ fn validate_password(p: &str) -> ApiResult<()> {
     Ok(())
 }
 
-fn validate_email(e: &str) -> ApiResult<()> {
+pub(crate) fn validate_email(e: &str) -> ApiResult<()> {
     let e = e.trim();
     if e.len() < 3 || !e.contains('@') || e.starts_with('@') || e.ends_with('@') {
         return Err(ApiError::BadRequest("invalid email address".into()));

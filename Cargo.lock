@@ -2831,6 +2831,7 @@ dependencies = [
  "anyhow",
  "arc-swap",
  "axum",
+ "base64",
  "clap",
  "http",
  "mimalloc",

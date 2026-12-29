@@ -11,6 +11,8 @@ use axum::{Extension, Json};
 use chrono::Utc;
 use raahi_cluster::ClusterRole;
 use raahi_core::*;
+use raahi_discovery::DiscoveryRegistry;
+use raahi_store::Store;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio_stream::wrappers::BroadcastStream;
@@ -262,15 +264,22 @@ pub async fn delete_target(
 
 // ---- discovery ---------------------------------------------------------------
 
-pub(crate) fn validate_discovery_source(s: &AppState, spec: &DiscoverySourceSpec) -> ApiResult<()> {
+pub(crate) fn validate_discovery_source_with_registry(
+    registry: &DiscoveryRegistry,
+    spec: &DiscoverySourceSpec,
+) -> ApiResult<()> {
     if spec.name.trim().is_empty() {
         return Err(ApiError::BadRequest(
             "discovery source name is required".into(),
         ));
     }
-    s.discovery_registry
+    registry
         .validate(&spec.provider, &spec.config)
         .map_err(|error| ApiError::BadRequest(error.to_string()))
+}
+
+pub(crate) fn validate_discovery_source(s: &AppState, spec: &DiscoverySourceSpec) -> ApiResult<()> {
+    validate_discovery_source_with_registry(&s.discovery_registry, spec)
 }
 
 pub async fn discovery_providers(State(s): State<AppState>) -> Json<Value> {
@@ -602,8 +611,8 @@ pub async fn update_plugin(
 }
 
 /// A `wasm` plugin must reference an uploaded module by name.
-pub(crate) async fn ensure_wasm_module_exists(
-    s: &AppState,
+pub(crate) async fn ensure_wasm_module_exists_in_store(
+    store: &Store,
     plugin_type: PluginType,
     config: &Value,
 ) -> ApiResult<()> {
@@ -611,8 +620,7 @@ pub(crate) async fn ensure_wasm_module_exists(
         return Ok(());
     }
     let name = config["module"].as_str().unwrap_or("");
-    let exists = s
-        .store
+    let exists = store
         .list_wasm_modules()
         .await?
         .iter()
@@ -623,6 +631,14 @@ pub(crate) async fn ensure_wasm_module_exists(
         )));
     }
     Ok(())
+}
+
+pub(crate) async fn ensure_wasm_module_exists(
+    s: &AppState,
+    plugin_type: PluginType,
+    config: &Value,
+) -> ApiResult<()> {
+    ensure_wasm_module_exists_in_store(&s.store, plugin_type, config).await
 }
 
 pub async fn delete_plugin(
@@ -1015,8 +1031,8 @@ pub async fn create_certificate(
     Ok(Json(c))
 }
 
-pub(crate) async fn validate_acme_certificate(
-    s: &AppState,
+pub(crate) async fn validate_acme_certificate_in_store(
+    store: &Store,
     sni: &[String],
     config: &AcmeConfig,
 ) -> ApiResult<()> {
@@ -1024,14 +1040,22 @@ pub(crate) async fn validate_acme_certificate(
         .map_err(|error| ApiError::BadRequest(error.to_string()))?;
     let directory = raahi_acme::normalize_directory_url(&config.directory_url);
     if directory == ZEROSSL_DIRECTORY
-        && s.store.get_acme_account(directory).await?.is_none()
-        && s.store.get_acme_eab(directory).await?.is_none()
+        && store.get_acme_account(directory).await?.is_none()
+        && store.get_acme_eab(directory).await?.is_none()
     {
         return Err(ApiError::BadRequest(
             "Configure ZeroSSL EAB credentials before requesting a certificate".into(),
         ));
     }
     Ok(())
+}
+
+pub(crate) async fn validate_acme_certificate(
+    s: &AppState,
+    sni: &[String],
+    config: &AcmeConfig,
+) -> ApiResult<()> {
+    validate_acme_certificate_in_store(&s.store, sni, config).await
 }
 
 pub async fn delete_certificate(

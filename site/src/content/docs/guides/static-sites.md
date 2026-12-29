@@ -9,9 +9,7 @@ A static service serves files from a local directory on the Raahi host without r
 
 ## Create a static site
 
-In the web UI, open **Services**, choose **Static site**, enter an absolute directory path on the Raahi host, and create a route for its hostname.
-
-The equivalent declarative configuration in a [config file](/guides/config-files/):
+Write a [config file](/guides/config-files/) and start Raahi with it directly:
 
 ```yaml
 raahi_config: 1
@@ -26,6 +24,12 @@ routes:
     hosts: [docs.example.com]
     paths: [/]
 ```
+
+```bash
+raahi --config raahi.yaml
+```
+
+You can also apply the same file to a running instance with `raahi apply -f raahi.yaml`, or manage it through the REST API or the optional web UI (**Services** -> **Static site**).
 
 The Raahi process must have read access to the directory. Use a dedicated site directory instead of a home directory. In container deployments, mount the files into the container and set `root` to the path inside the container.
 

@@ -7,6 +7,7 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, anyhow, bail};
+use base64::Engine;
 use clap::{Args, Subcommand};
 use raahi_core::{ConfigFormat, parse_config};
 use serde_json::Value;
@@ -75,13 +76,14 @@ pub fn run(command: Command) -> anyhow::Result<()> {
     })
 }
 
-async fn apply(
+/// Read a declarative config file (YAML, HUML, or JSON) and expand `${VAR}`
+/// references from the local environment.
+pub fn load_config_value(
     file: &Path,
     format: Option<&str>,
-    dry_run: bool,
-    remote: &Remote,
-) -> anyhow::Result<()> {
-    let stdin = file == Path::new("-");
+    allow_stdin: bool,
+) -> anyhow::Result<Value> {
+    let stdin = allow_stdin && file == Path::new("-");
     let format = match format {
         Some(name) => {
             ConfigFormat::from_name(name).ok_or_else(|| anyhow!("unknown format '{name}'"))?
@@ -104,6 +106,91 @@ async fn apply(
     let doc = parse_config(&text, format).map_err(|e| anyhow!("{}: {e}", file.display()))?;
     let mut body = serde_json::to_value(&doc)?;
     expand_env(&mut body, &|name| std::env::var(name).ok())?;
+    let base_dir = if stdin {
+        None
+    } else {
+        file.parent().filter(|p| !p.as_os_str().is_empty())
+    };
+    inline_wasm_files(&mut body, base_dir)?;
+    Ok(body)
+}
+
+/// Resolve `wasm_modules[].file` paths on the local machine (relative to the config
+/// file's directory when not absolute) and inline their bytes into `wasm_base64` (or
+/// `wat` for `.wat` files).
+fn inline_wasm_files(body: &mut Value, base_dir: Option<&Path>) -> anyhow::Result<()> {
+    let Some(modules) = body.get_mut("wasm_modules").and_then(Value::as_array_mut) else {
+        return Ok(());
+    };
+    for module in modules {
+        let Some(obj) = module.as_object_mut() else {
+            continue;
+        };
+        let Some(file_str) = obj
+            .remove("file")
+            .and_then(|v| v.as_str().map(str::to_string))
+            .filter(|s| !s.trim().is_empty())
+        else {
+            continue;
+        };
+        let name = obj
+            .get("name")
+            .and_then(Value::as_str)
+            .unwrap_or("<unnamed>")
+            .to_string();
+        let has_other = obj
+            .get("wasm_base64")
+            .and_then(Value::as_str)
+            .is_some_and(|s| !s.trim().is_empty())
+            || obj
+                .get("wat")
+                .and_then(Value::as_str)
+                .is_some_and(|s| !s.trim().is_empty());
+        if has_other {
+            bail!("wasm module '{name}': provide only one of file, wasm_base64, or wat");
+        }
+        let raw_path = PathBuf::from(file_str.trim());
+        let resolved = if raw_path.is_absolute() {
+            raw_path
+        } else if let Some(dir) = base_dir {
+            dir.join(raw_path)
+        } else {
+            raw_path
+        };
+        if resolved
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("wat"))
+        {
+            let wat = std::fs::read_to_string(&resolved).with_context(|| {
+                format!("read wasm module '{name}' from {}", resolved.display())
+            })?;
+            obj.insert("wat".into(), Value::String(wat));
+        } else {
+            let bytes = std::fs::read(&resolved).with_context(|| {
+                format!("read wasm module '{name}' from {}", resolved.display())
+            })?;
+            let encoded = base64::engine::general_purpose::STANDARD.encode(bytes);
+            obj.insert("wasm_base64".into(), Value::String(encoded));
+        }
+    }
+    Ok(())
+}
+
+/// Read, parse, and expand a declarative config file into a [`raahi_core::ConfigDoc`]
+/// for direct startup application (`raahi --config <FILE>`).
+pub fn load_config_doc(file: &Path, format: Option<&str>) -> anyhow::Result<raahi_core::ConfigDoc> {
+    let body = load_config_value(file, format, false)?;
+    serde_json::from_value(body).with_context(|| format!("decode {}", file.display()))
+}
+
+async fn apply(
+    file: &Path,
+    format: Option<&str>,
+    dry_run: bool,
+    remote: &Remote,
+) -> anyhow::Result<()> {
+    let body = load_config_value(file, format, true)?;
 
     let path = if dry_run {
         "/config/apply?dry_run=true"

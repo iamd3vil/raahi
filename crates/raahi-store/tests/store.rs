@@ -1512,3 +1512,181 @@ async fn backup_imported_acme_certificates_claim_and_renew_despite_json_key_reor
         assert_eq!(live.key_pem, "NEW-KEY");
     }
 }
+
+#[tokio::test]
+async fn declarative_apply_covers_settings_acme_wasm_and_auth_with_roundtrip_noop() {
+    let store = Store::connect(&tmp_db()).await.unwrap();
+
+    // Minimal valid WASM binary header (`\0asm\x01\0\0\0`) base64-encoded.
+    let wasm_b64 = "AGFzbQEAAAA=";
+    let full = format!(
+        r#"
+raahi_config: 1
+settings:
+  proxy_http_addr: "0.0.0.0:8088"
+  proxy_https_addr: "0.0.0.0:8448"
+  admin_addr: "127.0.0.1:9088"
+  default_lb: random
+  http3_enabled: true
+  active_certificate: main-cert
+acme:
+  cloudflare_api_token: "cf-secret-token"
+  eab:
+    - directory_url: "https://acme.zerossl.com/v2/DV90"
+      key_id: "eab-kid-1"
+      hmac_key: "dGVzdC1obWFjLWtleQ"
+wasm_modules:
+  - name: tag-header
+    description: "adds a header"
+    wasm_base64: "{wasm_b64}"
+auth:
+  admin_token: "deadbeef-token-hash"
+  sso:
+    issuer: "https://idp.example.com"
+    client_id: "raahi-client"
+    client_secret: "sso-secret"
+    label: "Corp SSO"
+    auto_provision_role: viewer
+    allowed_domains: ["example.com"]
+  users:
+    - email: "Admin@Example.com"
+      name: "Primary Admin"
+      role: admin
+      password: "$2b$04$initialhashvalue"
+certificates:
+  - name: main-cert
+    sni: ["app.example.com"]
+    acme_config:
+      directory_url: "https://acme.zerossl.com/v2/DV90"
+      challenge: dns-01
+      email: "ops@example.com"
+services:
+  - name: app
+    targets:
+      - {{ host: 127.0.0.1, port: 8000 }}
+routes:
+  - name: app
+    service: app
+    hosts: ["app.example.com"]
+    paths: ["/"]
+    plugins:
+      - type: wasm
+        config: {{ module: tag-header }}
+"#
+    );
+
+    let report = store.apply_config(&doc(&full), false).await.unwrap();
+    assert!(report.touched("settings"));
+    assert!(report.listeners_changed);
+    assert!(report.active_cert_changed);
+    assert!(report.touched("acme"));
+    assert!(report.touched("acme_eab"));
+    assert!(report.touched("wasm_module"));
+    assert!(report.touched("admin_token"));
+    assert!(report.touched("sso"));
+    assert!(report.touched("user"));
+
+    let settings = store.get_settings().await.unwrap();
+    assert_eq!(settings.proxy_http_addr, "0.0.0.0:8088");
+    assert_eq!(settings.proxy_https_addr.as_deref(), Some("0.0.0.0:8448"));
+    assert_eq!(settings.admin_addr, "127.0.0.1:9088");
+    assert_eq!(settings.default_lb, LbAlgorithm::Random);
+    assert!(settings.http3_enabled);
+    assert!(settings.active_certificate_id.is_some());
+    assert_eq!(
+        store.get_cloudflare_api_token().await.unwrap().as_deref(),
+        Some("cf-secret-token")
+    );
+    let eabs = store.list_acme_eab().await.unwrap();
+    assert_eq!(eabs.len(), 1);
+    assert_eq!(eabs[0].key_id, "eab-kid-1");
+    assert_eq!(store.list_wasm_modules().await.unwrap().len(), 1);
+
+    let auth_snap = store.read_primary_auth_snapshot().await.unwrap();
+    assert_eq!(
+        auth_snap.admin_token_hash.as_deref(),
+        Some("deadbeef-token-hash")
+    );
+    assert!(auth_snap.has_users);
+    assert_eq!(
+        auth_snap.sso.as_ref().unwrap().issuer,
+        "https://idp.example.com"
+    );
+
+    // Dump omits all secrets/binaries, and re-applying across YAML, HUML, and JSON is a no-op.
+    let dumped = store.current_config().await.unwrap();
+    for format in [ConfigFormat::Yaml, ConfigFormat::Huml, ConfigFormat::Json] {
+        let text = render_config(&dumped, format).unwrap();
+        assert!(
+            !text.contains("cf-secret-token"),
+            "{format:?} leaked cf token"
+        );
+        assert!(
+            !text.contains("dGVzdC1obWFjLWtleQ"),
+            "{format:?} leaked EAB hmac"
+        );
+        assert!(!text.contains("sso-secret"), "{format:?} leaked SSO secret");
+        assert!(
+            !text.contains("deadbeef-token-hash"),
+            "{format:?} leaked admin token"
+        );
+        assert!(
+            !text.contains("initialhashvalue"),
+            "{format:?} leaked password hash"
+        );
+        assert!(!text.contains(wasm_b64), "{format:?} leaked wasm payload");
+
+        let back = parse_config(&text, format).unwrap();
+        let again = store.apply_config(&back, false).await.unwrap();
+        assert!(again.changes.is_empty(), "{format:?}: {:?}", again.changes);
+    }
+
+    // Password update revokes existing sessions for that user and bumps auth_version.
+    let admin = store
+        .get_user_by_email("admin@example.com")
+        .await
+        .unwrap()
+        .unwrap();
+    store
+        .create_session("sess-hash-1", admin.id, chrono::Duration::hours(1))
+        .await
+        .unwrap();
+    assert!(store.session_user("sess-hash-1").await.unwrap().is_some());
+    let auth_ver_before = store.auth_version().await.unwrap();
+    let pw_change = r#"
+raahi_config: 1
+auth:
+  users:
+    - email: "admin@example.com"
+      name: "Primary Admin"
+      role: admin
+      password: "$2b$04$rotatedhashvalue"
+"#;
+    store.apply_config(&doc(pw_change), false).await.unwrap();
+    assert!(store.session_user("sess-hash-1").await.unwrap().is_none());
+    assert!(store.auth_version().await.unwrap() > auth_ver_before);
+
+    // Removing the last admin is rejected atomically.
+    let wipe_admin = "raahi_config: 1\nauth:\n  users: []\n";
+    let err = store
+        .apply_config(&doc(wipe_admin), false)
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("last admin"), "{err}");
+
+    // Dropping a WASM module still referenced by an unmanaged plugin is rejected.
+    let drop_wasm = "raahi_config: 1\nwasm_modules: []\n";
+    let err = store
+        .apply_config(&doc(drop_wasm), false)
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("tag-header"), "{err}");
+
+    // Disabling SSO and clearing admin_token works cleanly.
+    let disable_sso = "raahi_config: 1\nauth:\n  admin_token: \"\"\n  sso:\n    enabled: false\n";
+    let report = store.apply_config(&doc(disable_sso), false).await.unwrap();
+    assert!(report.touched("admin_token") && report.touched("sso"));
+    let auth_after = store.read_primary_auth_snapshot().await.unwrap();
+    assert!(auth_after.admin_token_hash.is_none());
+    assert!(auth_after.sso.is_none());
+}

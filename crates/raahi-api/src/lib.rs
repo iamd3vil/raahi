@@ -41,6 +41,7 @@ use tracing::{error, info, warn};
 pub use auth::{
     AuthMethod, AuthState, DEFAULT_WORKER_AUTH_MAX_STALENESS_SECS, Principal, required_role,
 };
+pub use declarative::apply_startup_config;
 pub use error::{ApiError, ApiResult};
 pub use sso::sso_policy_digest;
 

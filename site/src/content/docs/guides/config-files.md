@@ -1,11 +1,11 @@
 ---
 title: Config files
-description: Keep services, routes, plugins, consumers, and certificates in a YAML or HUML file and apply it to a running instance.
+description: Keep your entire Raahi configuration in a YAML, HUML, or JSON file and boot with raahi --config or apply live with raahi apply.
 sidebar:
   order: 6
 ---
 
-You can write Raahi's configuration in a file, commit it, and apply it with `raahi apply`. The command sends the file to the management API, which writes it to the database like any other change. The UI keeps working, and you can mix the two. Raahi reads YAML, [HUML](https://huml.io), and JSON.
+You can keep your entire Raahi configuration in a file, commit it, and either boot directly from it (`raahi --config raahi.yaml`) or apply changes live (`raahi apply -f raahi.yaml`). Everything you can configure in the API or web UI works in the config file. The UI stays optional and works alongside config files. Raahi reads YAML, [HUML](https://huml.io), and JSON.
 
 ## Write a file
 
@@ -64,7 +64,11 @@ Each entry takes the same fields as the API's request body, with names where the
 
 | Section | Entries | Notes |
 | --- | --- | --- |
-| `services` | Services | Nest `targets`, `discovery` sources, and service `plugins` inside each one |
+| `settings` | Listeners and defaults | `proxy_http_addr`, `proxy_https_addr`, `admin_addr`, `default_lb`, `active_certificate` (by name), `http3_enabled`. Every field is optional |
+| `acme` | ACME provider secrets | `cloudflare_api_token` and `eab` credentials (`directory_url`, `key_id`, `hmac_key`) |
+| `wasm_modules` | Custom WASM modules | Keyed by `name`; supply `file` (local `.wasm` or `.wat`), `wasm_base64`, or `wat` |
+| `auth` | Management auth | `admin_token`, `sso` (OIDC), and `users` (keyed by email) |
+| `services` | Proxy or static services | Nest `targets`, `discovery` sources, and service `plugins` inside each one |
 | `routes` | HTTP routes | `service` and each `splits[].service` take a service name |
 | `stream_routes` | TCP listeners | `service` takes a service name |
 | `plugins` | Global plugins | |
@@ -77,9 +81,17 @@ Raahi rejects unknown fields. A typo, or an export-style `service_id`, fails wit
 Quote wildcard hosts in YAML. A bare `*.example.com` is YAML alias syntax and fails to parse. Write `hosts: ["*.example.com"]`.
 :::
 
-## Apply it
+## Start from a file or apply live
 
-`raahi apply` reads the management URL from `RAAHI_URL` and the admin token from `RAAHI_TOKEN`. The URL defaults to `http://127.0.0.1:9080`. Start with a dry run:
+To boot directly from a config file — applying listeners, static sites, routes, certificates, WASM modules, and auth before serving traffic — pass `--config` (`-c` / `RAAHI_CONFIG`):
+
+```bash
+raahi --config raahi.yaml
+```
+
+Re-running with the same file is idempotent and preserves IDs, issued ACME certificates, and discovered targets. Listener and `stream_routes` settings in `--config` take effect immediately on startup. (`--config` cannot be used on read-only cluster Workers; apply config on the Primary.)
+
+To update a running instance without restarting, use `raahi apply`. It reads the management URL from `RAAHI_URL` and the admin token from `RAAHI_TOKEN`. The URL defaults to `http://127.0.0.1:9080`. Start with a dry run:
 
 ```
 $ raahi apply -f raahi.yaml --dry-run
@@ -180,16 +192,55 @@ certificates:
 
 If an uploaded certificate already exists and you leave out both PEMs, Raahi keeps the stored ones.
 
-## What the file doesn't cover
+## Listeners, ACME, WASM modules, and management auth
 
-These stay in the UI and API:
+All control-plane settings can live in the same config file:
 
-- Settings and listener addresses
-- WASM modules, though a `wasm` plugin in the file can reference one by name
-- ACME accounts, EAB credentials, and the Cloudflare token
-- Users, SSO, and the admin token
+```yaml
+raahi_config: 1
 
-For a complete copy of an instance, secrets included, use [backup and restore](/operations/backup-and-restore/).
+settings:
+  proxy_http_addr: "0.0.0.0:80"
+  proxy_https_addr: "0.0.0.0:443"   # set "" to disable HTTPS
+  admin_addr: "127.0.0.1:9080"
+  http3_enabled: true
+  active_certificate: api
+
+acme:
+  cloudflare_api_token: "${CF_API_TOKEN}"
+  eab:
+    - directory_url: zerossl
+      key_id: "${ZEROSSL_EAB_KID}"
+      hmac_key: "${ZEROSSL_EAB_HMAC}"
+
+wasm_modules:
+  - name: add-trace
+    description: "injects a request header"
+    file: ./plugins/add-trace.wasm   # .wasm or .wat, resolved relative to this file
+
+auth:
+  admin_token: "${RAAHI_ADMIN_TOKEN}"
+  sso:
+    issuer: https://accounts.google.com
+    client_id: "${OIDC_CLIENT_ID}"
+    client_secret: "${OIDC_CLIENT_SECRET}"
+    label: Google
+    auto_provision_role: viewer
+    allowed_domains: [example.com]
+  users:
+    - email: admin@example.com
+      name: Admin
+      role: admin
+      password: "${ADMIN_PASSWORD}"
+```
+
+- **Secrets stay omitted in dumps.** `raahi dump` omits `cloudflare_api_token`, EAB `hmac_key`, `admin_token`, SSO `client_secret`, user `password`, credential secrets, certificate PEMs, and WASM payloads. Omitting those secret fields on an existing entry keeps the stored value, so dumping and re-applying is always a no-op.
+- **Clearing secrets or disabling SSO.** Set `cloudflare_api_token: ""` or `admin_token: ""` to clear them, or `sso: { enabled: false }` to disable SSO.
+- **Last-admin protection.** If admin users exist, `auth.users` must keep at least one `admin`. Changing a user's password invalidates that user's active sessions.
+- **WASM `file` paths.** `raahi --config` and `raahi apply` read `wasm_modules[].file` (`.wasm` or `.wat`) on the local machine and send compiled/base64 bytes. When calling `POST /api/v1/config/apply` directly over HTTP, pass `wasm_base64` or `wat` instead.
+- **Listener changes.** Listener fields in `settings` apply immediately on startup with `raahi --config`, and take effect on the next restart when changed via live `raahi apply`.
+
+For a complete binary backup including issued ACME account keys and secrets, use [backup and restore](/operations/backup-and-restore/).
 
 ## Use the API directly
 

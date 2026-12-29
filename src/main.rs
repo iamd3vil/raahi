@@ -27,6 +27,7 @@ use pingora::services::background::background_service;
 use raahi_acme::{AcmeHandle, AcmeService};
 use raahi_api::{
     ApiService, AppliedClusterState, AuthState, DEFAULT_WORKER_AUTH_MAX_STALENESS_SECS,
+    apply_startup_config,
 };
 use raahi_cluster::{
     AppliedSnapshot, CacheAuthConfig, ClusterBridges, ClusterConfig, ClusterHandle, ClusterRole,
@@ -37,7 +38,7 @@ use raahi_core::{
     AlpnChallengeRegistry, ClusterSnapshot, ProxyConfig, RouteSpec, ServiceSpec, Settings,
     TargetSpec,
 };
-use raahi_discovery::DiscoveryService;
+use raahi_discovery::{DiscoveryRegistry, DiscoveryService};
 use raahi_proxy::{
     AlpnChallengeResponder, CertHandle, CertStore, Http3Service, HttpLogService, Metrics,
     RaahiProxy, StreamProxyApp, alt_svc_header_for_addr, config_handle, install_crypto_provider,
@@ -61,6 +62,14 @@ struct Cli {
     /// SQLite database URL (created if missing).
     #[arg(long, env = "RAAHI_DB", default_value = "sqlite://raahi.db")]
     db: String,
+
+    /// Apply a declarative config file (YAML, HUML, or JSON) on startup before serving traffic.
+    #[arg(short, long, env = "RAAHI_CONFIG")]
+    config: Option<PathBuf>,
+
+    /// Format for --config: yaml, huml, or json (default: inferred from file extension).
+    #[arg(long, env = "RAAHI_CONFIG_FORMAT")]
+    config_format: Option<String>,
 
     /// Seed a demo service + route on startup (idempotent-ish; skips if a service exists).
     #[arg(long)]
@@ -312,6 +321,46 @@ fn resolve_http3_bind_addr(
     }
 }
 
+fn validate_startup_config_flags(
+    role: ClusterRole,
+    config: Option<&std::path::Path>,
+    config_format: Option<&str>,
+    seed: bool,
+) -> anyhow::Result<()> {
+    if config.is_some() && role == ClusterRole::Worker {
+        anyhow::bail!(
+            "--config cannot be used with --cluster-role=worker; apply configuration on the primary"
+        );
+    }
+    if config.is_some() && seed {
+        anyhow::bail!("--config and --seed cannot be used together");
+    }
+    if config.is_none() && config_format.is_some() {
+        anyhow::bail!("--config-format requires --config");
+    }
+    Ok(())
+}
+
+async fn apply_config_file_on_startup(
+    store: &Store,
+    path: &std::path::Path,
+    format: Option<&str>,
+) -> anyhow::Result<()> {
+    let mut doc = cli::load_config_doc(path, format)?;
+    let registry = DiscoveryRegistry::default();
+    let report = apply_startup_config(store, &registry, &mut doc)
+        .await
+        .map_err(|e| anyhow::anyhow!("apply startup config {}: {e:?}", path.display()))?;
+    let n = report.changes.len();
+    if n == 0 {
+        info!("config {}: already up to date (0 changes)", path.display());
+    } else {
+        let plural = if n == 1 { "" } else { "s" };
+        info!("config {}: applied {n} change{plural}", path.display());
+    }
+    Ok(())
+}
+
 fn map_pingora<E: std::fmt::Display>(e: E) -> anyhow::Error {
     anyhow::anyhow!("pingora: {e}")
 }
@@ -397,6 +446,12 @@ fn main() -> anyhow::Result<()> {
     }
 
     let cluster_role = resolve_cluster_role(cli.cluster_role, cli.primary_url.as_deref())?;
+    validate_startup_config_flags(
+        cluster_role,
+        cli.config.as_deref(),
+        cli.config_format.as_deref(),
+        cli.seed,
+    )?;
     let cluster_secret = load_cluster_secret(
         cli.cluster_secret.as_deref(),
         cli.cluster_secret_file.as_deref(),
@@ -443,7 +498,10 @@ fn main() -> anyhow::Result<()> {
                     store,
                 ));
             }
-            if cli.seed {
+            if let Some(config_path) = cli.config.as_deref() {
+                apply_config_file_on_startup(&store, config_path, cli.config_format.as_deref())
+                    .await?;
+            } else if cli.seed {
                 seed(&store).await?;
             }
             let (snapshot, db_cfg_ver) = store.build_snapshot_with_db_version().await?;
@@ -1084,5 +1142,170 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn cli_startup_config_flag_validation() {
+        let parsed = Cli::try_parse_from(["raahi", "-c", "raahi.yaml"]).unwrap();
+        assert_eq!(
+            parsed.config.as_deref(),
+            Some(std::path::Path::new("raahi.yaml"))
+        );
+        assert!(
+            validate_startup_config_flags(
+                ClusterRole::Standalone,
+                parsed.config.as_deref(),
+                parsed.config_format.as_deref(),
+                parsed.seed,
+            )
+            .is_ok()
+        );
+        assert!(
+            validate_startup_config_flags(
+                ClusterRole::Primary,
+                parsed.config.as_deref(),
+                parsed.config_format.as_deref(),
+                parsed.seed,
+            )
+            .is_ok()
+        );
+        assert!(
+            validate_startup_config_flags(
+                ClusterRole::Worker,
+                parsed.config.as_deref(),
+                None,
+                false,
+            )
+            .is_err()
+        );
+        assert!(
+            validate_startup_config_flags(
+                ClusterRole::Standalone,
+                parsed.config.as_deref(),
+                None,
+                true,
+            )
+            .is_err()
+        );
+        assert!(
+            validate_startup_config_flags(ClusterRole::Standalone, None, Some("yaml"), false,)
+                .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn startup_config_applies_static_site_idempotently_and_rejects_bad_root() {
+        let dir = tempfile::tempdir().unwrap();
+        let site_dir = dir.path().join("www");
+        std::fs::create_dir_all(&site_dir).unwrap();
+        std::fs::write(site_dir.join("index.html"), "<h1>hello</h1>").unwrap();
+
+        let cfg_path = dir.path().join("raahi.yaml");
+        std::fs::write(
+            &cfg_path,
+            format!(
+                "raahi_config: 1\nservices:\n  - name: site\n    kind: static\n    root: {}\n    spa_fallback: true\nroutes:\n  - name: site\n    service: site\n    hosts: [example.com]\n    paths: [/]\n",
+                site_dir.display()
+            ),
+        )
+        .unwrap();
+
+        let store = Store::connect("sqlite::memory:").await.unwrap();
+        apply_config_file_on_startup(&store, &cfg_path, None)
+            .await
+            .unwrap();
+
+        let services = store.list_services().await.unwrap();
+        assert_eq!(services.len(), 1);
+        assert_eq!(services[0].name, "site");
+        assert_eq!(services[0].kind, raahi_core::ServiceKind::Static);
+        assert!(services[0].spa_fallback);
+
+        let routes = store.list_routes().await.unwrap();
+        assert_eq!(routes.len(), 1);
+        assert_eq!(routes[0].hosts, vec!["example.com".to_string()]);
+
+        // Re-applying on next startup is idempotent and keeps IDs stable.
+        let svc_id = services[0].id;
+        apply_config_file_on_startup(&store, &cfg_path, None)
+            .await
+            .unwrap();
+        assert_eq!(store.list_services().await.unwrap()[0].id, svc_id);
+
+        // Dangerous root `/` is rejected at startup.
+        let bad_cfg = dir.path().join("bad.yaml");
+        std::fs::write(
+            &bad_cfg,
+            "raahi_config: 1\nservices:\n  - name: bad\n    kind: static\n    root: /\n",
+        )
+        .unwrap();
+        assert!(
+            apply_config_file_on_startup(&store, &bad_cfg, None)
+                .await
+                .is_err()
+        );
+
+        // Full config file with settings, local .wat WASM module file, auth (token + admin user),
+        // and a static site applies cleanly in a single startup pass.
+        let wat_path = dir.path().join("noop.wat");
+        std::fs::write(
+            &wat_path,
+            "(module (memory (export \"memory\") 1) (func (export \"raahi_alloc\") (param i32) (result i32) (i32.const 1024)) (func (export \"on_request\") (param i32 i32) (result i64) (i64.const 0)))",
+        )
+        .unwrap();
+        let full_cfg = dir.path().join("full.yaml");
+        std::fs::write(
+            &full_cfg,
+            format!(
+                r#"raahi_config: 1
+settings:
+  proxy_http_addr: "0.0.0.0:8085"
+  proxy_https_addr: ""
+  http3_enabled: false
+wasm_modules:
+  - name: noop
+    description: "local wat plugin"
+    file: "./noop.wat"
+auth:
+  admin_token: "my-secret-admin-token"
+  users:
+    - email: "owner@example.com"
+      name: "Owner"
+      role: admin
+      password: "super-long-password-123"
+services:
+  - name: site
+    kind: static
+    root: {}
+    spa_fallback: true
+routes:
+  - name: site
+    service: site
+    hosts: ["site.example.com"]
+    paths: ["/"]
+    plugins:
+      - type: wasm
+        config: {{ module: noop }}
+"#,
+                site_dir.display()
+            ),
+        )
+        .unwrap();
+
+        let store2 = Store::connect("sqlite::memory:").await.unwrap();
+        apply_config_file_on_startup(&store2, &full_cfg, None)
+            .await
+            .unwrap();
+        let settings = store2.get_settings().await.unwrap();
+        assert_eq!(settings.proxy_http_addr, "0.0.0.0:8085");
+        assert!(settings.proxy_https_addr.is_none());
+        assert_eq!(store2.list_wasm_modules().await.unwrap().len(), 1);
+        let auth_snap = store2.read_primary_auth_snapshot().await.unwrap();
+        assert!(auth_snap.admin_token_hash.is_some());
+        assert!(auth_snap.has_users);
+        // Re-applying with the same plaintext password is a no-op (bcrypt matches existing hash).
+        apply_config_file_on_startup(&store2, &full_cfg, None)
+            .await
+            .unwrap();
     }
 }

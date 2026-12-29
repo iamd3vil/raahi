@@ -14,6 +14,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::model::*;
 use crate::spec::*;
+use crate::users::Role;
 
 /// The only `raahi_config` version this build understands.
 pub const CONFIG_VERSION: u32 = 1;
@@ -103,6 +104,14 @@ fn is_empty_obj(v: &serde_json::Value) -> bool {
 pub struct ConfigDoc {
     pub raahi_config: u32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub settings: Option<ConfigSettings>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub acme: Option<ConfigAcme>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wasm_modules: Option<Vec<ConfigWasmModule>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auth: Option<ConfigAuth>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub services: Option<Vec<ConfigService>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub routes: Option<Vec<ConfigRoute>>,
@@ -115,6 +124,116 @@ pub struct ConfigDoc {
     pub consumers: Option<Vec<ConfigConsumer>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub certificates: Option<Vec<ConfigCertificate>>,
+}
+
+/// Global listener and default proxy settings. Every field is optional so you can
+/// override only the settings you care about; omitted fields keep their stored values.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ConfigSettings {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub proxy_http_addr: Option<String>,
+    /// Set to `""` to disable HTTPS, or omit to leave unchanged.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub proxy_https_addr: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub admin_addr: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_lb: Option<LbAlgorithm>,
+    /// Name of the default HTTPS certificate (`""` clears it, omit leaves unchanged).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_certificate: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub http3_enabled: Option<bool>,
+}
+
+/// ACME provider credentials (Cloudflare DNS-01 token and EAB credentials).
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ConfigAcme {
+    /// Cloudflare API token for DNS-01 challenges (`""` clears it, omit keeps stored).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cloudflare_api_token: Option<String>,
+    /// External Account Binding credentials (for ZeroSSL or custom CAs). Absent = leave untouched.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub eab: Option<Vec<ConfigAcmeEab>>,
+}
+
+/// EAB credentials for a single ACME directory. An omitted `hmac_key` keeps the stored
+/// key for an existing directory (dumps omit secrets).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ConfigAcmeEab {
+    pub directory_url: String,
+    pub key_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hmac_key: Option<String>,
+}
+
+/// A WASM plugin module keyed by `name`. Supply `file` (resolved locally by `raahi apply`
+/// or `raahi --config`), `wasm_base64`, or `wat`. Omitting all three on an existing module
+/// keeps its stored bytes (dumps omit binary payloads).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ConfigWasmModule {
+    pub name: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub description: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub file: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wasm_base64: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wat: Option<String>,
+}
+
+/// Management authentication: admin API token, OpenID Connect SSO, and admin-UI users.
+/// Absent fields are left untouched.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ConfigAuth {
+    /// Admin API token (`""` clears it, omit keeps stored). Hashed before storing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub admin_token: Option<String>,
+    /// OpenID Connect SSO configuration. Set `enabled: false` to disable SSO.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sso: Option<ConfigSso>,
+    /// Admin-UI user accounts keyed by email (case-insensitive). Absent = leave untouched.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub users: Option<Vec<ConfigUser>>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ConfigSso {
+    #[serde(default = "d_true", skip_serializing_if = "is_true")]
+    pub enabled: bool,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub issuer: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub client_id: String,
+    /// OIDC client secret. Omit on an existing SSO configuration to keep the stored secret.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client_secret: Option<String>,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub label: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auto_provision_role: Option<Role>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub allowed_domains: Vec<String>,
+}
+
+/// An admin-UI user keyed by `email`. An omitted `password` keeps an existing user's
+/// stored password hash (or creates a passwordless SSO-only user if new).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ConfigUser {
+    pub email: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub name: String,
+    pub role: Role,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub password: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

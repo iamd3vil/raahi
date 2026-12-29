@@ -12,6 +12,8 @@ Routes, upstreams, plugins, users, and certificates live in the Raahi database. 
 | Option | Environment variable | Purpose |
 | --- | --- | --- |
 | `--db <URL>` | `RAAHI_DB` | SQLite URL. Default: `sqlite://raahi.db` |
+| `-c, --config <FILE>` | `RAAHI_CONFIG` | Apply a YAML, HUML, or JSON [config file](/guides/config-files/) on startup before serving traffic |
+| `--config-format <FMT>` | `RAAHI_CONFIG_FORMAT` | Override `--config` format (`yaml`, `huml`, or `json`; default: from file extension) |
 | `--seed` | | Create the demo service and route when no service exists |
 | `--http-addr <ADDR>` | | Override the stored HTTP listener |
 | `--https-addr <ADDR>` | | Override the stored HTTPS listener |
