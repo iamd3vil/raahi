@@ -297,20 +297,20 @@ pub async fn refresh_cluster_snapshot(state: &AppState) -> ApiResult<Arc<Cluster
 /// `snapshot_build_lock` so revision announcements stay strictly ordered with swaps
 /// across mutations, background retries, and HTTP recovery, while coalescing
 /// redundant concurrent builds (R3-12, R4-8, R5-1, R5-9).
+///
+/// Whenever a full snapshot is rebuilt, BOTH gossip revision dimensions (`config_version`
+/// and `cert_version`) are updated unconditionally so a config-only publisher covering a
+/// concurrent auth/cert change never leaves gossip lagging after coalescing (R6-3).
 pub async fn publish_cluster_snapshot(
     state: &AppState,
-    update_cfg: bool,
-    update_cert: bool,
+    _update_cfg: bool,
+    _update_cert: bool,
 ) -> ApiResult<Arc<ClusterSnapshot>> {
     let _guard = state.snapshot_build_lock.lock().await;
     let (snap, rebuilt) = build_and_store_snapshot_locked(state, false).await?;
     if rebuilt {
-        if update_cfg {
-            state.cluster.set_config_version(snap.version);
-        }
-        if update_cert {
-            state.cluster.set_cert_version(snap.cert_version);
-        }
+        state.cluster.set_config_version(snap.version);
+        state.cluster.set_cert_version(snap.cert_version);
         let _ = state
             .cluster_events_tx
             .send((snap.version, snap.cert_version));
@@ -321,23 +321,31 @@ pub async fn publish_cluster_snapshot(
 /// Notify Workers after an authoritative SQLite auth/user/session/SSO commit on Primary
 /// (which already atomically incremented `settings.auth_version` inside the DB transaction)
 /// by spawning an independent coalescing publication task so HTTP request cancellation can
-/// never abort publication (R5-1, R5-9). Returns the published effective `cert_version`.
-pub async fn notify_auth_changed(state: &AppState) -> u64 {
+/// never abort publication (R5-1, R5-9).
+///
+/// Returns `Ok(published_cert_version)` ONLY when publication succeeds (or `Ok(0)` outside
+/// Primary mode), or `Err(ApiError::ServiceUnavailable)` when cluster publication fails
+/// so callers never return an old published watermark for a newly committed session (R6-4).
+pub async fn notify_auth_changed(state: &AppState) -> ApiResult<u64> {
     if state.cluster.role() != ClusterRole::Primary {
-        return state.cert_version.load(Ordering::Acquire);
+        return Ok(state.cert_version.load(Ordering::Acquire));
     }
     state.snapshot_notify.notify_one();
     let cloned = state.clone();
     let handle = tokio::spawn(async move { publish_cluster_snapshot(&cloned, true, true).await });
     match handle.await {
-        Ok(Ok(snap)) => snap.cert_version,
+        Ok(Ok(snap)) => Ok(snap.cert_version),
         Ok(Err(err)) => {
             error!("cluster snapshot refresh after auth change failed: {err:?}");
-            state.applied_state.load().cert_version
+            Err(ApiError::ServiceUnavailable(
+                "cluster snapshot publication failed; try again".into(),
+            ))
         }
         Err(join_err) => {
             error!("cluster snapshot publication task panicked: {join_err}");
-            state.applied_state.load().cert_version
+            Err(ApiError::ServiceUnavailable(
+                "cluster snapshot publication failed; try again".into(),
+            ))
         }
     }
 }
@@ -694,34 +702,27 @@ impl BackgroundService for ApiService {
                     AuthState::new_worker(&self.cluster_id, cluster_secret.as_deref())
                         .with_worker_auth_max_staleness(self.worker_auth_max_staleness_secs)
                 } else {
-                    let admin_hash = match store.get_admin_token_hash().await {
+                    let auth_snap = match store.read_primary_auth_snapshot().await {
                         Ok(v) => v,
                         Err(e) => {
-                            error!("admin API: failed to load admin token hash from DB (refusing to fail open): {e}");
+                            error!("admin API: failed to load primary auth state from DB (refusing to fail open): {e}");
                             return;
                         }
                     };
-                    let user_count = match store.count_users().await {
-                        Ok(n) => n,
-                        Err(e) => {
-                            error!("admin API: failed to count users in DB (refusing to fail open): {e}");
-                            return;
-                        }
-                    };
-                    let sso = match store.get_sso_config().await {
-                        Ok(v) => v,
-                        Err(e) => {
-                            error!("admin API: failed to load SSO config from DB (refusing to fail open): {e}");
-                            return;
-                        }
-                    };
-                    AuthState::with_cluster_secret(
-                        admin_hash,
-                        user_count > 0,
-                        sso,
+                    let a = AuthState::with_cluster_secret(
+                        auth_snap.admin_token_hash.clone(),
+                        auth_snap.has_users,
+                        auth_snap.sso.clone(),
                         &self.cluster_id,
                         cluster_secret.as_deref(),
-                    )
+                    );
+                    a.reconcile_primary_auth_fields(
+                        auth_snap.auth_version,
+                        auth_snap.admin_token_hash,
+                        auth_snap.has_users,
+                        auth_snap.sso,
+                    );
+                    a
                 }
                 .with_trusted_proxies(self.trusted_proxies.clone());
                 let arc = Arc::new(a);
@@ -735,9 +736,9 @@ impl BackgroundService for ApiService {
         if auth.enabled() {
             info!(
                 "admin API auth: enabled (token: {}, users: {}, sso: {})",
-                auth.admin_hash.load().is_some(),
-                auth.has_users.load(Ordering::Relaxed),
-                auth.sso.load().is_some()
+                auth.admin_token_hash().is_some(),
+                auth.has_users(),
+                auth.current_sso().is_some()
             );
         } else {
             info!("admin API auth: open (no admin token and no users)");

@@ -388,7 +388,7 @@ pub async fn auth_logout(
         s.store.delete_session(&body.sid_hash).await?;
     }
     s.auth.bump_auth_generation();
-    crate::notify_auth_changed(&s).await;
+    let _ = crate::notify_auth_changed(&s).await;
     Ok(Json(json!({ "signed_out": true })))
 }
 

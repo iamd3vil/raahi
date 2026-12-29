@@ -3230,7 +3230,7 @@ async fn test_r5_committed_auth_version_primary_reconcile_and_coalescing() {
     for _ in 0..8 {
         let st = state_for_test.clone();
         handles.push(tokio::spawn(async move {
-            raahi_api::notify_auth_changed(&st).await
+            let _ = raahi_api::notify_auth_changed(&st).await;
         }));
     }
     for h in handles {
@@ -3258,4 +3258,256 @@ async fn test_r5_committed_auth_version_primary_reconcile_and_coalescing() {
     );
 
     srv.abort();
+}
+
+// ============================================================================
+// Test 11: Round 6 Regressions (R6-1 stale version rejection, R6-3 mixed-dimension
+//          coalescing gossip revisions, R6-4 login/SSO 503 + session cleanup on
+//          oversized snapshot failure, R6-5 /admin/status SQLite reconciliation)
+// ============================================================================
+#[tokio::test]
+async fn test_r6_versioned_primary_auth_mixed_coalescing_pub_failure_and_status_reconcile() {
+    let secret = "r6-secret".to_string();
+    let cluster_id = "r6-checks";
+    let rpc_token = derive_rpc_token(cluster_id, &secret);
+
+    // 1. R6-1: Out-of-order / late stale reconciliation (including stale deletion)
+    //    cannot overwrite a newer reconciled PrimaryAuthView.
+    {
+        let auth = AuthState::with_cluster_secret(None, false, None, cluster_id, Some(&secret));
+        auth.reconcile_primary_auth_fields(42, Some("hash-token-b".into()), false, None);
+        assert_eq!(auth.admin_token_hash().as_deref(), Some("hash-token-b"));
+        assert!(auth.enabled());
+        assert_eq!(auth.primary_auth_version(), 42);
+
+        // Stale gen 41 with token A must be ignored.
+        auth.reconcile_primary_auth_fields(41, Some("hash-token-a".into()), false, None);
+        assert_eq!(auth.admin_token_hash().as_deref(), Some("hash-token-b"));
+        assert_eq!(auth.primary_auth_version(), 42);
+
+        // Stale gen 41 with None (late token deletion) must NOT revert Primary to open!
+        auth.reconcile_primary_auth_fields(41, None, false, None);
+        assert_eq!(auth.admin_token_hash().as_deref(), Some("hash-token-b"));
+        assert!(auth.enabled());
+    }
+
+    // 2. R6-3, R6-4, R6-5: Mixed-dimension coalescing gossip updates, public /admin/status
+    //    reconciliation, and 503 + session cleanup on oversized snapshot publication failure.
+    {
+        let store = Store::connect("sqlite::memory:").await.unwrap();
+        let config = config_handle(store.build_snapshot().await.unwrap());
+        let (_, discovery_handle, publisher, discovery_registry) =
+            DiscoveryService::new("sqlite::memory:".into(), store.clone(), config.clone());
+
+        let gossip_addr = free_udp_addr();
+        let primary_cluster = RunningCluster::start(
+            ClusterConfig {
+                role: ClusterRole::Primary,
+                node_id: "r6-primary".into(),
+                cluster_id: cluster_id.into(),
+                gossip_addr: Some(gossip_addr),
+                seeds: vec![],
+                secret: Some(secret.clone()),
+                gossip_interval: Duration::from_millis(50),
+                ..Default::default()
+            },
+            ClusterBridges::default(),
+        );
+        let (tx, _) = broadcast::channel(32);
+        let (_sd_tx, sd_rx) = watch::channel(false);
+        let auth = Arc::new(AuthState::with_cluster_secret(
+            None,
+            false,
+            None,
+            cluster_id,
+            Some(secret.as_str()),
+        ));
+        let state = AppState {
+            store: store.clone(),
+            config: config.clone(),
+            metrics: Arc::new(Metrics::new()),
+            cert_handle: CertHandle::new(CertStore::from_certs(vec![], None)),
+            acme_handle: AcmeHandle::default(),
+            discovery_handle,
+            discovery_registry,
+            publisher,
+            ui_dir: None,
+            auth: auth.clone(),
+            cluster: primary_cluster.handle.clone(),
+            peer_client: PeerClient::default_with_secret(Some(derive_telemetry_token(
+                cluster_id, &secret,
+            ))),
+            cluster_rpc_token: Some(rpc_token.clone()),
+            cluster_telemetry_token: Some(derive_telemetry_token(cluster_id, &secret)),
+            primary_incarnation: "inc-r6".into(),
+            primary_url: None,
+            cert_version: Arc::new(AtomicU64::new(0)),
+            cluster_events_tx: tx,
+            cluster_snapshot: Arc::new(ArcSwap::from_pointee(None)),
+            applied_state: Arc::new(ArcSwap::from_pointee(AppliedClusterState::default())),
+            snapshot_build_lock: Arc::new(tokio::sync::Mutex::new(())),
+            snapshot_dirty: Arc::new(AtomicBool::new(false)),
+            published_cfg_version: Arc::new(AtomicU64::new(0)),
+            published_cert_version: Arc::new(AtomicU64::new(0)),
+            published_auth_version: Arc::new(AtomicU64::new(0)),
+            snapshot_builds: Arc::new(AtomicU64::new(0)),
+            snapshot_notify: Arc::new(tokio::sync::Notify::new()),
+            sync_status: Arc::new(SnapshotSyncStatus::default()),
+            listener_restart_required: Arc::new(AtomicBool::new(false)),
+            listener_drift_reasons: Arc::new(RwLock::new(Vec::new())),
+            http3_bind_failed: Arc::new(AtomicBool::new(false)),
+            ready: Arc::new(AtomicBool::new(true)),
+            shutdown_rx: sd_rx,
+        };
+        let state_for_test = state.clone();
+        let app = build_router(state);
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        let client = reqwest::Client::new();
+
+        // R6-5: Unannounced admin token commit in SQLite must immediately appear on
+        // unauthenticated GET /api/v1/admin/status!
+        store
+            .set_admin_token_hash(Some("unannounced-token-hash"))
+            .await
+            .unwrap();
+        let status_json: Value = client
+            .get(format!("http://{addr}/api/v1/admin/status"))
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(status_json["auth_enabled"], json!(true));
+        assert_eq!(status_json["token_enabled"], json!(true));
+        // Reset token back to None, create real admin user for R6-4 while open.
+        store.set_admin_token_hash(None).await.unwrap();
+        let created_admin = client
+            .post(format!("http://{addr}/api/v1/users"))
+            .json(&json!({
+                "email": "r6-admin@example.com",
+                "name": "R6 Admin",
+                "role": "admin",
+                "password": "r6-valid-password"
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(created_admin.status(), reqwest::StatusCode::OK);
+
+        // R6-3: Mixed-dimension coalescing — commit an auth mutation AND bump config version,
+        // then run a config-only publish (`update_cfg=true, update_cert=false`) followed by an
+        // auth-only publish (`update_cfg=false, update_cert=true`) which coalesces.
+        // Gossip metadata MUST reflect BOTH new config_version AND new cert_version!
+        let mut bumped_cfg = (*config.load().data).clone();
+        bumped_cfg.version += 1;
+        let expected_cfg_ver = bumped_cfg.version;
+        config.store(bumped_cfg);
+        store
+            .create_user("r6-gossip@example.com", "Gossip", raahi_core::Role::Viewer, None)
+            .await
+            .unwrap();
+        let pub_snap = raahi_api::publish_cluster_snapshot(&state_for_test, true, false)
+            .await
+            .unwrap();
+        let expected_cert_ver = pub_snap.cert_version;
+        assert!(expected_cert_ver > 0);
+        // Second call coalesces cleanly without losing cert_version on gossip.
+        let _coalesced = raahi_api::publish_cluster_snapshot(&state_for_test, false, true)
+            .await
+            .unwrap();
+        wait_until(
+            Duration::from_secs(5),
+            "R6-3: gossip advertises both config_version and cert_version",
+            || async {
+                primary_cluster.handle.peers().await.iter().any(|p| {
+                    p.node_id == "r6-primary"
+                        && p.config_version == expected_cfg_ver
+                        && p.cert_version == expected_cert_ver
+                })
+            },
+        )
+        .await;
+
+        // R6-4: Configure SSO, then make snapshot exceed MAX_SNAPSHOT_BYTES
+        // so SQLite session insertion succeeds while cluster publication fails!
+        let sso_cfg = raahi_core::SsoConfig {
+            issuer: "https://idp.r6.example".into(),
+            client_id: "r6-cid".into(),
+            client_secret: "r6-csec".into(),
+            label: "R6".into(),
+            auto_provision_role: Some(raahi_core::Role::Viewer),
+            allowed_domains: vec!["example.com".into()],
+        };
+        store.set_sso_config(Some(&sso_cfg)).await.unwrap();
+        let sso_digest = raahi_api::sso_policy_digest(&sso_cfg);
+
+        // Insert a 25 MiB WASM module whose base64 JSON serialization (~33.3 MiB) exceeds MAX_SNAPSHOT_BYTES (32 MiB).
+        store
+            .create_wasm_module("oversized-r6-blob", "oversized test", &vec![123u8; 25 * 1024 * 1024])
+            .await
+            .unwrap();
+
+        // Worker-delegated password login MUST return 503 (never 200 with unusable session!)
+        // AND must not leave a leaked session row in SQLite.
+        let login_fail = client
+            .post(format!("http://{addr}/internal/cluster/auth/login"))
+            .header(CLUSTER_SECRET_HEADER, &rpc_token)
+            .json(&json!({
+                "email": "r6-admin@example.com",
+                "password": "r6-valid-password",
+                "client_ip": "127.0.0.1"
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(
+            login_fail.status(),
+            reqwest::StatusCode::SERVICE_UNAVAILABLE,
+            "R6-4: password login must return 503 when cluster publication fails"
+        );
+
+        // Worker-delegated SSO resolve MUST also return 503 and not leak a session row.
+        let sso_fail = client
+            .post(format!("http://{addr}/internal/cluster/sso/resolve"))
+            .header(CLUSTER_SECRET_HEADER, &rpc_token)
+            .json(&json!({
+                "email": "r6-admin@example.com",
+                "name": "R6 Admin",
+                "role": "viewer",
+                "issuer": sso_cfg.issuer,
+                "client_id": sso_cfg.client_id,
+                "policy_digest": sso_digest
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(
+            sso_fail.status(),
+            reqwest::StatusCode::SERVICE_UNAVAILABLE,
+            "R6-4: delegated SSO login must return 503 when cluster publication fails"
+        );
+
+        // Remove the oversized blob and verify snapshot has 0 leaked active_sessions!
+        let mods = store.list_wasm_modules().await.unwrap();
+        for m in mods {
+            store.delete_wasm_module(m.id).await.unwrap();
+        }
+        let clean_snap = raahi_api::refresh_cluster_snapshot(&state_for_test)
+            .await
+            .unwrap();
+        assert!(
+            clean_snap.auth.as_ref().unwrap().active_sessions.is_empty(),
+            "R6-4: failed login publications must clean up their newly inserted sessions"
+        );
+
+        srv.abort();
+        primary_cluster.stop().await;
+    }
 }

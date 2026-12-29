@@ -204,6 +204,73 @@ impl Store {
         Ok(row.as_ref().map(map_user))
     }
 
+    /// Atomically enforce the last-administrator invariant, update profile fields,
+    /// clear all existing sessions if `password_hash` is `Some`, and advance
+    /// `settings.auth_version` inside a single `BEGIN IMMEDIATE` transaction (R3-2, R5-1, R6-2).
+    pub async fn update_user_checked(
+        &self,
+        id: Id,
+        email: &str,
+        name: &str,
+        role: Role,
+        password_hash: Option<&str>,
+    ) -> Result<Option<User>, StoreError> {
+        let mut tx = self.begin_write().await?;
+        let current_row = sqlx::query("SELECT role FROM users WHERE id = ?")
+            .bind(id)
+            .fetch_optional(&mut *tx)
+            .await?;
+        let Some(current_row) = current_row else {
+            tx.rollback().await?;
+            return Ok(None);
+        };
+        let current_role: Role = current_row
+            .get::<String, _>("role")
+            .parse()
+            .unwrap_or(Role::Viewer);
+        if current_role == Role::Admin && role != Role::Admin {
+            let admins: i64 =
+                sqlx::query_scalar("SELECT COUNT(*) FROM users WHERE role = 'admin'")
+                    .fetch_one(&mut *tx)
+                    .await?;
+            if admins <= 1 {
+                tx.rollback().await?;
+                return Err(StoreError::Invalid(
+                    "cannot remove or demote the last admin user".into(),
+                ));
+            }
+        }
+        let res = sqlx::query(
+            "UPDATE users SET email=?, name=?, role=?, \
+             password_hash = COALESCE(?, password_hash) WHERE id=?",
+        )
+        .bind(normalize_email(email))
+        .bind(name)
+        .bind(role.as_str())
+        .bind(password_hash)
+        .bind(id)
+        .execute(&mut *tx)
+        .await
+        .map_err(map_conflict)?;
+        if res.rows_affected() == 0 {
+            tx.rollback().await?;
+            return Ok(None);
+        }
+        if password_hash.is_some() {
+            sqlx::query("DELETE FROM sessions WHERE user_id = ?")
+                .bind(id)
+                .execute(&mut *tx)
+                .await?;
+        }
+        let row = sqlx::query("SELECT * FROM users WHERE id = ?")
+            .bind(id)
+            .fetch_optional(&mut *tx)
+            .await?;
+        bump_auth_version_tx(&mut tx).await?;
+        tx.commit().await?;
+        Ok(row.as_ref().map(map_user))
+    }
+
     /// Atomically update profile fields and, if `password_hash` is `Some`,
     /// delete all existing sessions for the user in the same SQLite transaction (R3-2, R5-1).
     pub async fn update_user_and_clear_sessions(
@@ -459,6 +526,47 @@ impl Store {
         Ok(())
     }
 
+    /// Delete a user while enforcing the last-administrator invariant inside the same
+    /// `BEGIN IMMEDIATE` transaction and atomically bumping `auth_version` (R5-1, R6-2).
+    pub async fn delete_user_checked(&self, id: Id) -> Result<bool, StoreError> {
+        let mut tx = self.begin_write().await?;
+        let current_row = sqlx::query("SELECT role FROM users WHERE id = ?")
+            .bind(id)
+            .fetch_optional(&mut *tx)
+            .await?;
+        let Some(current_row) = current_row else {
+            tx.rollback().await?;
+            return Ok(false);
+        };
+        let current_role: Role = current_row
+            .get::<String, _>("role")
+            .parse()
+            .unwrap_or(Role::Viewer);
+        if current_role == Role::Admin {
+            let admins: i64 =
+                sqlx::query_scalar("SELECT COUNT(*) FROM users WHERE role = 'admin'")
+                    .fetch_one(&mut *tx)
+                    .await?;
+            if admins <= 1 {
+                tx.rollback().await?;
+                return Err(StoreError::Invalid(
+                    "cannot remove or demote the last admin user".into(),
+                ));
+            }
+        }
+        let res = sqlx::query("DELETE FROM users WHERE id = ?")
+            .bind(id)
+            .execute(&mut *tx)
+            .await?;
+        if res.rows_affected() == 0 {
+            tx.rollback().await?;
+            return Ok(false);
+        }
+        bump_auth_version_tx(&mut tx).await?;
+        tx.commit().await?;
+        Ok(true)
+    }
+
     /// Delete a user; their sessions cascade. Atomically bumps `auth_version` (R5-1).
     pub async fn delete_user(&self, id: Id) -> Result<bool, StoreError> {
         let mut tx = self.begin_write().await?;
@@ -708,5 +816,76 @@ mod tests {
         assert!(ok.2);
         assert!(store.session_user("sso-sid-2").await.unwrap().is_some());
         assert!(store.auth_version().await.unwrap() > before_ver);
+    }
+
+    #[tokio::test]
+    async fn concurrent_last_admin_deletions_and_demotions_preserve_at_least_one_admin() {
+        // R6-2: Overlapping deletions or demotions of the final two administrators must
+        // never leave the database with zero administrators.
+        let db_path = std::env::temp_dir().join(format!(
+            "raahi-test-last-admin-{}-{}.db",
+            std::process::id(),
+            Utc::now().timestamp_nanos_opt().unwrap_or(0)
+        ));
+        let db_url = format!("sqlite://{}", db_path.display());
+        let store = Store::connect(&db_url).await.unwrap();
+
+        let a1 = store
+            .create_user("admin1@example.com", "A1", Role::Admin, Some("h1"))
+            .await
+            .unwrap();
+        let a2 = store
+            .create_user("admin2@example.com", "A2", Role::Admin, Some("h2"))
+            .await
+            .unwrap();
+
+        let s1 = store.clone();
+        let s2 = store.clone();
+        let (r1, r2) = tokio::join!(
+            tokio::spawn(async move { s1.delete_user_checked(a1.id).await }),
+            tokio::spawn(async move { s2.delete_user_checked(a2.id).await }),
+        );
+        let r1 = r1.unwrap();
+        let r2 = r2.unwrap();
+        assert_eq!(
+            usize::from(r1.is_ok()) + usize::from(r2.is_ok()),
+            1,
+            "exactly one concurrent admin deletion should succeed: r1={r1:?}, r2={r2:?}"
+        );
+        assert_eq!(store.count_admins().await.unwrap(), 1);
+
+        // Add a second admin back and race a demotion against a deletion!
+        let remaining_id = if r1.is_ok() { a2.id } else { a1.id };
+        let a3 = store
+            .create_user("admin3@example.com", "A3", Role::Admin, Some("h3"))
+            .await
+            .unwrap();
+        let s3 = store.clone();
+        let s4 = store.clone();
+        let (d1, d2) = tokio::join!(
+            tokio::spawn(async move {
+                s3.update_user_checked(
+                    remaining_id,
+                    "demoted@example.com",
+                    "Demoted",
+                    Role::Viewer,
+                    None,
+                )
+                .await
+            }),
+            tokio::spawn(async move { s4.delete_user_checked(a3.id).await }),
+        );
+        let d1 = d1.unwrap();
+        let d2 = d2.unwrap();
+        assert_eq!(
+            usize::from(d1.is_ok()) + usize::from(d2.is_ok()),
+            1,
+            "exactly one of concurrent demotion vs deletion should succeed: d1={d1:?}, d2={d2:?}"
+        );
+        assert_eq!(store.count_admins().await.unwrap(), 1);
+        drop(store);
+        let _ = std::fs::remove_file(&db_path);
+        let _ = std::fs::remove_file(format!("{}-wal", db_path.display()));
+        let _ = std::fs::remove_file(format!("{}-shm", db_path.display()));
     }
 }

@@ -1940,7 +1940,13 @@ mod settings_tests {
             .set_admin_token_hash(Some(&token_hash))
             .await
             .unwrap();
-        state.auth.admin_hash.store(Arc::new(Some(token_hash)));
+        let snap = state.store.read_primary_auth_snapshot().await.unwrap();
+        state.auth.reconcile_primary_auth_fields(
+            snap.auth_version,
+            snap.admin_token_hash,
+            snap.has_users,
+            snap.sso,
+        );
 
         for path in [
             "/internal/cluster/snapshot",

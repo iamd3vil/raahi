@@ -12,6 +12,7 @@ pub enum ApiError {
     NotFound,
     BadRequest(String),
     Forbidden(String),
+    ServiceUnavailable(String),
     Internal(String),
 }
 
@@ -32,6 +33,7 @@ impl IntoResponse for ApiError {
             ApiError::NotFound => (StatusCode::NOT_FOUND, "not found".to_string()),
             ApiError::BadRequest(m) => (StatusCode::BAD_REQUEST, m),
             ApiError::Forbidden(m) => (StatusCode::FORBIDDEN, m),
+            ApiError::ServiceUnavailable(m) => (StatusCode::SERVICE_UNAVAILABLE, m),
             ApiError::Store(e) => {
                 tracing::error!("store error: {e}");
                 (

@@ -817,7 +817,7 @@ mod tests {
 
         // Wait until Provider A's HTTP handler is executing, then switch SSO to Provider B!
         entered_a.notified().await;
-        state.auth.set_sso(Some(cfg_b.clone()));
+        state.auth.set_sso_for_test(Some(cfg_b.clone()));
         release_a.notify_one();
 
         let res_a = task_a.await.unwrap();
