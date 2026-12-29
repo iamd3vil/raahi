@@ -8,6 +8,18 @@ use sqlx::Row;
 use crate::rows::*;
 use crate::{Store, StoreError};
 
+/// Ownership token binding an in-flight ACME issuance attempt to the exact claimed
+/// certificate configuration (`sni`, `acme_config`, `acme_status`) so a concurrent
+/// declarative replacement or domain change prevents obsolete ACME results or failure
+/// statuses from overwriting newer certificate state (R8-2).
+#[derive(Debug, Clone)]
+pub struct AcmeClaim {
+    pub id: Id,
+    pub sni_json: String,
+    pub acme_config_json: String,
+    pub claimed_status_json: String,
+}
+
 /// Map insert/update DB errors to friendlier store errors.
 pub(crate) fn map_err(e: sqlx::Error) -> StoreError {
     if let Some(db) = e.as_database_error() {
@@ -661,6 +673,103 @@ impl Store {
             return Err(StoreError::NotFound);
         }
         Ok(())
+    }
+
+    /// Atomically claim an ACME-managed certificate for issuance ONLY if its persisted
+    /// `(sni, acme_config)` still match the candidate certificate and no active non-stale
+    /// issuance is already running. Returns an [`AcmeClaim`] used to guard the subsequent
+    /// commit or failure-status update against concurrent declarative replacements (R8-2).
+    pub async fn try_claim_acme_certificate_checked(
+        &self,
+        id: Id,
+        expected_sni: &[String],
+        expected_acme_config: &AcmeConfig,
+        status: &AcmeStatus,
+        stale_before: chrono::DateTime<Utc>,
+    ) -> Result<Option<AcmeClaim>, StoreError> {
+        let sni_json = serde_json::to_string(expected_sni)
+            .map_err(|e| StoreError::Invalid(format!("serialize SNI: {e}")))?;
+        let acme_config_json = serde_json::to_string(expected_acme_config)
+            .map_err(|e| StoreError::Invalid(format!("serialize ACME config: {e}")))?;
+        let claimed_status_json = serde_json::to_string(status)
+            .map_err(|e| StoreError::Invalid(format!("serialize ACME status: {e}")))?;
+        let result = sqlx::query(
+            "UPDATE certificates SET acme_status=? WHERE id=? \
+             AND acme_config IS NOT NULL AND acme_config=? AND sni=? AND (\
+             json_extract(acme_status, '$.state') IS NULL OR \
+             json_extract(acme_status, '$.state') != 'issuing' OR \
+             json_extract(acme_status, '$.last_attempt') < ?)",
+        )
+        .bind(&claimed_status_json)
+        .bind(id)
+        .bind(&acme_config_json)
+        .bind(&sni_json)
+        .bind(stale_before.to_rfc3339())
+        .execute(&self.pool)
+        .await?;
+        if result.rows_affected() == 1 {
+            Ok(Some(AcmeClaim {
+                id,
+                sni_json,
+                acme_config_json,
+                claimed_status_json,
+            }))
+        } else {
+            Ok(None)
+        }
+    }
+
+    /// Conditionally persist newly issued ACME certificate PEM + status ONLY if the
+    /// certificate row still matches `claim` (`acme_config`, `sni`, and claimed `acme_status`).
+    /// Returns `Ok(false)` if an administrator replaced or modified the certificate while
+    /// ACME issuance was in flight (R8-2).
+    pub async fn update_acme_certificate_if_claimed(
+        &self,
+        claim: &AcmeClaim,
+        cert_pem: &str,
+        key_pem: &str,
+        status: &AcmeStatus,
+    ) -> Result<bool, StoreError> {
+        let status_json = serde_json::to_string(status)
+            .map_err(|e| StoreError::Invalid(format!("serialize ACME status: {e}")))?;
+        let result = sqlx::query(
+            "UPDATE certificates SET cert_pem=?, key_pem=?, acme_status=? \
+             WHERE id=? AND acme_config IS NOT NULL AND acme_config=? AND sni=? AND acme_status=?",
+        )
+        .bind(cert_pem)
+        .bind(key_pem)
+        .bind(&status_json)
+        .bind(claim.id)
+        .bind(&claim.acme_config_json)
+        .bind(&claim.sni_json)
+        .bind(&claim.claimed_status_json)
+        .execute(&self.pool)
+        .await?;
+        Ok(result.rows_affected() == 1)
+    }
+
+    /// Conditionally persist an ACME failure status ONLY if the certificate row still
+    /// matches `claim` (prevents an obsolete failed order from clobbering a newer
+    /// certificate's status, R8-2).
+    pub async fn update_certificate_acme_status_if_claimed(
+        &self,
+        claim: &AcmeClaim,
+        status: &AcmeStatus,
+    ) -> Result<bool, StoreError> {
+        let status_json = serde_json::to_string(status)
+            .map_err(|e| StoreError::Invalid(format!("serialize ACME status: {e}")))?;
+        let result = sqlx::query(
+            "UPDATE certificates SET acme_status=? \
+             WHERE id=? AND acme_config IS NOT NULL AND acme_config=? AND sni=? AND acme_status=?",
+        )
+        .bind(&status_json)
+        .bind(claim.id)
+        .bind(&claim.acme_config_json)
+        .bind(&claim.sni_json)
+        .bind(&claim.claimed_status_json)
+        .execute(&self.pool)
+        .await?;
+        Ok(result.rows_affected() == 1)
     }
 
     pub async fn try_claim_acme_certificate(

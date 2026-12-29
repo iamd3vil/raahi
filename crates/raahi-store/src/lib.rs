@@ -23,6 +23,7 @@ use serde::Serialize;
 use sqlx::SqlitePool;
 use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions};
 
+pub use crud::AcmeClaim;
 pub use declarative::{ApplyReport, ChangeAction, ConfigChange};
 pub use discovery::ReconcileResult;
 pub use users::{PrimaryAuthStateSnapshot, normalize_email};

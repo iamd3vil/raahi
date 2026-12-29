@@ -359,6 +359,17 @@ impl AuthState {
         *slot = Instant::now().checked_sub(Duration::from_secs(age_secs));
     }
 
+    /// Whether this node's authorization state is initialized and fresh enough to
+    /// validate sessions. Returns `false` on a Worker that either has not yet received
+    /// an initial authoritative snapshot (`fail_closed == true`, even when age-based
+    /// staleness expiry is disabled) or whose authorization state has gone stale (R7-4, R8-3).
+    pub fn worker_auth_available(&self) -> bool {
+        if !self.worker_mode {
+            return true;
+        }
+        !self.worker_view.load().fail_closed && !self.is_auth_stale()
+    }
+
     pub fn auth_confirmed_unix(&self) -> u64 {
         self.auth_confirmed_unix.load(Ordering::Acquire)
     }
@@ -1692,12 +1703,12 @@ pub async fn login(
     }
 
     if s.cluster.role() == ClusterRole::Worker {
-        // R7-4: Refuse Worker login while authorization state is stale rather than returning
-        // 200 OK with a cookie that /api/v1/auth/me would immediately reject with 503.
-        if s.auth.is_auth_stale() {
+        // R7-4 & R8-3: Refuse Worker login when authorization state is uninitialized
+        // (`fail_closed`) or stale, before forwarding credentials to Primary.
+        if !s.auth.worker_auth_available() {
             return Ok((
                 StatusCode::SERVICE_UNAVAILABLE,
-                Json(json!({ "error": "worker authorization state is stale; sign in again once synchronized" })),
+                Json(json!({ "error": "worker authorization state is unavailable or stale; sign in again once synchronized" })),
             )
                 .into_response());
         }

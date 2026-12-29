@@ -1217,3 +1217,181 @@ async fn settings_http3_defaults_persists_and_roundtrips_import_export() {
     assert!(!other.get_settings().await.unwrap().http3_enabled);
     assert!(!other.build_snapshot().await.unwrap().settings.http3_enabled);
 }
+
+#[tokio::test]
+async fn unchanged_discovery_refresh_preserves_config_version_and_hash() {
+    // R8-1: Routine discovery refreshes that only advance `last_seen_at` must NOT
+    // increment `settings.config_version` or perturb `compute_config_hash`, while an
+    // actual endpoint attribute change MUST increment `config_version` and change the hash.
+    let store = Store::connect(&tmp_db()).await.unwrap();
+    let cfg = doc(
+        "raahi_config: 1\nservices:\n  - name: api\n    discovery: [{name: dns, provider: dns, config: {hostname: api.internal}}]\n",
+    );
+    store.apply_config(&cfg, false).await.unwrap();
+    let svc = store.list_services().await.unwrap().remove(0);
+    let src = store.list_discovery_sources().await.unwrap().remove(0);
+
+    let ep = DiscoveredEndpoint {
+        key: "10.0.0.1:8080".into(),
+        host: "10.0.0.1".into(),
+        port: 8080,
+        weight: 100,
+        priority: 0,
+        metadata: Default::default(),
+    };
+    let r1 = store
+        .reconcile_discovery(&src, std::slice::from_ref(&ep), "1", chrono::Utc::now())
+        .await
+        .unwrap();
+    assert!(r1.changed);
+
+    let (cfg_ver_before, _, _) = store.committed_versions().await.unwrap();
+    let snap_before = store.build_cluster_snapshot("inc-1", 1, 0).await.unwrap();
+    let seen_before = store.list_targets_for(svc.id).await.unwrap()[0].last_seen_at;
+
+    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    let r2 = store
+        .reconcile_discovery(&src, std::slice::from_ref(&ep), "2", chrono::Utc::now())
+        .await
+        .unwrap();
+    assert!(!r2.changed);
+
+    let seen_after = store.list_targets_for(svc.id).await.unwrap()[0].last_seen_at;
+    assert_ne!(seen_after, seen_before, "observation timestamp should advance");
+    let (cfg_ver_after, _, _) = store.committed_versions().await.unwrap();
+    assert_eq!(
+        cfg_ver_after, cfg_ver_before,
+        "R8-1: unchanged discovery refresh must not bump settings.config_version"
+    );
+    let snap_after = store.build_cluster_snapshot("inc-1", 1, 0).await.unwrap();
+    assert_eq!(
+        snap_after.snapshot.config_hash, snap_before.snapshot.config_hash,
+        "R8-1: unchanged discovery refresh must produce an identical config_hash"
+    );
+
+    // Changing weight MUST bump config_version and change config_hash.
+    let mut ep_changed = ep;
+    ep_changed.weight = 250;
+    let r3 = store
+        .reconcile_discovery(&src, &[ep_changed], "3", chrono::Utc::now())
+        .await
+        .unwrap();
+    assert!(r3.changed);
+    let (cfg_ver_changed, _, _) = store.committed_versions().await.unwrap();
+    assert!(cfg_ver_changed > cfg_ver_before);
+    let snap_changed = store.build_cluster_snapshot("inc-1", 1, 0).await.unwrap();
+    assert_ne!(
+        snap_changed.snapshot.config_hash,
+        snap_before.snapshot.config_hash
+    );
+}
+
+#[tokio::test]
+async fn superseded_acme_issuance_and_failure_cannot_overwrite_declarative_replacement() {
+    // R8-2: Claiming an ACME certificate binds issuance to its (sni, acme_config, acme_status).
+    // Replacing the certificate declaratively (manual cert or domain change) must cause both
+    // obsolete issuance commits and obsolete failure statuses to be discarded.
+    let store = Store::connect(&tmp_db()).await.unwrap();
+    let acme_cfg = AcmeConfig {
+        directory_url: "staging".into(),
+        challenge: AcmeChallenge::TlsAlpn01,
+        email: Some("ops@example.com".into()),
+    };
+    let cert = store
+        .create_certificate(&CertificateSpec {
+            name: "site-cert".into(),
+            sni: vec!["old.example.com".into()],
+            cert_pem: String::new(),
+            key_pem: String::new(),
+            acme_config: Some(acme_cfg.clone()),
+        })
+        .await
+        .unwrap();
+    let (_, cert_ver_before_claim, _) = store.committed_versions().await.unwrap();
+
+    let mut issuing = AcmeStatus::pending();
+    issuing.state = AcmeState::Issuing;
+    issuing.last_attempt = Some(chrono::Utc::now());
+    let claim = store
+        .try_claim_acme_certificate_checked(
+            cert.id,
+            &cert.sni,
+            &acme_cfg,
+            &issuing,
+            chrono::Utc::now() - chrono::Duration::hours(1),
+        )
+        .await
+        .unwrap()
+        .expect("ACME claim should succeed");
+    // R8-1 bonus: status-only claim must not bump settings.cert_version.
+    let (_, cert_ver_after_claim, _) = store.committed_versions().await.unwrap();
+    assert_eq!(cert_ver_after_claim, cert_ver_before_claim);
+
+    // Replace declaratively with a manual certificate for `new.example.com`.
+    let manual = doc(
+        "raahi_config: 1\ncertificates:\n  - name: site-cert\n    sni: [new.example.com]\n    cert_pem: MANUAL-CERT\n    key_pem: MANUAL-KEY\n",
+    );
+    store.apply_config(&manual, false).await.unwrap();
+
+    let mut issued = issuing.clone();
+    issued.state = AcmeState::Issued;
+    assert!(
+        !store
+            .update_acme_certificate_if_claimed(&claim, "OLD-ACME-CERT", "OLD-ACME-KEY", &issued)
+            .await
+            .unwrap(),
+        "R8-2: superseded ACME issuance must not overwrite manual declarative cert"
+    );
+    let mut failed = issuing.clone();
+    failed.state = AcmeState::Failed;
+    failed.last_error = Some("timeout".into());
+    assert!(
+        !store
+            .update_certificate_acme_status_if_claimed(&claim, &failed)
+            .await
+            .unwrap(),
+        "R8-2: obsolete ACME failure status must not overwrite manual cert status"
+    );
+    let live = store.get_certificate(cert.id).await.unwrap().unwrap();
+    assert_eq!(live.cert_pem, "MANUAL-CERT");
+    assert_eq!(live.key_pem, "MANUAL-KEY");
+    assert_eq!(live.sni, vec!["new.example.com".to_string()]);
+    assert!(live.acme_config.is_none());
+    assert!(live.acme_status.is_none());
+
+    // Repeat with ACME-to-ACME domain change (`a.example.com` -> `b.example.com`).
+    let acme_a = doc(
+        "raahi_config: 1\ncertificates:\n  - name: site-cert\n    sni: [a.example.com]\n    acme_config: { directory_url: staging, challenge: tls-alpn-01, email: ops@example.com }\n",
+    );
+    store.apply_config(&acme_a, false).await.unwrap();
+    let claim2 = store
+        .try_claim_acme_certificate_checked(
+            cert.id,
+            &["a.example.com".to_string()],
+            &acme_cfg,
+            &issuing,
+            chrono::Utc::now() - chrono::Duration::hours(1),
+        )
+        .await
+        .unwrap()
+        .expect("second ACME claim");
+
+    let acme_b = doc(
+        "raahi_config: 1\ncertificates:\n  - name: site-cert\n    sni: [b.example.com]\n    acme_config: { directory_url: staging, challenge: tls-alpn-01, email: ops@example.com }\n",
+    );
+    store.apply_config(&acme_b, false).await.unwrap();
+    assert!(
+        !store
+            .update_acme_certificate_if_claimed(&claim2, "STALE-A-CERT", "STALE-A-KEY", &issued)
+            .await
+            .unwrap(),
+        "R8-2: superseded ACME issuance for old domain must be discarded"
+    );
+    assert!(
+        !store
+            .update_certificate_acme_status_if_claimed(&claim2, &failed)
+            .await
+            .unwrap(),
+        "R8-2: obsolete ACME failure status for old domain must be discarded"
+    );
+}

@@ -187,6 +187,9 @@ async fn renew_due_certificates(
             continue;
         }
 
+        let Some(acme_cfg) = certificate.acme_config.as_ref() else {
+            continue;
+        };
         let mut status = certificate
             .acme_status
             .clone()
@@ -194,12 +197,18 @@ async fn renew_due_certificates(
         status.state = AcmeState::Issuing;
         status.last_attempt = Some(now);
         status.last_error = None;
-        if !store
-            .try_claim_acme_certificate(certificate.id, &status, now - chrono::Duration::hours(1))
+        let Some(claim) = store
+            .try_claim_acme_certificate_checked(
+                certificate.id,
+                &certificate.sni,
+                acme_cfg,
+                &status,
+                now - chrono::Duration::hours(1),
+            )
             .await?
-        {
+        else {
             continue;
-        }
+        };
 
         match issue_certificate(store, challenges, &certificate).await {
             Ok((cert_pem, key_pem, expires_at)) => {
@@ -213,9 +222,17 @@ async fn renew_due_certificates(
                 status.state = AcmeState::Issued;
                 status.issued_at = Some(Utc::now());
                 status.expires_at = Some(expires_at);
-                store
-                    .update_acme_certificate(certificate.id, &cert_pem, &key_pem, &status)
+                let updated = store
+                    .update_acme_certificate_if_claimed(&claim, &cert_pem, &key_pem, &status)
                     .await?;
+                if !updated {
+                    warn!(
+                        certificate_id = certificate.id,
+                        domains = ?certificate.sni,
+                        "ACME certificate configuration changed during issuance; discarding superseded result"
+                    );
+                    continue;
+                }
                 reload_certificates(store, cert_handle).await?;
                 handle.notify_cert_updated();
                 info!(
@@ -228,14 +245,22 @@ async fn renew_due_certificates(
             Err(error) => {
                 status.state = AcmeState::Failed;
                 status.last_error = Some(error.to_string());
-                store
-                    .update_certificate_acme_status(certificate.id, &status)
+                let updated = store
+                    .update_certificate_acme_status_if_claimed(&claim, &status)
                     .await?;
-                warn!(
-                    certificate_id = certificate.id,
-                    domains = ?certificate.sni,
-                    "ACME issuance failed: {error}"
-                );
+                if !updated {
+                    warn!(
+                        certificate_id = certificate.id,
+                        domains = ?certificate.sni,
+                        "ACME certificate configuration changed during failed issuance; discarding obsolete failure status"
+                    );
+                } else {
+                    warn!(
+                        certificate_id = certificate.id,
+                        domains = ?certificate.sni,
+                        "ACME issuance failed: {error}"
+                    );
+                }
             }
         }
     }

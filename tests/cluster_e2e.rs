@@ -3840,3 +3840,307 @@ async fn test_r7_committed_config_cert_recovery_versioned_certs_and_stale_worker
         worker_api.stop().await;
     }
 }
+
+// ============================================================================
+// Test 13: Round 8 Regressions (R8-1 unchanged observation refresh preserves
+//          runtime generation & config_hash without cache purge, R8-3 cold-start
+//          & expired Workers reject login/SSO without forwarding to mock Primary)
+// ============================================================================
+#[tokio::test]
+async fn test_r8_observation_selectivity_and_cold_expired_worker_login_guard() {
+    let secret = "r8-secret".to_string();
+    let cluster_id = "r8-checks";
+    let rpc_token = derive_rpc_token(cluster_id, &secret);
+
+    // 1. R8-1: Updating only `last_seen_at` on a target in SQLite must NOT advance
+    //    `settings.config_version`, rebuild Primary's runtime (no cache purge!), or
+    //    change `ClusterSnapshot.config_hash`, while changing target weight MUST!
+    {
+        let store = Store::connect("sqlite::memory:").await.unwrap();
+        let config = config_handle(store.build_snapshot().await.unwrap());
+        let (_, discovery_handle, publisher, discovery_registry) =
+            DiscoveryService::new("sqlite::memory:".into(), store.clone(), config.clone());
+        let (_, primary_handle) = ClusterService::new(
+            ClusterConfig {
+                role: ClusterRole::Primary,
+                node_id: "r8-primary".into(),
+                cluster_id: cluster_id.into(),
+                secret: Some(secret.clone()),
+                ..Default::default()
+            },
+            ClusterBridges::default(),
+        );
+        let (tx, _) = broadcast::channel(16);
+        let (_sd_tx, sd_rx) = watch::channel(false);
+        let state = AppState {
+            store: store.clone(),
+            config: config.clone(),
+            metrics: Arc::new(Metrics::new()),
+            cert_handle: CertHandle::new(CertStore::from_certs(vec![], None)),
+            acme_handle: AcmeHandle::default(),
+            discovery_handle,
+            discovery_registry,
+            publisher,
+            ui_dir: None,
+            auth: Arc::new(AuthState::with_cluster_secret(
+                None,
+                false,
+                None,
+                cluster_id,
+                Some(secret.as_str()),
+            )),
+            cluster: primary_handle,
+            peer_client: PeerClient::default_with_secret(None),
+            cluster_rpc_token: Some(rpc_token),
+            cluster_telemetry_token: Some(derive_telemetry_token(cluster_id, &secret)),
+            primary_incarnation: "inc-r8".into(),
+            primary_url: None,
+            cert_version: Arc::new(AtomicU64::new(0)),
+            cluster_events_tx: tx,
+            cluster_snapshot: Arc::new(ArcSwap::from_pointee(None)),
+            applied_state: Arc::new(ArcSwap::from_pointee(AppliedClusterState::default())),
+            snapshot_build_lock: Arc::new(tokio::sync::Mutex::new(())),
+            snapshot_dirty: Arc::new(AtomicBool::new(false)),
+            published_cfg_version: Arc::new(AtomicU64::new(0)),
+            published_cert_version: Arc::new(AtomicU64::new(0)),
+            published_auth_version: Arc::new(AtomicU64::new(0)),
+            committed_sync: Arc::new(raahi_api::CommittedSyncState::default()),
+            snapshot_builds: Arc::new(AtomicU64::new(0)),
+            snapshot_notify: Arc::new(tokio::sync::Notify::new()),
+            sync_status: Arc::new(SnapshotSyncStatus::default()),
+            listener_restart_required: Arc::new(AtomicBool::new(false)),
+            listener_drift_reasons: Arc::new(RwLock::new(Vec::new())),
+            http3_bind_failed: Arc::new(AtomicBool::new(false)),
+            ready: Arc::new(AtomicBool::new(true)),
+            shutdown_rx: sd_rx,
+        };
+
+        let doc = raahi_core::parse_config(
+            "raahi_config: 1\nservices:\n  - name: disc-svc\n    targets:\n      - { host: 10.0.0.1, port: 8080, weight: 100 }\n",
+            raahi_core::ConfigFormat::Yaml,
+        )
+        .unwrap();
+        store.apply_config(&doc, false).await.unwrap();
+        raahi_api::reconcile_committed_state(&state).await.unwrap();
+
+        let (cfg_ver_before, _, _) = store.committed_versions().await.unwrap();
+        let runtime_gen_before = config.load().generation;
+        let snap_before = state.cluster_snapshot.load_full().as_ref().clone().unwrap();
+
+        let target = store.list_all_targets().await.unwrap().remove(0);
+        // Updating a target with identical routing fields must NOT fire the selective
+        // `trg_cfg_ver_targets_upd` trigger, rebuild Primary runtime, or purge cache!
+        store
+            .update_target(
+                target.id,
+                &raahi_core::TargetSpec {
+                    host: target.host.clone(),
+                    port: target.port,
+                    weight: target.weight,
+                    priority: target.priority,
+                    enabled: target.enabled,
+                },
+            )
+            .await
+            .unwrap();
+        let (cfg_ver_after_obs, _, _) = store.committed_versions().await.unwrap();
+        assert_eq!(
+            cfg_ver_after_obs, cfg_ver_before,
+            "R8-1: unchanged target update must NOT advance settings.config_version"
+        );
+        assert!(!raahi_api::snapshot_needs_publish(&state).await.unwrap());
+        raahi_api::reconcile_committed_state(&state).await.unwrap();
+        assert_eq!(
+            config.load().generation,
+            runtime_gen_before,
+            "R8-1: unchanged target update must NOT rebuild runtime or purge response cache"
+        );
+        let snap_same = raahi_api::refresh_cluster_snapshot(&state).await.unwrap();
+        assert_eq!(snap_same.config_hash, snap_before.config_hash);
+
+        // Now change target weight -> MUST bump config_version, rebuild runtime, and update hash!
+        store
+            .update_target(
+                target.id,
+                &raahi_core::TargetSpec {
+                    host: target.host,
+                    port: target.port,
+                    weight: 250,
+                    priority: target.priority,
+                    enabled: target.enabled,
+                },
+            )
+            .await
+            .unwrap();
+        assert!(raahi_api::snapshot_needs_publish(&state).await.unwrap());
+        raahi_api::reconcile_committed_state(&state).await.unwrap();
+        assert!(config.load().generation > runtime_gen_before);
+        let snap_changed = state.cluster_snapshot.load_full().as_ref().clone().unwrap();
+        assert_ne!(snap_changed.config_hash, snap_before.config_hash);
+    }
+
+    // 2. R8-3: Both uninitialized (fail_closed, even with staleness=0) AND expired Workers
+    //    reject login/SSO BEFORE forwarding any request to a reachable mock Primary!
+    {
+        use axum::{Router, routing::post};
+
+        let mock_hits = Arc::new(AtomicUsize::new(0));
+        let hits_srv = mock_hits.clone();
+        let mock_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mock_addr = mock_listener.local_addr().unwrap();
+        let mock_srv = tokio::spawn(async move {
+            let app = Router::new().route(
+                "/internal/cluster/auth/login",
+                post(move || {
+                    let h = hits_srv.clone();
+                    async move {
+                        h.fetch_add(1, Ordering::AcqRel);
+                        axum::http::StatusCode::OK
+                    }
+                }),
+            );
+            let _ = axum::serve(mock_listener, app).await;
+        });
+        let mock_primary_url = format!("http://{mock_addr}");
+
+        // Cold-start Worker with staleness expiry disabled (0) -> STILL unavailable until first snapshot!
+        let cold_auth = Arc::new(
+            AuthState::new_worker(cluster_id, Some(secret.as_str()))
+                .with_worker_auth_max_staleness(0),
+        );
+        assert!(!cold_auth.worker_auth_available());
+        let (_, cold_handle) = ClusterService::new(
+            ClusterConfig {
+                role: ClusterRole::Worker,
+                node_id: "r8-cold-worker".into(),
+                cluster_id: cluster_id.into(),
+                secret: Some(secret.clone()),
+                ..Default::default()
+            },
+            ClusterBridges::default(),
+        );
+        let cold_api = spawn_api(
+            "sqlite::memory:".into(),
+            cold_handle,
+            cluster_id,
+            Some(secret.clone()),
+            Some(mock_primary_url.clone()),
+            config_handle(ProxyConfig::default()),
+            CertHandle::new(CertStore::from_certs(vec![], None)),
+            Arc::new(Metrics::new()),
+            Arc::new(RwLock::new(Some(cold_auth))),
+            Arc::new(AtomicU64::new(0)),
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(ArcSwap::from_pointee(None)),
+        )
+        .await;
+
+        let no_redir_client = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .unwrap();
+        let cold_login = no_redir_client
+            .post(format!("{}/api/v1/auth/login", cold_api.url))
+            .json(&json!({ "email": "admin@example.com", "password": "pw" }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(
+            cold_login.status(),
+            reqwest::StatusCode::SERVICE_UNAVAILABLE,
+            "R8-3: uninitialized Worker must reject login with 503 even with staleness=0"
+        );
+        let cold_sso_start = no_redir_client
+            .get(format!("{}/api/v1/auth/sso/start", cold_api.url))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(
+            cold_sso_start.status(),
+            reqwest::StatusCode::SERVICE_UNAVAILABLE
+        );
+        let cold_sso_cb = no_redir_client
+            .get(format!(
+                "{}/api/v1/auth/sso/callback?code=abc&state=xyz",
+                cold_api.url
+            ))
+            .send()
+            .await
+            .unwrap();
+        assert!(cold_sso_cb.status().is_redirection());
+        assert!(
+            cold_sso_cb
+                .headers()
+                .get(reqwest::header::LOCATION)
+                .unwrap()
+                .to_str()
+                .unwrap()
+                .contains("sso_error=")
+        );
+        assert_eq!(
+            mock_hits.load(Ordering::Acquire),
+            0,
+            "R8-3: cold-start Worker must NOT forward credentials to Primary"
+        );
+        cold_api.stop().await;
+
+        // Initialized but expired Worker pointing at the SAME reachable mock Primary!
+        let exp_auth = Arc::new(
+            AuthState::new_worker(cluster_id, Some(secret.as_str()))
+                .with_worker_auth_max_staleness(2),
+        );
+        let old_ts = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs()
+            .saturating_sub(10);
+        exp_auth.apply_cluster_auth_with_source(
+            &raahi_core::ClusterAuthSnapshot::default(),
+            "inc-r8",
+            1,
+            old_ts,
+            true,
+        );
+        assert!(!exp_auth.worker_auth_available());
+        let (_, exp_handle) = ClusterService::new(
+            ClusterConfig {
+                role: ClusterRole::Worker,
+                node_id: "r8-expired-worker".into(),
+                cluster_id: cluster_id.into(),
+                secret: Some(secret.clone()),
+                ..Default::default()
+            },
+            ClusterBridges::default(),
+        );
+        let exp_api = spawn_api(
+            "sqlite::memory:".into(),
+            exp_handle,
+            cluster_id,
+            Some(secret),
+            Some(mock_primary_url),
+            config_handle(ProxyConfig::default()),
+            CertHandle::new(CertStore::from_certs(vec![], None)),
+            Arc::new(Metrics::new()),
+            Arc::new(RwLock::new(Some(exp_auth))),
+            Arc::new(AtomicU64::new(0)),
+            Arc::new(AtomicBool::new(true)),
+            Arc::new(ArcSwap::from_pointee(None)),
+        )
+        .await;
+        let exp_login = no_redir_client
+            .post(format!("{}/api/v1/auth/login", exp_api.url))
+            .json(&json!({ "email": "admin@example.com", "password": "pw" }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(exp_login.status(), reqwest::StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(
+            mock_hits.load(Ordering::Acquire),
+            0,
+            "R8-3: expired Worker must NOT forward credentials to reachable Primary"
+        );
+
+        exp_api.stop().await;
+        mock_srv.abort();
+    }
+}

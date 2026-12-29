@@ -125,6 +125,14 @@ fn canonical_json_bytes(value: &serde_json::Value) -> Vec<u8> {
 pub fn compute_config_hash(config: &ProxyConfig) -> String {
     let mut normalized = config.clone();
     normalized.version = 0;
+    // Exclude discovery observation timestamps so unchanged periodic refreshes
+    // produce an identical routing hash and never purge Worker caches (R8-1).
+    for targets in normalized.targets.values_mut() {
+        for t in targets {
+            t.last_seen_at = None;
+            t.missing_since = None;
+        }
+    }
     let val = serde_json::to_value(&normalized).unwrap_or(serde_json::Value::Null);
     let bytes = canonical_json_bytes(&val);
     Sha256::digest(&bytes)

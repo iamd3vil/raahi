@@ -866,15 +866,6 @@ impl BackgroundService for ApiService {
             shutdown_rx: shutdown.clone(),
         };
 
-        if self.cluster.role() != ClusterRole::Worker
-            && let Ok((db_cfg, _, _)) = state.store.committed_versions().await
-        {
-            state
-                .committed_sync
-                .applied_db_cfg_version
-                .store(db_cfg, Ordering::Release);
-        }
-
         if self.cluster.role() == ClusterRole::Primary
             && let Err(err) = publish_cluster_snapshot(&state, true, true).await
         {

@@ -205,9 +205,10 @@ fn ui_error(msg: &str) -> Response {
 
 /// Begin the login: stash state/nonce/PKCE and redirect to the provider.
 pub async fn start(State(s): State<AppState>, headers: HeaderMap) -> ApiResult<Response> {
-    if s.cluster.role() == raahi_cluster::ClusterRole::Worker && s.auth.is_auth_stale() {
+    if s.cluster.role() == raahi_cluster::ClusterRole::Worker && !s.auth.worker_auth_available() {
         return Err(ApiError::ServiceUnavailable(
-            "worker authorization state is stale; sign in again once synchronized".into(),
+            "worker authorization state is unavailable or stale; sign in again once synchronized"
+                .into(),
         ));
     }
     reconcile_primary_auth_if_stale(&s).await?;
@@ -448,8 +449,10 @@ pub async fn callback(
 }
 
 async fn callback_inner(s: &AppState, headers: &HeaderMap, q: CallbackQuery) -> Response {
-    if s.cluster.role() == raahi_cluster::ClusterRole::Worker && s.auth.is_auth_stale() {
-        return ui_error("worker authorization state is stale; try again once synchronized");
+    if s.cluster.role() == raahi_cluster::ClusterRole::Worker && !s.auth.worker_auth_available() {
+        return ui_error(
+            "worker authorization state is unavailable or stale; try again once synchronized",
+        );
     }
     if let Some(err) = q.error {
         let desc = q.error_description.unwrap_or_default();
