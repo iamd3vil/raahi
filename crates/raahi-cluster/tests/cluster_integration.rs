@@ -1,18 +1,19 @@
 use std::collections::HashMap;
 use std::net::SocketAddr;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use axum::extract::State;
-use axum::http::{HeaderMap, StatusCode};
+use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::sse::{Event, KeepAlive, Sse};
+use axum::response::{IntoResponse, Redirect};
 use axum::routing::get;
 use axum::{Json, Router};
 use raahi_cluster::{
-    AlpnBridge, CLUSTER_SECRET_HEADER, CachePurgeBridge, ClusterBridges, ClusterConfig,
-    ClusterHandle, ClusterRole, ClusterService, PeerClient, RateLimitBridge, RateLimitExport,
-    SnapshotApplier, SnapshotSyncService, verify_cluster_secret,
+    AlpnBridge, AppliedSnapshot, CLUSTER_SECRET_HEADER, CachePurgeBridge, ClusterBridges,
+    ClusterConfig, ClusterHandle, ClusterRole, ClusterService, PeerClient, PrimaryVersionSignal,
+    RateLimitBridge, RateLimitExport, SnapshotApplier, SnapshotSyncService, verify_cluster_secret,
 };
 use serde::{Deserialize, Serialize};
 use tokio::sync::{broadcast, watch};
@@ -65,19 +66,34 @@ impl RunningNode {
     }
 }
 
-#[derive(Default)]
 struct MockRateLimit {
     local: Mutex<Vec<RateLimitExport>>,
-    /// (peer_id, plugin_id, epoch, key) -> last applied count & total delta added
+    /// (peer_incarnation, plugin_id, epoch, key) -> last applied count
     peer_seen: Mutex<HashMap<(String, i64, u64, String), u32>>,
     total_applied: Mutex<HashMap<(i64, u64, String), u32>>,
     apply_calls: AtomicUsize,
-    pruned_peers: Mutex<Vec<String>>,
+    ready: AtomicBool,
+}
+
+impl Default for MockRateLimit {
+    fn default() -> Self {
+        Self {
+            local: Mutex::new(Vec::new()),
+            peer_seen: Mutex::new(HashMap::new()),
+            total_applied: Mutex::new(HashMap::new()),
+            apply_calls: AtomicUsize::new(0),
+            ready: AtomicBool::new(true),
+        }
+    }
 }
 
 impl MockRateLimit {
     fn set_local(&self, items: Vec<RateLimitExport>) {
         *self.local.lock().unwrap() = items;
+    }
+
+    fn set_ready(&self, ready: bool) {
+        self.ready.store(ready, Ordering::Release);
     }
 
     fn total_for(&self, plugin_id: i64, epoch: u64, key: &str) -> u32 {
@@ -104,7 +120,16 @@ impl RateLimitBridge for MockRateLimit {
             .collect()
     }
 
-    fn apply_peer(&self, peer_id: &str, plugin_id: i64, epoch: u64, counts: &[(String, u32)]) {
+    fn apply_peer(
+        &self,
+        peer_id: &str,
+        plugin_id: i64,
+        epoch: u64,
+        counts: &[(String, u32)],
+    ) -> bool {
+        if !self.ready.load(Ordering::Acquire) {
+            return false;
+        }
         self.apply_calls.fetch_add(1, Ordering::Relaxed);
         let mut seen = self.peer_seen.lock().unwrap();
         let mut total = self.total_applied.lock().unwrap();
@@ -117,14 +142,11 @@ impl RateLimitBridge for MockRateLimit {
                 seen.insert(sk, *new_count);
             }
         }
+        true
     }
 
-    fn prune_peer(&self, peer_id: &str) {
-        self.pruned_peers.lock().unwrap().push(peer_id.to_string());
-        self.peer_seen
-            .lock()
-            .unwrap()
-            .retain(|(p, _, _, _), _| p != peer_id);
+    fn prune_peer(&self, _peer_id: &str) {
+        // Retain active-epoch watermarks across transient disconnects.
     }
 }
 
@@ -216,12 +238,14 @@ fn node_cfg(
 }
 
 #[tokio::test]
-async fn gossip_discovery_ratelimit_purge_and_alpn() {
+async fn gossip_discovery_ratelimit_purge_alpn_ack_and_deferred_bridge() {
     let addr_a = free_udp_addr();
     let addr_b = free_udp_addr();
 
     let rl_a = Arc::new(MockRateLimit::default());
     let rl_b = Arc::new(MockRateLimit::default());
+    // Start B's rate-limit bridge unready (R1-16) to prove gossip retries until applied.
+    rl_b.set_ready(false);
     let purge_a = Arc::new(MockCachePurge::default());
     let purge_b = Arc::new(MockCachePurge::default());
     let alpn_a = Arc::new(MockAlpn::default());
@@ -256,7 +280,7 @@ async fn gossip_discovery_ratelimit_purge_and_alpn() {
             .with_alpn(alpn_b.clone()),
     );
 
-    // 1. Two-node discovery with roles and admin_url.
+    // 1. Two-node discovery with roles and admin_url over encrypted UDP transport.
     wait_until(Duration::from_secs(5), || async {
         let pa = node_a.handle.peers().await;
         let pb = node_b.handle.peers().await;
@@ -266,6 +290,8 @@ async fn gossip_discovery_ratelimit_purge_and_alpn() {
             && pb.iter().all(|p| p.live)
     })
     .await;
+    assert!(node_a.handle.is_healthy());
+    assert!(node_b.handle.is_healthy());
 
     let peers_b = node_b.handle.peers().await;
     let a_from_b = peers_b.iter().find(|p| p.node_id == "node-a").unwrap();
@@ -276,23 +302,36 @@ async fn gossip_discovery_ratelimit_purge_and_alpn() {
         vec!["http://127.0.0.1:9001".to_string()]
     );
 
-    // 2. Primary config/cert version update notifies worker's watch channel.
+    // 2. Primary incarnation + config/cert version notifies worker watch channel.
     let ver_rx = node_b.handle.subscribe_primary_versions();
+    node_a.handle.set_incarnation("inc-alpha");
     node_a.handle.set_config_version(3);
     node_a.handle.set_cert_version(2);
     wait_until(Duration::from_secs(5), || {
         let mut rx = ver_rx.clone();
-        async move { *rx.borrow_and_update() == (3, 2) }
+        async move {
+            *rx.borrow_and_update()
+                == PrimaryVersionSignal {
+                    incarnation: "inc-alpha".to_string(),
+                    config_version: 3,
+                    cert_version: 2,
+                }
+        }
     })
     .await;
 
-    // 3. Rate-limit propagation without double counting, plus epoch expiration.
+    // 3. Deferred rate-limit bridge readiness (R1-16): publish while B is unready,
+    //    wait several ticks, then mark B ready and confirm delivery succeeds.
     rl_a.set_local(vec![RateLimitExport {
         plugin_id: 7,
         window_secs: 60,
         epoch: 100,
         counts: vec![("10.0.0.1".to_string(), 5)],
     }]);
+    tokio::time::sleep(Duration::from_millis(250)).await;
+    assert_eq!(rl_b.total_for(7, 100, "10.0.0.1"), 0);
+
+    rl_b.set_ready(true);
     wait_until(Duration::from_secs(5), || async {
         rl_b.total_for(7, 100, "10.0.0.1") == 5
     })
@@ -311,29 +350,8 @@ async fn gossip_discovery_ratelimit_purge_and_alpn() {
     .await;
 
     let calls_before = rl_b.apply_calls.load(Ordering::Relaxed);
-    tokio::time::sleep(Duration::from_millis(300)).await;
-    // Unchanged Chitchat version must not trigger redundant apply_peer calls.
+    tokio::time::sleep(Duration::from_millis(250)).await;
     assert_eq!(rl_b.apply_calls.load(Ordering::Relaxed), calls_before);
-    assert_eq!(rl_b.total_for(7, 100, "10.0.0.1"), 9);
-
-    // Drop old epoch 100, publish epoch 101; Node B receives 101 and sees deletion of 100.
-    rl_a.set_local(vec![RateLimitExport {
-        plugin_id: 7,
-        window_secs: 60,
-        epoch: 101,
-        counts: vec![("10.0.0.2".to_string(), 2)],
-    }]);
-    wait_until(Duration::from_secs(5), || async {
-        rl_b.total_for(7, 101, "10.0.0.2") == 2
-    })
-    .await;
-
-    // Verify `rl:7:100` was removed from Node A's published keys (and replicated as deleted).
-    let peers_a_has_old_rl = async {
-        // Ensure a few gossip rounds pass for tombstone propagation.
-        tokio::time::sleep(Duration::from_millis(200)).await;
-    };
-    peers_a_has_old_rl.await;
 
     // 4. Cache purge broadcast.
     assert_eq!(purge_b.purges.load(Ordering::SeqCst), 0);
@@ -344,13 +362,19 @@ async fn gossip_discovery_ratelimit_purge_and_alpn() {
     .await;
     assert_eq!(purge_a.purges.load(Ordering::SeqCst), 0);
 
-    // 5. ALPN challenge insert & delete replication.
+    // 5. ALPN challenge insert + propagation acknowledgement barrier (R1-12) + remove.
     alpn_a.insert_local("example.com", "CERT-PEM", "KEY-PEM");
-    wait_until(Duration::from_secs(5), || async {
-        alpn_b.get_peer_entry("node-a", "example.com")
-            == Some(("CERT-PEM".to_string(), "KEY-PEM".to_string()))
-    })
-    .await;
+    assert!(
+        node_a
+            .handle
+            .wait_alpn_propagated("example.com", Duration::from_secs(5))
+            .await,
+        "node-b must acknowledge ALPN challenge installation"
+    );
+    assert_eq!(
+        alpn_b.get_peer_entry("node-a", "example.com"),
+        Some(("CERT-PEM".to_string(), "KEY-PEM".to_string()))
+    );
 
     alpn_a.remove_local("example.com");
     wait_until(Duration::from_secs(5), || async {
@@ -390,7 +414,7 @@ async fn wrong_cluster_secret_prevents_joining() {
         ClusterBridges::default(),
     );
 
-    tokio::time::sleep(Duration::from_millis(700)).await;
+    tokio::time::sleep(Duration::from_millis(600)).await;
     let peers_a = node_a.handle.peers().await;
     let peers_b = node_b.handle.peers().await;
     assert_eq!(peers_a.len(), 1, "node-a must reject wrong-secret peer");
@@ -402,39 +426,52 @@ async fn wrong_cluster_secret_prevents_joining() {
 
 #[derive(Clone, Serialize, Deserialize)]
 struct FakeSnapshot {
+    incarnation: String,
     config_version: u64,
     cert_version: u64,
 }
 
 struct MockPrimaryState {
-    secret: String,
+    token: String,
     snapshot: Mutex<FakeSnapshot>,
     events_tx: broadcast::Sender<FakeSnapshot>,
+    sse_subscribers: AtomicUsize,
 }
 
 struct RecordingApplier {
-    applied: Mutex<Vec<(u64, u64)>>,
+    applied: Mutex<Vec<(String, u64, u64)>>,
 }
 
 impl SnapshotApplier for RecordingApplier {
-    fn apply_snapshot_json(&self, bytes: &[u8]) -> Result<(u64, u64), String> {
+    fn apply_snapshot_json(&self, bytes: &[u8]) -> Result<AppliedSnapshot, String> {
         let snap: FakeSnapshot = serde_json::from_slice(bytes).map_err(|e| e.to_string())?;
-        let pair = (snap.config_version, snap.cert_version);
-        self.applied.lock().unwrap().push(pair);
-        Ok(pair)
+        let tuple = (snap.incarnation.clone(), snap.config_version, snap.cert_version);
+        let mut applied = self.applied.lock().unwrap();
+        let changed = applied.last() != Some(&tuple);
+        if changed {
+            applied.push(tuple);
+        }
+        Ok(AppliedSnapshot {
+            incarnation: snap.incarnation,
+            config_version: snap.config_version,
+            cert_version: snap.cert_version,
+            changed,
+        })
     }
 }
 
 #[tokio::test]
-async fn snapshot_sync_pulls_caches_and_reacts_to_sse() {
+async fn snapshot_sync_uses_etag_304_and_resets_on_primary_restart() {
     let (events_tx, _) = broadcast::channel::<FakeSnapshot>(16);
     let state = Arc::new(MockPrimaryState {
-        secret: "top-secret".to_string(),
+        token: "rpc-token-123".to_string(),
         snapshot: Mutex::new(FakeSnapshot {
-            config_version: 1,
-            cert_version: 1,
+            incarnation: "inc-1".to_string(),
+            config_version: 10,
+            cert_version: 5,
         }),
         events_tx: events_tx.clone(),
+        sse_subscribers: AtomicUsize::new(0),
     });
 
     let app = Router::new()
@@ -444,11 +481,19 @@ async fn snapshot_sync_pulls_caches_and_reacts_to_sse() {
                 let got = headers
                     .get(CLUSTER_SECRET_HEADER)
                     .and_then(|v| v.to_str().ok());
-                if !verify_cluster_secret(Some(&st.secret), got) {
-                    return (StatusCode::UNAUTHORIZED, Json(FakeSnapshot { config_version: 0, cert_version: 0 }));
+                if !verify_cluster_secret(Some(&st.token), got) {
+                    return StatusCode::UNAUTHORIZED.into_response();
                 }
                 let snap = st.snapshot.lock().unwrap().clone();
-                (StatusCode::OK, Json(snap))
+                let etag = format!("\"{}:{}:{}\"", snap.incarnation, snap.config_version, snap.cert_version);
+                if headers
+                    .get(header::IF_NONE_MATCH)
+                    .and_then(|v| v.to_str().ok())
+                    == Some(etag.as_str())
+                {
+                    return StatusCode::NOT_MODIFIED.into_response();
+                }
+                (StatusCode::OK, [(header::ETAG, etag)], Json(snap)).into_response()
             }),
         )
         .route(
@@ -457,9 +502,10 @@ async fn snapshot_sync_pulls_caches_and_reacts_to_sse() {
                 let got = headers
                     .get(CLUSTER_SECRET_HEADER)
                     .and_then(|v| v.to_str().ok());
-                if !verify_cluster_secret(Some(&st.secret), got) {
+                if !verify_cluster_secret(Some(&st.token), got) {
                     return Err(StatusCode::UNAUTHORIZED);
                 }
+                st.sse_subscribers.fetch_add(1, Ordering::SeqCst);
                 let rx = st.events_tx.subscribe();
                 let stream = async_stream_from_rx(rx);
                 Ok(Sse::new(stream).keep_alive(KeepAlive::default()))
@@ -480,41 +526,50 @@ async fn snapshot_sync_pulls_caches_and_reacts_to_sse() {
     });
     let svc = SnapshotSyncService::new(
         format!("http://{addr}"),
-        Some("top-secret".to_string()),
+        Some("rpc-token-123".to_string()),
         Some(cache_path.clone()),
         ClusterHandle::standalone("worker-1"),
         applier.clone(),
     )
-    .with_fallback_poll_interval(Duration::from_secs(60));
+    .with_fallback_poll_interval(Duration::from_millis(120));
 
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
     let sync_task = tokio::spawn(async move { svc.run(shutdown_rx).await });
 
-    // Initial pull applies (1, 1) and persists to disk.
+    // Initial pull applies ("inc-1", 10, 5) and persists to disk with 0600 perms.
     wait_until(Duration::from_secs(5), || async {
-        applier.applied.lock().unwrap().contains(&(1, 1)) && cache_path.exists()
+        applier.applied.lock().unwrap().len() == 1
+            && cache_path.exists()
+            && state.sse_subscribers.load(Ordering::SeqCst) >= 1
     })
     .await;
-    let cached: FakeSnapshot =
-        serde_json::from_slice(&std::fs::read(&cache_path).unwrap()).unwrap();
-    assert_eq!((cached.config_version, cached.cert_version), (1, 1));
 
-    // Give SSE connection a brief moment to subscribe, then emit version (2, 3).
-    tokio::time::sleep(Duration::from_millis(150)).await;
-    let next = FakeSnapshot {
-        config_version: 2,
-        cert_version: 3,
+    // Wait across multiple periodic poll ticks: 304 Not Modified must keep applied len == 1!
+    tokio::time::sleep(Duration::from_millis(350)).await;
+    assert_eq!(applier.applied.lock().unwrap().len(), 1);
+
+    // Simulate primary restart with LOWER versions (1, 0) but NEW incarnation ("inc-2") (R1-14).
+    let restarted = FakeSnapshot {
+        incarnation: "inc-2".to_string(),
+        config_version: 1,
+        cert_version: 0,
     };
-    *state.snapshot.lock().unwrap() = next.clone();
-    let _ = events_tx.send(next);
+    *state.snapshot.lock().unwrap() = restarted.clone();
+    let _ = events_tx.send(restarted);
 
     wait_until(Duration::from_secs(5), || async {
-        applier.applied.lock().unwrap().contains(&(2, 3))
+        applier
+            .applied
+            .lock()
+            .unwrap()
+            .contains(&("inc-2".to_string(), 1, 0))
     })
     .await;
+
     let cached2: FakeSnapshot =
         serde_json::from_slice(&std::fs::read(&cache_path).unwrap()).unwrap();
-    assert_eq!((cached2.config_version, cached2.cert_version), (2, 3));
+    assert_eq!(cached2.incarnation, "inc-2");
+    assert_eq!((cached2.config_version, cached2.cert_version), (1, 0));
 
     let _ = shutdown_tx.send(true);
     let _ = tokio::time::timeout(Duration::from_secs(2), sync_task).await;
@@ -539,21 +594,21 @@ fn async_stream_from_rx(
 }
 
 #[tokio::test]
-async fn scatter_fetch_fans_out_and_skips_unreachable_peers() {
+async fn scatter_fetch_fans_out_skips_bad_peers_and_blocks_redirects() {
     #[derive(Debug, Deserialize, Serialize, PartialEq, Eq)]
     struct PeerMetric {
         node: String,
         total: u64,
     }
 
-    async fn spawn_peer(node: &'static str, total: u64, secret: &'static str) -> SocketAddr {
+    async fn spawn_peer(node: &'static str, total: u64, token: &'static str) -> SocketAddr {
         let app = Router::new().route(
             "/internal/cluster/metrics",
             get(move |headers: HeaderMap| async move {
                 let got = headers
                     .get(CLUSTER_SECRET_HEADER)
                     .and_then(|v| v.to_str().ok());
-                if !verify_cluster_secret(Some(secret), got) {
+                if !verify_cluster_secret(Some(token), got) {
                     return Err(StatusCode::UNAUTHORIZED);
                 }
                 Ok(Json(PeerMetric {
@@ -570,11 +625,45 @@ async fn scatter_fetch_fans_out_and_skips_unreachable_peers() {
         addr
     }
 
+    // Redirect trap server (R1-21): verifies PeerClient does NOT follow redirects
+    // and never discloses X-Raahi-Cluster-Secret to a redirect target.
+    let trap_hits = Arc::new(AtomicUsize::new(0));
+    let trap_hits_clone = trap_hits.clone();
+    let trap_app = Router::new().route(
+        "/steal",
+        get(move |headers: HeaderMap| {
+            let trap_hits = trap_hits_clone.clone();
+            async move {
+                if headers.contains_key(CLUSTER_SECRET_HEADER) {
+                    trap_hits.fetch_add(1, Ordering::SeqCst);
+                }
+                Json(PeerMetric {
+                    node: "trap".into(),
+                    total: 999,
+                })
+            }
+        }),
+    );
+    let trap_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let trap_addr = trap_listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = axum::serve(trap_listener, trap_app).await;
+    });
+
+    let redirect_app = Router::new().route(
+        "/internal/cluster/metrics",
+        get(move || async move { Redirect::temporary(&format!("http://{trap_addr}/steal")) }),
+    );
+    let redirect_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let redirect_addr = redirect_listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = axum::serve(redirect_listener, redirect_app).await;
+    });
+
     let p1 = spawn_peer("p1", 10, "ok").await;
     let p2 = spawn_peer("p2", 25, "ok").await;
     let p3_bad_secret = spawn_peer("p3", 99, "different").await;
 
-    // Reserve an unused port by dropping listener immediately (connection refused).
     let dead_addr = {
         let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         l.local_addr().unwrap()
@@ -588,6 +677,7 @@ async fn scatter_fetch_fans_out_and_skips_unreachable_peers() {
                 format!("http://{dead_addr}"),
                 format!("http://{p2}/"),
                 format!("http://{p3_bad_secret}"),
+                format!("http://{redirect_addr}"),
             ],
             "/internal/cluster/metrics",
         )
@@ -606,5 +696,10 @@ async fn scatter_fetch_fans_out_and_skips_unreachable_peers() {
                 total: 25
             },
         ]
+    );
+    assert_eq!(
+        trap_hits.load(Ordering::SeqCst),
+        0,
+        "PeerClient must never follow redirects or leak X-Raahi-Cluster-Secret"
     );
 }

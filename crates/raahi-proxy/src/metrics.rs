@@ -147,16 +147,31 @@ pub struct MetricsSnapshot {
     pub top_routes: Vec<RouteHit>,
     pub top_consumers: Vec<ConsumerHit>,
     /// Exact total latency sum in microseconds (used for weighted cluster averages).
-    #[serde(default)]
-    pub latency_sum_us: u64,
+    /// `Option` distinguishes legacy snapshots without this field from a genuine 0.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub latency_sum_us: Option<u64>,
     /// Mergeable 64-bucket log-scale microsecond histogram counts.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub latency_buckets: Vec<u64>,
 }
 
+/// Internal per-node metrics representation exchanged on `/internal/cluster/metrics`.
+/// Carries complete per-route and per-consumer maps so cluster-wide top-5 rankings
+/// are computed after full aggregation (preventing local-truncation loss).
+#[derive(Clone, Debug, Serialize, Deserialize, Default)]
+pub struct InternalMetricsSnapshot {
+    #[serde(flatten)]
+    pub snapshot: MetricsSnapshot,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub all_routes: Vec<RouteHit>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub all_consumers: Vec<ConsumerHit>,
+}
+
 impl MetricsSnapshot {
-    /// Merge snapshots from multiple nodes into one cluster-wide snapshot.
-    pub fn merge(snapshots: &[MetricsSnapshot]) -> MetricsSnapshot {
+    /// Merge full internal snapshots from multiple nodes into one cluster-wide
+    /// `MetricsSnapshot`, computing top-5 routes/consumers after merging all nodes.
+    pub fn merge_internal(snapshots: &[InternalMetricsSnapshot]) -> MetricsSnapshot {
         let mut total = 0u64;
         let mut class_2xx = 0u64;
         let mut class_3xx = 0u64;
@@ -170,14 +185,18 @@ impl MetricsSnapshot {
         let mut routes: HashMap<Id, (u64, u64, f64)> = HashMap::new();
         let mut consumers: HashMap<String, u64> = HashMap::new();
 
-        for s in snapshots {
+        for item in snapshots {
+            let s = &item.snapshot;
             total = total.saturating_add(s.total);
             class_2xx = class_2xx.saturating_add(s.class_2xx);
             class_3xx = class_3xx.saturating_add(s.class_3xx);
             class_4xx = class_4xx.saturating_add(s.class_4xx);
             class_5xx = class_5xx.saturating_add(s.class_5xx);
             no_route = no_route.saturating_add(s.no_route);
-            latency_sum_us = latency_sum_us.saturating_add(s.latency_sum_us);
+            let sum_us = s.latency_sum_us.unwrap_or_else(|| {
+                (s.avg_latency_ms.max(0.0) * 1000.0 * s.total as f64).round() as u64
+            });
+            latency_sum_us = latency_sum_us.saturating_add(sum_us);
 
             for (i, &c) in s.latency_buckets.iter().take(HIST_BUCKETS).enumerate() {
                 if c > 0 {
@@ -186,14 +205,24 @@ impl MetricsSnapshot {
                 }
             }
 
-            for r in &s.top_routes {
+            let route_slice = if !item.all_routes.is_empty() {
+                &item.all_routes
+            } else {
+                &s.top_routes
+            };
+            for r in route_slice {
                 let entry = routes.entry(r.route_id).or_insert((0, 0, 0.0));
                 entry.0 = entry.0.saturating_add(r.count);
                 entry.1 = entry.1.saturating_add(r.errors);
                 entry.2 += r.avg_latency_ms * 1000.0 * r.count as f64;
             }
 
-            for c in &s.top_consumers {
+            let consumer_slice = if !item.all_consumers.is_empty() {
+                &item.all_consumers
+            } else {
+                &s.top_consumers
+            };
+            for c in consumer_slice {
                 *consumers.entry(c.consumer.clone()).or_insert(0) = consumers
                     .get(&c.consumer)
                     .copied()
@@ -255,9 +284,23 @@ impl MetricsSnapshot {
             p99_latency_ms,
             top_routes,
             top_consumers,
-            latency_sum_us,
+            latency_sum_us: Some(latency_sum_us),
             latency_buckets,
         }
+    }
+
+    /// Merge public snapshots from multiple nodes into one cluster-wide snapshot.
+    pub fn merge(snapshots: &[MetricsSnapshot]) -> MetricsSnapshot {
+        let wrapped: Vec<InternalMetricsSnapshot> = snapshots
+            .iter()
+            .cloned()
+            .map(|snapshot| InternalMetricsSnapshot {
+                snapshot,
+                all_routes: Vec::new(),
+                all_consumers: Vec::new(),
+            })
+            .collect();
+        Self::merge_internal(&wrapped)
     }
 }
 
@@ -417,6 +460,12 @@ impl Metrics {
     }
 
     pub fn snapshot(&self) -> MetricsSnapshot {
+        self.internal_snapshot().snapshot
+    }
+
+    /// Full per-node metrics snapshot including untruncated route/consumer maps
+    /// for accurate cluster-wide scatter-gather aggregation.
+    pub fn internal_snapshot(&self) -> InternalMetricsSnapshot {
         let total = self.total.load(Ordering::Relaxed);
         let latency_sum_us = self.latency_sum_us.load(Ordering::Relaxed);
         let avg = if total > 0 {
@@ -454,7 +503,7 @@ impl Metrics {
             }
         }
 
-        let mut top_routes: Vec<RouteHit> = routes
+        let mut all_routes: Vec<RouteHit> = routes
             .iter()
             .map(|(&route_id, s)| RouteHit {
                 route_id,
@@ -467,17 +516,17 @@ impl Metrics {
                 },
             })
             .collect();
-        top_routes.sort_by(|a, b| b.count.cmp(&a.count).then_with(|| a.route_id.cmp(&b.route_id)));
-        top_routes.truncate(5);
+        all_routes.sort_by(|a, b| b.count.cmp(&a.count).then_with(|| a.route_id.cmp(&b.route_id)));
+        let top_routes = all_routes.iter().take(5).cloned().collect();
 
-        let mut top_consumers: Vec<ConsumerHit> = consumers
+        let mut all_consumers: Vec<ConsumerHit> = consumers
             .into_iter()
             .map(|(consumer, count)| ConsumerHit { consumer, count })
             .collect();
-        top_consumers.sort_by(|a, b| b.count.cmp(&a.count).then_with(|| a.consumer.cmp(&b.consumer)));
-        top_consumers.truncate(5);
+        all_consumers.sort_by(|a, b| b.count.cmp(&a.count).then_with(|| a.consumer.cmp(&b.consumer)));
+        let top_consumers = all_consumers.iter().take(5).cloned().collect();
 
-        MetricsSnapshot {
+        let snapshot = MetricsSnapshot {
             total,
             class_2xx: self.class_2xx.load(Ordering::Relaxed),
             class_3xx: self.class_3xx.load(Ordering::Relaxed),
@@ -490,8 +539,14 @@ impl Metrics {
             p99_latency_ms: p99,
             top_routes,
             top_consumers,
-            latency_sum_us,
+            latency_sum_us: Some(latency_sum_us),
             latency_buckets,
+        };
+
+        InternalMetricsSnapshot {
+            snapshot,
+            all_routes,
+            all_consumers,
         }
     }
 }
@@ -578,8 +633,11 @@ mod tests {
         assert_eq!(merged.class_4xx, 1);
         assert_eq!(merged.class_5xx, 10);
         assert_eq!(merged.no_route, 1);
-        assert_eq!(merged.latency_sum_us, (50 * 10 + 50 * 20 + 10 * 200 + 1) * 1000);
-        let expected_avg = merged.latency_sum_us as f64 / 1000.0 / 111.0;
+        assert_eq!(
+            merged.latency_sum_us,
+            Some((50 * 10 + 50 * 20 + 10 * 200 + 1) * 1000)
+        );
+        let expected_avg = merged.latency_sum_us.unwrap() as f64 / 1000.0 / 111.0;
         assert!((merged.avg_latency_ms - expected_avg).abs() < 1e-6);
 
         assert_close(merged.p50_latency_ms, 20.0, 0.25);
@@ -606,5 +664,69 @@ mod tests {
         let merged = merge_recent(&[a, b], 3);
         let ts: Vec<u64> = merged.iter().map(|r| r.ts_ms).collect();
         assert_eq!(ts, vec![40, 30, 20]);
+    }
+
+    #[test]
+    fn merge_internal_preserves_cluster_top_route_ranked_sixth_locally() {
+        // Regression test for R1-24: route 99 ranks 6th locally on both nodes (99 hits each),
+        // while 5 unique routes have 100 hits on each node; cluster-wide route 99 has 198 hits
+        // and MUST rank #1!
+        let m1 = Metrics::new();
+        let m2 = Metrics::new();
+        for rid in 1..=5 {
+            for _ in 0..100 {
+                m1.record(req(1000, 200, 5.0, Some(rid), Some(&format!("c{rid}"))));
+            }
+        }
+        for rid in 6..=10 {
+            for _ in 0..100 {
+                m2.record(req(1000, 200, 5.0, Some(rid), Some(&format!("c{rid}"))));
+            }
+        }
+        for _ in 0..99 {
+            m1.record(req(1000, 200, 10.0, Some(99), Some("shared")));
+            m2.record(req(1000, 200, 20.0, Some(99), Some("shared")));
+        }
+
+        let merged = MetricsSnapshot::merge_internal(&[m1.internal_snapshot(), m2.internal_snapshot()]);
+        assert_eq!(merged.top_routes[0].route_id, 99);
+        assert_eq!(merged.top_routes[0].count, 198);
+        assert!((merged.top_routes[0].avg_latency_ms - 15.0).abs() < 1e-6);
+        assert_eq!(merged.top_consumers[0].consumer, "shared");
+        assert_eq!(merged.top_consumers[0].count, 198);
+    }
+
+    #[test]
+    fn merge_reconstructs_legacy_missing_latency_sum_us() {
+        // Regression test for R1-25: legacy snapshot lacking `latency_sum_us` must
+        // reconstruct sum from `avg_latency_ms * total` instead of contributing 0.
+        let legacy: MetricsSnapshot = serde_json::from_str(
+            r#"{
+                "total": 100,
+                "class_2xx": 100,
+                "class_3xx": 0,
+                "class_4xx": 0,
+                "class_5xx": 0,
+                "no_route": 0,
+                "avg_latency_ms": 10.0,
+                "p50_latency_ms": 10.0,
+                "p95_latency_ms": 10.0,
+                "p99_latency_ms": 10.0,
+                "top_routes": [],
+                "top_consumers": []
+            }"#,
+        )
+        .unwrap();
+        assert_eq!(legacy.latency_sum_us, None);
+
+        let modern = MetricsSnapshot {
+            total: 100,
+            class_2xx: 100,
+            avg_latency_ms: 20.0,
+            latency_sum_us: Some(2_000_000),
+            ..Default::default()
+        };
+        let merged = MetricsSnapshot::merge(&[legacy, modern]);
+        assert!((merged.avg_latency_ms - 15.0).abs() < 1e-6);
     }
 }

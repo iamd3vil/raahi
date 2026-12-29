@@ -33,9 +33,10 @@ pub fn encode_counts(counts: &[(String, u32)], max_bytes: usize) -> String {
             Err(_) => continue,
         };
         let extra_len = entry.len() + usize::from(!first);
-        // Reserve 1 byte for closing ']'.
+        // Reserve 1 byte for closing ']'. Skip oversized single entries rather
+        // than aborting so smaller valid entries still fit.
         if out.len() + extra_len + 1 > max_bytes {
-            break;
+            continue;
         }
         if !first {
             out.push(',');
@@ -94,6 +95,16 @@ mod tests {
         assert!(!decoded.is_empty());
         assert_eq!(decoded[0].1, 499);
         assert!(decoded.windows(2).all(|w| w[0].1 >= w[1].1));
+    }
+
+    #[test]
+    fn counts_skips_oversized_entry_without_dropping_remaining_entries() {
+        let huge = "x".repeat(500);
+        let input = vec![(huge, 100), ("1.2.3.4".to_string(), 10)];
+        let encoded = encode_counts(&input, 64);
+        assert!(encoded.len() <= 64);
+        let decoded = decode_counts(&encoded).unwrap();
+        assert_eq!(decoded, vec![("1.2.3.4".to_string(), 10)]);
     }
 
     #[test]

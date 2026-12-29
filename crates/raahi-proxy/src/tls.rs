@@ -167,6 +167,10 @@ impl CertHandle {
         }
     }
 
+    pub fn load(&self) -> arc_swap::Guard<Arc<CertStore>> {
+        self.inner.load()
+    }
+
     /// Atomically replace the certificate store (live, no restart).
     pub fn store(&self, store: CertStore) {
         self.inner.store(Arc::new(store));

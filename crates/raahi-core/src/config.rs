@@ -1,27 +1,144 @@
 //! The compiled, immutable configuration snapshot the data plane reads on every
 //! request. Built by the store from SQLite rows, swapped atomically on change.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 
 use crate::Id;
 use crate::matching::{compile_path_regex, host_matches, is_regex_path, path_matches};
 use crate::model::*;
+use crate::users::{SsoConfig, User};
+
+/// Replicated admin authentication state carried inside [`ClusterSnapshot`] so
+/// workers enforce the primary's auth policy and can verify/resolve users and SSO.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ClusterAuthSnapshot {
+    pub admin_token_hash: Option<String>,
+    pub has_users: bool,
+    pub sso: Option<SsoConfig>,
+    #[serde(default)]
+    pub users: Vec<User>,
+}
 
 /// Full cluster configuration and TLS certificate snapshot replicated from
 /// primary to workers.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ClusterSnapshot {
+    /// Random primary process incarnation ID; changes on primary restart so
+    /// workers reset revision watermarks immediately.
+    #[serde(default)]
+    pub primary_incarnation: String,
     pub version: u64,
     pub cert_version: u64,
+    /// Deterministic SHA-256 hex digest of routing/plugin/consumer config
+    /// (excluding the process-local `version` counter).
+    #[serde(default)]
+    pub config_hash: String,
+    /// Deterministic SHA-256 hex digest of certificate material + active cert ID.
+    #[serde(default)]
+    pub cert_hash: String,
     pub config: ProxyConfig,
     /// Uses a private serde wrapper so `Certificate.key_pem` (skipped on public
     /// admin API responses) is preserved across cluster replication.
     #[serde(with = "serde_certificates")]
     pub certificates: Vec<Certificate>,
     pub active_certificate_id: Option<Id>,
+    /// Replicated admin auth metadata (admin token hash, SSO config, users).
+    #[serde(default)]
+    pub auth: Option<ClusterAuthSnapshot>,
+}
+
+impl ClusterSnapshot {
+    /// Compute deterministic `config_hash` and `cert_hash` from snapshot contents.
+    pub fn compute_hashes(&mut self) {
+        self.config_hash = compute_config_hash(&self.config);
+        self.cert_hash = compute_cert_hash(&self.certificates, self.active_certificate_id);
+    }
+
+    /// Stable ETag covering config, certificates, and auth state.
+    pub fn etag(&self) -> String {
+        let mut h = Sha256::new();
+        h.update(self.primary_incarnation.as_bytes());
+        h.update(b":");
+        if self.config_hash.is_empty() {
+            h.update(compute_config_hash(&self.config).as_bytes());
+        } else {
+            h.update(self.config_hash.as_bytes());
+        }
+        h.update(b":");
+        if self.cert_hash.is_empty() {
+            h.update(compute_cert_hash(&self.certificates, self.active_certificate_id).as_bytes());
+        } else {
+            h.update(self.cert_hash.as_bytes());
+        }
+        h.update(b":");
+        if let Some(auth) = &self.auth
+            && let Ok(bytes) = serde_json::to_vec(auth)
+        {
+            h.update(&bytes);
+        }
+        let digest = h.finalize();
+        let hex: String = digest.iter().take(16).map(|b| format!("{b:02x}")).collect();
+        format!("\"{hex}\"")
+    }
+}
+
+fn canonical_json_bytes(value: &serde_json::Value) -> Vec<u8> {
+    fn sort_value(v: &serde_json::Value) -> serde_json::Value {
+        match v {
+            serde_json::Value::Object(map) => {
+                let mut sorted = BTreeMap::new();
+                for (k, val) in map {
+                    sorted.insert(k.clone(), sort_value(val));
+                }
+                let mut out = serde_json::Map::with_capacity(sorted.len());
+                for (k, val) in sorted {
+                    out.insert(k, val);
+                }
+                serde_json::Value::Object(out)
+            }
+            serde_json::Value::Array(arr) => {
+                serde_json::Value::Array(arr.iter().map(sort_value).collect())
+            }
+            other => other.clone(),
+        }
+    }
+    serde_json::to_vec(&sort_value(value)).unwrap_or_default()
+}
+
+pub fn compute_config_hash(config: &ProxyConfig) -> String {
+    let mut normalized = config.clone();
+    normalized.version = 0;
+    let val = serde_json::to_value(&normalized).unwrap_or(serde_json::Value::Null);
+    let bytes = canonical_json_bytes(&val);
+    Sha256::digest(&bytes)
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
+}
+
+pub fn compute_cert_hash(certificates: &[Certificate], active_certificate_id: Option<Id>) -> String {
+    let mut sorted = certificates.to_vec();
+    sorted.sort_by_key(|c| c.id);
+    let mut h = Sha256::new();
+    h.update(active_certificate_id.unwrap_or(0).to_le_bytes());
+    for c in &sorted {
+        h.update(c.id.to_le_bytes());
+        h.update(c.name.as_bytes());
+        h.update(b"\0");
+        for s in &c.sni {
+            h.update(s.as_bytes());
+            h.update(b"\0");
+        }
+        h.update(c.cert_pem.as_bytes());
+        h.update(b"\0");
+        h.update(c.key_pem.as_bytes());
+        h.update(b"\0");
+    }
+    h.finalize().iter().map(|b| format!("{b:02x}")).collect()
 }
 
 /// An immutable view of all routing configuration. Wrapped in an `ArcSwap` by the
@@ -70,7 +187,15 @@ mod serde_wasm_modules {
     use std::collections::HashMap;
     use std::sync::Arc;
 
-    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+    use base64::Engine;
+    use serde::{Deserialize, Deserializer, Serialize, Serializer, de};
+
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum EncodedWasm {
+        Base64(String),
+        Bytes(Vec<u8>),
+    }
 
     pub fn serialize<S>(
         map: &HashMap<String, Arc<Vec<u8>>>,
@@ -79,19 +204,34 @@ mod serde_wasm_modules {
     where
         S: Serializer,
     {
-        let raw: HashMap<&str, &[u8]> = map
+        let encoded: HashMap<&str, String> = map
             .iter()
-            .map(|(k, v)| (k.as_str(), v.as_slice()))
+            .map(|(k, v)| {
+                (
+                    k.as_str(),
+                    base64::engine::general_purpose::STANDARD.encode(v.as_slice()),
+                )
+            })
             .collect();
-        raw.serialize(serializer)
+        encoded.serialize(serializer)
     }
 
     pub fn deserialize<'de, D>(deserializer: D) -> Result<HashMap<String, Arc<Vec<u8>>>, D::Error>
     where
         D: Deserializer<'de>,
     {
-        let raw: HashMap<String, Vec<u8>> = HashMap::deserialize(deserializer)?;
-        Ok(raw.into_iter().map(|(k, v)| (k, Arc::new(v))).collect())
+        let raw: HashMap<String, EncodedWasm> = HashMap::deserialize(deserializer)?;
+        let mut out = HashMap::with_capacity(raw.len());
+        for (k, v) in raw {
+            let bytes = match v {
+                EncodedWasm::Base64(s) => base64::engine::general_purpose::STANDARD
+                    .decode(s)
+                    .map_err(de::Error::custom)?,
+                EncodedWasm::Bytes(b) => b,
+            };
+            out.insert(k, Arc::new(bytes));
+        }
+        Ok(out)
     }
 }
 
@@ -594,9 +734,12 @@ mod tests {
             .wasm_modules
             .insert("mod-a".into(), Arc::new(vec![0x00, 0x61, 0x73, 0x6d]));
 
-        let snap = ClusterSnapshot {
+        let mut snap = ClusterSnapshot {
+            primary_incarnation: "inc-1".into(),
             version: 42,
             cert_version: 9,
+            config_hash: String::new(),
+            cert_hash: String::new(),
             config,
             certificates: vec![Certificate {
                 id: 3,
@@ -613,7 +756,16 @@ mod tests {
                 acme_status: Some(AcmeStatus::pending()),
             }],
             active_certificate_id: Some(3),
+            auth: Some(ClusterAuthSnapshot {
+                admin_token_hash: Some("deadbeef".into()),
+                has_users: true,
+                sso: None,
+                users: vec![],
+            }),
         };
+        snap.compute_hashes();
+        assert!(!snap.config_hash.is_empty());
+        assert!(!snap.cert_hash.is_empty());
 
         let json = serde_json::to_string(&snap).expect("serialize ClusterSnapshot");
         let mut decoded: ClusterSnapshot =

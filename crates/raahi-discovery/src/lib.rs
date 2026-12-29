@@ -313,6 +313,9 @@ impl DiscoveryService {
         };
         let now = Utc::now();
         for source in sources.into_iter().filter(|source| source.enabled) {
+            if !self.handle.is_enabled() {
+                return;
+            }
             let forced = requested.is_none_or(|id| id == source.id);
             let due = store
                 .get_discovery_status(source.id)

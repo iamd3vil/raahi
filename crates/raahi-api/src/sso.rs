@@ -279,6 +279,10 @@ pub fn verify_id_token(
 }
 
 /// Map verified claims to a local user, auto-provisioning when configured.
+///
+/// On Worker nodes, checks the replicated user directory first; if the user is
+/// new and auto-provisioning is enabled, delegates user creation to the Primary
+/// over `/internal/cluster/sso/resolve` so SQLite remains single-writer.
 async fn resolve_user(s: &AppState, cfg: &SsoConfig, claims: &IdClaims) -> Result<User, String> {
     let email = claims
         .email
@@ -289,6 +293,55 @@ async fn resolve_user(s: &AppState, cfg: &SsoConfig, claims: &IdClaims) -> Resul
     if claims.email_verified == Some(false) {
         return Err("the identity provider reports this email as unverified".into());
     }
+    if s.cluster.role() == raahi_cluster::ClusterRole::Worker {
+        if let Some(u) = s.auth.find_replicated_user_by_email(email) {
+            return Ok(u);
+        }
+        let Some(role) = cfg.auto_provision_role else {
+            return Err(format!(
+                "no Raahi account for {email}; ask an admin to add you"
+            ));
+        };
+        if !cfg.domain_allowed(email) {
+            return Err(format!("{email} is not in an allowed domain"));
+        }
+        let Some(primary_url) = s.primary_url.as_deref() else {
+            return Err("worker has no primary_url configured for SSO provisioning".into());
+        };
+        let name = claims
+            .name
+            .clone()
+            .or_else(|| claims.preferred_username.clone())
+            .unwrap_or_default();
+        let url = format!(
+            "{}/internal/cluster/sso/resolve",
+            primary_url.trim_end_matches('/')
+        );
+        let mut req = s.auth.http.post(&url).json(&serde_json::json!({
+            "email": email,
+            "name": name.trim(),
+            "role": role,
+        }));
+        if let Some(token) = s.cluster_rpc_token.as_deref() {
+            req = req.header(raahi_cluster::CLUSTER_SECRET_HEADER, token);
+        }
+        let resp = req
+            .send()
+            .await
+            .map_err(|e| format!("primary SSO user resolution failed: {e}"))?;
+        if !resp.status().is_success() {
+            return Err(format!(
+                "primary rejected SSO user provisioning ({})",
+                resp.status()
+            ));
+        }
+        let user: User = resp
+            .json()
+            .await
+            .map_err(|e| format!("invalid user response from primary: {e}"))?;
+        return Ok(user);
+    }
+
     if let Some(u) = s
         .store
         .get_user_by_email(email)
@@ -318,6 +371,7 @@ async fn resolve_user(s: &AppState, cfg: &SsoConfig, claims: &IdClaims) -> Resul
     s.auth
         .has_users
         .store(true, std::sync::atomic::Ordering::Relaxed);
+    crate::notify_auth_changed(s).await;
     tracing::info!("sso: auto-provisioned {} as {}", user.email, role.as_str());
     Ok(user)
 }

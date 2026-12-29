@@ -26,6 +26,7 @@ raahi-discovery = { workspace = true }
 raahi-cluster = { workspace = true }
 pingora = { workspace = true }
 tokio = { workspace = true }
+arc-swap = { workspace = true }
 clap = { workspace = true }
 anyhow = { workspace = true }
 tracing = { workspace = true }

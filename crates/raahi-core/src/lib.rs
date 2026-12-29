@@ -10,7 +10,10 @@ mod model;
 mod spec;
 mod users;
 
-pub use config::{ClusterSnapshot, JwtCred, ProxyConfig, RouteMatch};
+pub use config::{
+    ClusterAuthSnapshot, ClusterSnapshot, JwtCred, ProxyConfig, RouteMatch, compute_cert_hash,
+    compute_config_hash,
+};
 pub use declarative::*;
 pub use matching::{compile_path_regex, host_matches, is_regex_path, path_matches, strip_prefix};
 pub use model::*;

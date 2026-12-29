@@ -20,8 +20,8 @@ pub use health::HealthService;
 pub use httplog::{HttpLogService, LogEvent, LogSender, log_channel};
 pub use jwks::JwksService;
 pub use metrics::{
-    ConsumerHit, HIST_BUCKETS, LatencyHistogram, Metrics, MetricsSnapshot, RequestRecord, RouteHit,
-    merge_recent,
+    ConsumerHit, HIST_BUCKETS, InternalMetricsSnapshot, LatencyHistogram, Metrics, MetricsSnapshot,
+    RequestRecord, RouteHit, merge_recent,
 };
 pub use plugins::{
     Action, Effects, MAX_COMPRESSION_LEVEL, PluginSet, RateLimitBucketExport, ReqInput, ShortResp,

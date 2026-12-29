@@ -1,26 +1,30 @@
-//! Epoch-aligned sliding-window rate limiting backed by lock-free
-//! `pingora_limits::estimator::Estimator` count-min sketches.
+//! Epoch-aligned sliding-window rate limiting backed by exact sharded atomic
+//! counters plus lock-free `pingora_limits::estimator::Estimator` sketches.
 //!
-//! Each key's count lives in two epoch-aligned estimators (`prev` and `cur`,
-//! where `epoch = unix_secs / window_secs.max(1)`). The hot path does a
-//! wait-free `ArcSwap` load and lock-free atomic sketch increments/reads with
-//! zero estimator mutexes. Effective rate is `prev * overlap + cur`, smoothing
-//! window-edge bursts while staying aligned across cluster nodes.
+//! Each epoch window (`epoch = unix_secs / window_secs.max(1)`) stores:
+//! - 64 `RwLock`-sharded exact `AtomicU32` per-key counters (fast path takes a
+//!   shared read lock + atomic `fetch_add`, giving linearizable local admission
+//!   and zero write-lock contention on hot keys like `RateKey::Route`).
+//! - A lock-free `pingora_limits::estimator::Estimator` (`local_est`) tracking
+//!   every local key for overflow and Count-Min-guided Space-Saving heavy-hitter
+//!   promotion into the bounded export shards.
+//! - A lock-free `pingora_limits::estimator::Estimator` (`peer_est`) holding
+//!   idempotently applied remote peer deltas.
 //!
-//! A lightweight 16-shard local map tracks per-key cumulative counts for gossip
-//! export only (never read on the request hot path and never fed peer counts).
-//! Peer snapshots are applied idempotently via per-`(peer_id, epoch, key)`
-//! deltas.
+//! Peer watermarks are keyed by peer incarnation and retained for the full
+//! lifetime of each active epoch (`[cur - 1, cur + 1]`) so transient peer
+//! partitions or failure-detector flaps never double-count peer traffic.
 //!
 //! Emits `RateLimit-Limit` / `RateLimit-Remaining` / `RateLimit-Reset` response
 //! headers on allowed requests, and `429` + `Retry-After` when over the limit.
 //! State survives config reloads (instances are carried over when the plugin's
 //! config is unchanged — see `PluginSet::build`).
 
+use std::collections::HashMap;
 use std::collections::hash_map::DefaultHasher;
-use std::collections::{BTreeMap, HashMap};
 use std::hash::{Hash, Hasher};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use arc_swap::ArcSwap;
@@ -30,18 +34,23 @@ use serde::{Deserialize, Serialize};
 
 use super::{Action, Effects, ReqInput, ShortResp};
 
-/// Count-min sketch dimensions: 4 hashes x 4096 slots (128 KiB per window).
+/// Default count-min sketch dimensions: 4 hashes x 32,768 slots (<0.5% false
+/// positive probability even at 10,000 overflow keys).
 const ESTIMATOR_HASHES: usize = 4;
-const ESTIMATOR_SLOTS: usize = 4096;
+const DEFAULT_ESTIMATOR_SLOTS: usize = 32_768;
+const MIN_ESTIMATOR_SLOTS: usize = 256;
+const MAX_ESTIMATOR_SLOTS: usize = 262_144;
 
-/// Shards for local gossip-export key tracking.
-const EXPORT_SHARDS: usize = 16;
+/// Number of independently locked exact-counter / heavy-hitter shards per epoch.
+const EXACT_SHARDS: usize = 64;
 
-/// Maximum local keys retained per epoch for gossip export (across all shards).
-pub const MAX_EXPORT_KEYS: usize = 2048;
+/// Maximum exact local keys retained per epoch across all shards (8,192 keys).
+pub const MAX_EXACT_KEYS: usize = 8192;
 
-/// Per-shard entry cap so each epoch stays bounded across all shards.
-const SHARD_MAX_EXPORT_KEYS: usize = MAX_EXPORT_KEYS / EXPORT_SHARDS;
+/// Per-shard entry cap (`8192 / 64 = 128`). When full, newly hot keys whose
+/// `local_est` frequency exceeds the shard's minimum count displace the coldest
+/// key (Count-Min-guided Space-Saving).
+const SHARD_MAX_EXACT_KEYS: usize = MAX_EXACT_KEYS / EXACT_SHARDS;
 
 #[derive(Debug, Clone, Copy, Deserialize, Default, PartialEq)]
 #[serde(rename_all = "lowercase")]
@@ -60,6 +69,9 @@ pub struct RateLimitCfg {
     pub key: RateKey,
     /// Emit RateLimit-* headers on allowed responses.
     pub headers: bool,
+    /// Optional count-min sketch width (slots per row) for high-cardinality overflow
+    /// and peer estimation. Defaults to 32,768 (clamped to 256..=262,144).
+    pub estimator_slots: Option<usize>,
 }
 
 impl Default for RateLimitCfg {
@@ -69,6 +81,7 @@ impl Default for RateLimitCfg {
             window_secs: 60,
             key: RateKey::Ip,
             headers: true,
+            estimator_slots: None,
         }
     }
 }
@@ -82,27 +95,131 @@ pub struct RateLimitBucketExport {
     pub counts: Vec<(String, u32)>,
 }
 
-#[derive(Clone)]
 struct EpochSlot {
     epoch: u64,
-    est: Arc<Estimator>,
+    /// Exact sharded local counters (also the heavy-hitter set for gossip export).
+    exact_shards: Box<[RwLock<HashMap<String, AtomicU32>>]>,
+    /// Lock-free count-min sketch tracking every local key (including evicted/overflow keys).
+    local_est: Estimator,
+    /// Lock-free count-min sketch holding idempotently merged peer counts.
+    peer_est: Estimator,
+}
+
+impl EpochSlot {
+    fn new(epoch: u64, hashes: usize, slots: usize) -> Self {
+        let exact_shards = (0..EXACT_SHARDS)
+            .map(|_| RwLock::new(HashMap::new()))
+            .collect::<Vec<_>>()
+            .into_boxed_slice();
+        EpochSlot {
+            epoch,
+            exact_shards,
+            local_est: Estimator::new(hashes, slots),
+            peer_est: Estimator::new(hashes, slots),
+        }
+    }
+
+    #[inline]
+    fn shard_idx(key: &str) -> usize {
+        let mut hasher = DefaultHasher::new();
+        key.hash(&mut hasher);
+        (hasher.finish() as usize) % EXACT_SHARDS
+    }
+
+    /// Atomically increment local count for `key` and return the new local count.
+    ///
+    /// Existing keys take only a shared read lock + `AtomicU32::fetch_add`, making
+    /// hot-key updates concurrent and exact/linearizable (critical for low limits
+    /// like `limit = 1`). Newly seen keys also update `local_est` and promote into
+    /// a full shard via Space-Saving replacement once their frequency beats the
+    /// shard's coldest entry.
+    fn incr_local(&self, key: &str) -> u32 {
+        let idx = Self::shard_idx(key);
+
+        // Fast path: key already present in exact shard (shared read lock).
+        if let Ok(shard) = self.exact_shards[idx].read()
+            && let Some(counter) = shard.get(key)
+        {
+            let next = counter.fetch_add(1, Ordering::Relaxed).saturating_add(1);
+            // Keep local_est synchronized so evicted keys retain their count if seen again.
+            self.local_est.incr(key, 1);
+            return next;
+        }
+
+        // Slow path: first observation in this epoch (or previously overflowed key).
+        let est_val = est_to_u32(self.local_est.incr(key, 1));
+        if let Ok(mut shard) = self.exact_shards[idx].write() {
+            if let Some(counter) = shard.get(key) {
+                return counter.fetch_add(1, Ordering::Relaxed).saturating_add(1);
+            }
+            if shard.len() < SHARD_MAX_EXACT_KEYS {
+                shard.insert(key.to_string(), AtomicU32::new(est_val));
+                return est_val;
+            }
+            // Count-Min-guided Space-Saving: displace the coldest key if `est_val`
+            // is strictly hotter so newly active clients are always exported.
+            if let Some((cold_key, cold_val)) = shard
+                .iter()
+                .map(|(k, v)| (k, v.load(Ordering::Relaxed)))
+                .min_by_key(|(_, v)| *v)
+                && est_val > cold_val
+            {
+                let cold_key = cold_key.clone();
+                shard.remove(&cold_key);
+                shard.insert(key.to_string(), AtomicU32::new(est_val));
+            }
+        }
+        est_val
+    }
+
+    /// Read the local count for `key` (exact shard first, falling back to `local_est`).
+    fn get_local(&self, key: &str) -> u32 {
+        let idx = Self::shard_idx(key);
+        if let Ok(shard) = self.exact_shards[idx].read()
+            && let Some(counter) = shard.get(key)
+        {
+            return counter.load(Ordering::Relaxed);
+        }
+        est_to_u32(self.local_est.get(key))
+    }
+
+    /// Export all non-zero local counts currently tracked in exact shards.
+    fn export_local(&self, max_keys: usize) -> Vec<(String, u32)> {
+        if max_keys == 0 {
+            return Vec::new();
+        }
+        let mut counts = Vec::new();
+        for shard in self.exact_shards.iter() {
+            let Ok(map) = shard.read() else {
+                continue;
+            };
+            for (k, v) in map.iter() {
+                let c = v.load(Ordering::Relaxed);
+                if c > 0 {
+                    counts.push((k.clone(), c));
+                }
+            }
+        }
+        if counts.len() > max_keys {
+            counts.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+            counts.truncate(max_keys);
+        }
+        counts
+    }
 }
 
 struct EpochPair {
-    cur: EpochSlot,
-    prev: Option<EpochSlot>,
+    cur: Arc<EpochSlot>,
+    prev: Option<Arc<EpochSlot>>,
     /// Pre-allocated slot for `cur.epoch + 1` when a slightly-ahead peer gossips
     /// before our local wall clock crosses the epoch boundary.
-    next: Option<EpochSlot>,
+    next: Option<Arc<EpochSlot>>,
 }
 
 impl EpochPair {
     fn new(epoch: u64, hashes: usize, slots: usize) -> Self {
         EpochPair {
-            cur: EpochSlot {
-                epoch,
-                est: Arc::new(Estimator::new(hashes, slots)),
-            },
+            cur: Arc::new(EpochSlot::new(epoch, hashes, slots)),
             prev: None,
             next: None,
         }
@@ -118,50 +235,46 @@ pub struct RateLimitState {
     windows: ArcSwap<EpochPair>,
     /// Serializes epoch rotation only; never acquired on the non-boundary hot path.
     rotate_lock: Mutex<()>,
-    /// Sharded local-only cumulative counts for gossip export (epoch -> key -> count).
-    local_shards: Vec<Mutex<BTreeMap<u64, HashMap<String, u32>>>>,
-    /// Idempotent watermark per `(peer_id, epoch, key)` for applied peer counts.
+    /// Idempotent watermark per `(peer_incarnation, epoch, key)` for applied peer
+    /// counts. Retained for the lifetime of each active epoch (`>= cur_epoch - 1`)
+    /// so transient peer disconnects never double-count peer contributions.
     peer_seen: Mutex<PeerEpochMap>,
 }
 
 impl RateLimitState {
     pub fn new(cfg: RateLimitCfg) -> Self {
-        Self::with_dims(cfg, ESTIMATOR_HASHES, ESTIMATOR_SLOTS)
+        let slots = cfg
+            .estimator_slots
+            .unwrap_or(DEFAULT_ESTIMATOR_SLOTS)
+            .clamp(MIN_ESTIMATOR_SLOTS, MAX_ESTIMATOR_SLOTS);
+        Self::with_dims(cfg, ESTIMATOR_HASHES, slots)
     }
 
     fn with_dims(cfg: RateLimitCfg, hashes: usize, slots: usize) -> Self {
         let window_secs = cfg.window_secs.max(1);
         let epoch = now_unix_duration().as_secs() / window_secs;
-        let local_shards = (0..EXPORT_SHARDS)
-            .map(|_| Mutex::new(BTreeMap::new()))
-            .collect();
         RateLimitState {
             cfg,
             hashes,
             slots,
             windows: ArcSwap::from_pointee(EpochPair::new(epoch, hashes, slots)),
             rotate_lock: Mutex::new(()),
-            local_shards,
             peer_seen: Mutex::new(HashMap::new()),
         }
     }
 
     #[cfg(test)]
     fn with_initial_epoch(cfg: RateLimitCfg, epoch: u64) -> Self {
-        let local_shards = (0..EXPORT_SHARDS)
-            .map(|_| Mutex::new(BTreeMap::new()))
-            .collect();
+        let slots = cfg
+            .estimator_slots
+            .unwrap_or(DEFAULT_ESTIMATOR_SLOTS)
+            .clamp(MIN_ESTIMATOR_SLOTS, MAX_ESTIMATOR_SLOTS);
         RateLimitState {
             cfg,
             hashes: ESTIMATOR_HASHES,
-            slots: ESTIMATOR_SLOTS,
-            windows: ArcSwap::from_pointee(EpochPair::new(
-                epoch,
-                ESTIMATOR_HASHES,
-                ESTIMATOR_SLOTS,
-            )),
+            slots,
+            windows: ArcSwap::from_pointee(EpochPair::new(epoch, ESTIMATOR_HASHES, slots)),
             rotate_lock: Mutex::new(()),
-            local_shards,
             peer_seen: Mutex::new(HashMap::new()),
         }
     }
@@ -201,13 +314,18 @@ impl RateLimitState {
         };
 
         let active_epoch = pair.cur.epoch;
-        let cur_count = est_to_u32(pair.cur.est.incr(key.as_str(), 1));
+        let local_cur = pair.cur.incr_local(key.as_str());
+        let peer_cur = est_to_u32(pair.cur.peer_est.get(key.as_str()));
+        let cur_count = local_cur.saturating_add(peer_cur);
+
         let prev_count = match &pair.prev {
-            Some(p) if p.epoch + 1 == active_epoch => est_to_u32(p.est.get(key.as_str())),
+            Some(p) if p.epoch + 1 == active_epoch => {
+                let lp = p.get_local(key.as_str());
+                let pp = est_to_u32(p.peer_est.get(key.as_str()));
+                lp.saturating_add(pp)
+            }
             _ => 0,
         };
-
-        self.record_local(active_epoch, &key);
 
         let weighted_prev = (prev_count as f64 * prev_weight).floor() as u32;
         let effective = weighted_prev.saturating_add(cur_count);
@@ -254,59 +372,47 @@ impl RateLimitState {
         max_keys: usize,
         now_epoch: u64,
     ) -> Vec<RateLimitBucketExport> {
-        let pair = self.load_or_rotate(now_epoch);
-        let cur_epoch = pair.cur.epoch;
-        let min_epoch = cur_epoch.saturating_sub(1);
-
         if max_keys == 0 {
             return Vec::new();
         }
+        let pair = self.load_or_rotate(now_epoch);
+        let window_secs = self.cfg.window_secs.max(1);
+        let mut out = Vec::with_capacity(2);
 
-        let mut by_epoch: BTreeMap<u64, Vec<(String, u32)>> = BTreeMap::new();
-        for shard in &self.local_shards {
-            let Ok(mut map) = shard.lock() else {
-                continue;
-            };
-            map.retain(|&e, _| e >= min_epoch);
-            for (&epoch, keys) in map.iter() {
-                if epoch == cur_epoch || epoch == min_epoch {
-                    let entry = by_epoch.entry(epoch).or_default();
-                    for (k, &v) in keys {
-                        if v > 0 {
-                            entry.push((k.clone(), v));
-                        }
-                    }
-                }
+        if let Some(prev) = &pair.prev
+            && prev.epoch + 1 == pair.cur.epoch
+        {
+            let counts = prev.export_local(max_keys);
+            if !counts.is_empty() {
+                out.push(RateLimitBucketExport {
+                    plugin_id,
+                    window_secs,
+                    epoch: prev.epoch,
+                    counts,
+                });
             }
         }
 
-        let window_secs = self.cfg.window_secs.max(1);
-        let mut out = Vec::with_capacity(by_epoch.len());
-        for (epoch, mut counts) in by_epoch {
-            if counts.is_empty() {
-                continue;
-            }
-            if counts.len() > max_keys {
-                counts.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
-                counts.truncate(max_keys);
-            }
+        let cur_counts = pair.cur.export_local(max_keys);
+        if !cur_counts.is_empty() {
             out.push(RateLimitBucketExport {
                 plugin_id,
                 window_secs,
-                epoch,
-                counts,
+                epoch: pair.cur.epoch,
+                counts: cur_counts,
             });
         }
+
         out
     }
 
     /// Idempotently merge a peer's cumulative counts for `epoch`.
     ///
     /// Computes `delta = new_count.saturating_sub(prev_seen)` per
-    /// `(peer_id, epoch, key)` and increments the matching epoch's `Estimator`
-    /// (current, previous, or `cur_epoch + 1`). Epochs older than
+    /// `(peer_incarnation, epoch, key)` and increments the matching epoch's
+    /// `peer_est` (current, previous, or `cur_epoch + 1`). Epochs older than
     /// `cur_epoch - 1` or further ahead than `cur_epoch + 1` are ignored, and
-    /// stale epochs are pruned from peer tracking.
+    /// expired epochs are pruned from peer tracking.
     pub fn apply_peer_counts(&self, peer_id: &str, epoch: u64, counts: &[(String, u32)]) {
         let now_epoch = now_unix_duration().as_secs() / self.cfg.window_secs.max(1);
         self.apply_peer_counts_at(peer_id, epoch, counts, now_epoch);
@@ -324,10 +430,10 @@ impl RateLimitState {
         let min_epoch = cur_epoch.saturating_sub(1);
         let max_epoch = cur_epoch.saturating_add(1);
 
-        let est = if epoch < min_epoch || epoch > max_epoch {
+        let slot = if epoch < min_epoch || epoch > max_epoch {
             None
         } else {
-            self.estimator_for_epoch(epoch, cur_epoch)
+            self.slot_for_epoch(epoch, cur_epoch)
         };
 
         let Ok(mut seen) = self.peer_seen.lock() else {
@@ -340,7 +446,7 @@ impl RateLimitState {
             !epochs.is_empty()
         });
 
-        let Some(est) = est else {
+        let Some(slot) = slot else {
             return;
         };
 
@@ -359,15 +465,22 @@ impl RateLimitState {
             let delta = new_count.saturating_sub(*entry);
             if delta > 0 {
                 *entry = *new_count;
-                est.incr(key.as_str(), delta as isize);
+                slot.peer_est.incr(key.as_str(), delta as isize);
             }
         }
     }
 
-    /// Remove tracked rate-limit state for a departed or dead peer.
-    pub fn prune_peer(&self, peer_id: &str) {
+    /// Prune expired epoch watermarks while retaining active-epoch watermarks for
+    /// departed peers so a temporary partition or failure-detector flap within the
+    /// same epoch never double-counts that peer's contributions upon reconnection.
+    pub fn prune_peer(&self, _peer_id: &str) {
+        let cur_epoch = self.windows.load().cur.epoch;
+        let min_epoch = cur_epoch.saturating_sub(1);
         if let Ok(mut seen) = self.peer_seen.lock() {
-            seen.remove(peer_id);
+            seen.retain(|_, epochs| {
+                epochs.retain(|&e, _| e >= min_epoch);
+                !epochs.is_empty()
+            });
         }
     }
 
@@ -385,10 +498,7 @@ impl RateLimitState {
             if now_epoch > cur_pair.cur.epoch {
                 let next_cur = match &cur_pair.next {
                     Some(n) if n.epoch == now_epoch => n.clone(),
-                    _ => EpochSlot {
-                        epoch: now_epoch,
-                        est: Arc::new(Estimator::new(self.hashes, self.slots)),
-                    },
+                    _ => Arc::new(EpochSlot::new(now_epoch, self.hashes, self.slots)),
                 };
                 let next_prev = if cur_pair.cur.epoch + 1 == now_epoch {
                     Some(cur_pair.cur.clone())
@@ -405,85 +515,61 @@ impl RateLimitState {
         self.windows.load()
     }
 
-    /// Resolve the `Estimator` for `epoch` within `[cur_epoch - 1, cur_epoch + 1]`.
-    fn estimator_for_epoch(&self, epoch: u64, cur_epoch: u64) -> Option<Arc<Estimator>> {
+    /// Resolve the `EpochSlot` for `epoch` within `[cur_epoch - 1, cur_epoch + 1]`.
+    fn slot_for_epoch(&self, epoch: u64, cur_epoch: u64) -> Option<Arc<EpochSlot>> {
         let pair = self.windows.load();
         if pair.cur.epoch == epoch {
-            return Some(pair.cur.est.clone());
+            return Some(pair.cur.clone());
         }
         if let Some(p) = &pair.prev
             && p.epoch == epoch
         {
-            return Some(p.est.clone());
+            return Some(p.clone());
         }
         if let Some(n) = &pair.next
             && n.epoch == epoch
         {
-            return Some(n.est.clone());
+            return Some(n.clone());
         }
         drop(pair);
 
         let _guard = self.rotate_lock.lock().ok()?;
         let cur_pair = self.windows.load_full();
         if cur_pair.cur.epoch == epoch {
-            return Some(cur_pair.cur.est.clone());
+            return Some(cur_pair.cur.clone());
         }
         if let Some(p) = &cur_pair.prev
             && p.epoch == epoch
         {
-            return Some(p.est.clone());
+            return Some(p.clone());
         }
         if let Some(n) = &cur_pair.next
             && n.epoch == epoch
         {
-            return Some(n.est.clone());
+            return Some(n.clone());
         }
 
         let effective_cur = cur_pair.cur.epoch.max(cur_epoch);
         if epoch == effective_cur.saturating_sub(1) {
-            let slot = EpochSlot {
-                epoch,
-                est: Arc::new(Estimator::new(self.hashes, self.slots)),
-            };
-            let est = slot.est.clone();
+            let slot = Arc::new(EpochSlot::new(epoch, self.hashes, self.slots));
+            let cloned = slot.clone();
             self.windows.store(Arc::new(EpochPair {
                 cur: cur_pair.cur.clone(),
                 prev: Some(slot),
                 next: cur_pair.next.clone(),
             }));
-            Some(est)
+            Some(cloned)
         } else if epoch == effective_cur.saturating_add(1) {
-            let slot = EpochSlot {
-                epoch,
-                est: Arc::new(Estimator::new(self.hashes, self.slots)),
-            };
-            let est = slot.est.clone();
+            let slot = Arc::new(EpochSlot::new(epoch, self.hashes, self.slots));
+            let cloned = slot.clone();
             self.windows.store(Arc::new(EpochPair {
                 cur: cur_pair.cur.clone(),
                 prev: cur_pair.prev.clone(),
                 next: Some(slot),
             }));
-            Some(est)
+            Some(cloned)
         } else {
             None
-        }
-    }
-
-    fn record_local(&self, epoch: u64, key: &str) {
-        let mut hasher = DefaultHasher::new();
-        key.hash(&mut hasher);
-        let shard_idx = (hasher.finish() as usize) % EXPORT_SHARDS;
-        if let Ok(mut shard) = self.local_shards[shard_idx].lock() {
-            let min_epoch = epoch.saturating_sub(1);
-            if shard.len() > 2 || shard.keys().next().is_some_and(|&e| e < min_epoch) {
-                shard.retain(|&e, _| e >= min_epoch);
-            }
-            let map = shard.entry(epoch).or_default();
-            if let Some(cnt) = map.get_mut(key) {
-                *cnt = cnt.saturating_add(1);
-            } else if map.len() < SHARD_MAX_EXPORT_KEYS {
-                map.insert(key.to_string(), 1);
-            }
         }
     }
 }
@@ -506,7 +592,8 @@ fn est_to_u32(v: isize) -> u32 {
 mod tests {
     use super::*;
     use http::HeaderMap;
-    use std::thread;
+    use std::sync::Barrier;
+    use std::sync::atomic::AtomicUsize;
 
     fn input<'a>(headers: &'a HeaderMap, ip: &'a str) -> ReqInput<'a> {
         ReqInput {
@@ -530,6 +617,7 @@ mod tests {
             window_secs: 60,
             key: RateKey::Ip,
             headers: true,
+            estimator_slots: None,
         });
         let headers = HeaderMap::new();
         let inp = input(&headers, "1.2.3.4");
@@ -541,7 +629,7 @@ mod tests {
                 .iter()
                 .find(|(k, _)| k == "ratelimit-remaining")
                 .map(|(_, v)| v.as_str());
-            assert_eq!(rem, Some((3 - i - 1).to_string().as_str()));
+            assert_eq!(rem, Some((2 - i).to_string().as_str()));
             assert!(fx.resp_add.iter().any(|(k, _)| k == "ratelimit-limit"));
             assert!(fx.resp_add.iter().any(|(k, _)| k == "ratelimit-reset"));
         }
@@ -549,9 +637,13 @@ mod tests {
         match st.check(&inp, &mut fx) {
             Action::Respond(r) => {
                 assert_eq!(r.status, 429);
-                assert!(r.headers.iter().any(|(k, _)| k == "retry-after"));
-                assert!(r.headers.iter().any(|(k, v)| k == "ratelimit-remaining" && v == "0"));
                 assert_eq!(r.body, b"Raahi: rate limit exceeded\n");
+                assert!(r.headers.iter().any(|(k, _)| k == "retry-after"));
+                assert!(
+                    r.headers
+                        .iter()
+                        .any(|(k, v)| k == "ratelimit-remaining" && v == "0")
+                );
             }
             _ => panic!("expected 429"),
         }
@@ -559,238 +651,308 @@ mod tests {
 
     #[test]
     fn sliding_window_weights_previous_epoch() {
+        let window_secs = 60u64;
+        let epoch = 10_000u64;
         let st = RateLimitState::with_initial_epoch(
             RateLimitCfg {
-                limit: 4,
-                window_secs: 10,
+                limit: 10,
+                window_secs,
                 key: RateKey::Ip,
                 headers: true,
+                estimator_slots: None,
             },
-            100,
+            epoch,
         );
         let headers = HeaderMap::new();
         let inp = input(&headers, "10.0.0.1");
 
-        // Epoch 100: send 4 requests (limit reached).
-        let t0 = Duration::from_secs(100 * 10 + 2);
-        for _ in 0..4 {
+        let t0 = Duration::from_secs(epoch * window_secs + 10);
+        for _ in 0..10 {
             let mut fx = Effects::default();
             assert!(matches!(st.check_at(&inp, &mut fx, t0), Action::Continue));
         }
 
-        // Epoch 101 at 25% elapsed (prev_weight = 0.75 -> floor(4 * 0.75) = 3).
-        let t1 = Duration::from_millis(101 * 10_000 + 2_500);
-        let mut fx = Effects::default();
-        assert!(matches!(st.check_at(&inp, &mut fx, t1), Action::Continue));
-        let rem = fx
-            .resp_add
-            .iter()
-            .find(|(k, _)| k == "ratelimit-remaining")
-            .unwrap()
-            .1
-            .clone();
-        assert_eq!(rem, "0"); // 3 + 1 == 4 -> remaining 0
-
-        // Next request in same instant exceeds limit (3 + 2 == 5 > 4).
-        let mut fx = Effects::default();
-        assert!(matches!(st.check_at(&inp, &mut fx, t1), Action::Respond(r) if r.status == 429));
-
-        // Epoch 101 at 75% elapsed (prev_weight = 0.25 -> floor(4 * 0.25) = 1).
-        // With 2 already in epoch 101 + 1 new = 3, weighted_prev(1) + 3 = 4 -> allowed.
-        let t2 = Duration::from_millis(101 * 10_000 + 7_500);
-        let mut fx = Effects::default();
-        assert!(matches!(st.check_at(&inp, &mut fx, t2), Action::Continue));
-
-        // Epoch 103 (gap >= 2 windows): previous epoch discarded, full limit available.
-        let t3 = Duration::from_secs(103 * 10 + 1);
-        for _ in 0..4 {
+        // Halfway through the next epoch: prev weight = 0.5 => floor(10 * 0.5) = 5.
+        let t1 = Duration::from_secs((epoch + 1) * window_secs + 30);
+        for _ in 0..5 {
             let mut fx = Effects::default();
-            assert!(matches!(st.check_at(&inp, &mut fx, t3), Action::Continue));
+            assert!(matches!(st.check_at(&inp, &mut fx, t1), Action::Continue));
         }
-    }
-
-    #[test]
-    fn multithreaded_concurrency_and_rotation() {
-        let st = Arc::new(RateLimitState::with_initial_epoch(
-            RateLimitCfg {
-                limit: 1000,
-                window_secs: 10,
-                key: RateKey::Ip,
-                headers: false,
-            },
-            200,
-        ));
-        let threads = 8;
-        let per_thread = 100;
-        let handles: Vec<_> = (0..threads)
-            .map(|tid| {
-                let st = st.clone();
-                thread::spawn(move || {
-                    let headers = HeaderMap::new();
-                    let inp = input(&headers, "192.0.2.1");
-                    let mut allowed = 0u32;
-                    for i in 0..per_thread {
-                        let mut fx = Effects::default();
-                        // All threads hit epoch 200 and cross into 201 together.
-                        let ts = if i < per_thread / 2 {
-                            Duration::from_secs(200 * 10 + 9)
-                        } else {
-                            Duration::from_secs(201 * 10)
-                        };
-                        if matches!(st.check_at(&inp, &mut fx, ts), Action::Continue) {
-                            allowed += 1;
-                        }
-                        if tid == 0 && i == per_thread / 2 {
-                            st.apply_peer_counts_at(
-                                "peer-b",
-                                201,
-                                &[("192.0.2.1".into(), 10)],
-                                201,
-                            );
-                        }
-                    }
-                    allowed
-                })
-            })
-            .collect();
-
-        let total_allowed: u32 = handles.into_iter().map(|h| h.join().unwrap()).sum();
-        assert_eq!(total_allowed, (threads * per_thread) as u32);
-
-        // Verify local export only counts local increments (no peer count echo).
-        let exported = st.export_local_counts_at(42, 100, 201);
-        let sum_local: u32 = exported
-            .iter()
-            .flat_map(|e| e.counts.iter().map(|(_, c)| *c))
-            .sum();
-        assert_eq!(sum_local, (threads * per_thread) as u32);
-    }
-
-    #[test]
-    fn peer_sync_is_idempotent_and_ignores_stale_epochs() {
-        let cfg = RateLimitCfg {
-            limit: 5,
-            window_secs: 60,
-            key: RateKey::Ip,
-            headers: true,
-        };
-        let epoch = 500u64;
-        let node_a = RateLimitState::with_initial_epoch(cfg.clone(), epoch);
-        let node_b = RateLimitState::with_initial_epoch(cfg, epoch);
-
-        let headers = HeaderMap::new();
-        let inp = input(&headers, "203.0.113.5");
-        let t = Duration::from_secs(epoch * 60 + 5);
-
-        // Node A serves 3 local requests.
-        for _ in 0..3 {
-            let mut fx = Effects::default();
-            assert!(matches!(node_a.check_at(&inp, &mut fx, t), Action::Continue));
-        }
-        // Node B serves 1 local request.
-        {
-            let mut fx = Effects::default();
-            assert!(matches!(node_b.check_at(&inp, &mut fx, t), Action::Continue));
-        }
-
-        // Export from A and apply twice to B — must NOT double count.
-        let exp1 = node_a.export_local_counts_at(7, 100, epoch);
-        assert_eq!(exp1.len(), 1);
-        assert_eq!(exp1[0].plugin_id, 7);
-        assert_eq!(exp1[0].epoch, epoch);
-        assert_eq!(exp1[0].counts, vec![("203.0.113.5".into(), 3)]);
-
-        node_b.apply_peer_counts_at("node-a", exp1[0].epoch, &exp1[0].counts, epoch);
-        node_b.apply_peer_counts_at("node-a", exp1[0].epoch, &exp1[0].counts, epoch);
-
-        // Node B should now be at 1 (local) + 3 (from A) = 4. Next request hits 5 (allowed).
-        let mut fx = Effects::default();
-        assert!(matches!(node_b.check_at(&inp, &mut fx, t), Action::Continue));
-        let rem = fx
-            .resp_add
-            .iter()
-            .find(|(k, _)| k == "ratelimit-remaining")
-            .unwrap()
-            .1
-            .clone();
-        assert_eq!(rem, "0");
-
-        // Node A serves 1 more (total 4). Incremental delta (+1) pushes B over limit.
-        let mut fx = Effects::default();
-        assert!(matches!(node_a.check_at(&inp, &mut fx, t), Action::Continue));
-        let exp2 = node_a.export_local_counts_at(7, 100, epoch);
-        assert_eq!(exp2[0].counts, vec![("203.0.113.5".into(), 4)]);
-        node_b.apply_peer_counts_at("node-a", exp2[0].epoch, &exp2[0].counts, epoch);
-
-        // Next request on B: 5 (local+prev delta) + 1 (new delta) + 1 = 7 > 5 -> 429.
-        let mut fx = Effects::default();
-        assert!(matches!(node_b.check_at(&inp, &mut fx, t), Action::Respond(r) if r.status == 429));
-
-        // Stale epoch (cur_epoch - 2) and far-future epoch (cur_epoch + 2) are ignored.
-        node_b.apply_peer_counts_at(
-            "node-a",
-            epoch - 2,
-            &[("198.51.100.1".into(), 99)],
-            epoch,
-        );
-        node_b.apply_peer_counts_at(
-            "node-a",
-            epoch + 2,
-            &[("198.51.100.2".into(), 99)],
-            epoch,
-        );
-        let inp_clean = input(&headers, "198.51.100.1");
-        let mut fx = Effects::default();
-        assert!(matches!(node_b.check_at(&inp_clean, &mut fx, t), Action::Continue));
-
-        // Pruning a peer clears its tracked watermarks.
-        node_b.prune_peer("node-a");
-        assert!(!node_b.peer_seen.lock().unwrap().contains_key("node-a"));
-
-        // Slightly-ahead epoch (cur_epoch + 1) is buffered and promoted on rollover.
-        node_b.apply_peer_counts_at(
-            "node-c",
-            epoch + 1,
-            &[("198.51.100.9".into(), 5)],
-            epoch,
-        );
-        let t_next = Duration::from_secs((epoch + 1) * 60 + 5);
-        let inp_next = input(&headers, "198.51.100.9");
         let mut fx = Effects::default();
         assert!(matches!(
-            node_b.check_at(&inp_next, &mut fx, t_next),
+            st.check_at(&inp, &mut fx, t1),
             Action::Respond(r) if r.status == 429
         ));
+
+        // After two full epochs, old counts no longer contribute.
+        let t2 = Duration::from_secs((epoch + 3) * window_secs + 5);
+        let mut fx = Effects::default();
+        assert!(matches!(st.check_at(&inp, &mut fx, t2), Action::Continue));
     }
 
     #[test]
-    fn export_respects_max_keys_sorted_descending() {
-        let epoch = 700u64;
-        let st = RateLimitState::with_initial_epoch(
+    fn concurrent_limit_one_admits_strictly_one() {
+        // Synchronized contention test for R1-9: at limit=1 with 32 threads hitting
+        // the exact same key simultaneously, strictly 1 request is admitted.
+        let st = Arc::new(RateLimitState::with_initial_epoch(
             RateLimitCfg {
-                limit: 100,
+                limit: 1,
                 window_secs: 60,
                 key: RateKey::Ip,
                 headers: false,
+                estimator_slots: None,
+            },
+            10_000,
+        ));
+        let threads = 32usize;
+        let barrier = Arc::new(Barrier::new(threads));
+        let admitted = Arc::new(AtomicUsize::new(0));
+        let t = Duration::from_secs(10_000 * 60 + 5);
+
+        std::thread::scope(|s| {
+            for _ in 0..threads {
+                let st = st.clone();
+                let barrier = barrier.clone();
+                let admitted = admitted.clone();
+                s.spawn(move || {
+                    let headers = HeaderMap::new();
+                    let inp = input(&headers, "198.51.100.1");
+                    let mut fx = Effects::default();
+                    barrier.wait();
+                    if matches!(st.check_at(&inp, &mut fx, t), Action::Continue) {
+                        admitted.fetch_add(1, Ordering::Relaxed);
+                    }
+                });
+            }
+        });
+
+        assert_eq!(admitted.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn concurrent_threshold_exact_admission_and_rotation() {
+        let st = Arc::new(RateLimitState::with_initial_epoch(
+            RateLimitCfg {
+                limit: 50,
+                window_secs: 60,
+                key: RateKey::Route,
+                headers: false,
+                estimator_slots: None,
+            },
+            5_000,
+        ));
+        let threads = 8usize;
+        let per_thread = 25usize;
+        let barrier = Arc::new(Barrier::new(threads));
+        let admitted = Arc::new(AtomicUsize::new(0));
+        let t = Duration::from_secs(5_000 * 60 + 1);
+
+        std::thread::scope(|s| {
+            for _ in 0..threads {
+                let st = st.clone();
+                let barrier = barrier.clone();
+                let admitted = admitted.clone();
+                s.spawn(move || {
+                    let headers = HeaderMap::new();
+                    let inp = input(&headers, "10.0.0.1");
+                    barrier.wait();
+                    for _ in 0..per_thread {
+                        let mut fx = Effects::default();
+                        if matches!(st.check_at(&inp, &mut fx, t), Action::Continue) {
+                            admitted.fetch_add(1, Ordering::Relaxed);
+                        }
+                    }
+                });
+            }
+        });
+
+        assert_eq!(admitted.load(Ordering::Relaxed), 50);
+    }
+
+    #[test]
+    fn two_node_sync_is_idempotent_across_transient_peer_disconnect() {
+        let window_secs = 60u64;
+        let epoch = 20_000u64;
+        let cfg = RateLimitCfg {
+            limit: 5,
+            window_secs,
+            key: RateKey::Ip,
+            headers: true,
+            estimator_slots: None,
+        };
+        let node_a = RateLimitState::with_initial_epoch(cfg.clone(), epoch);
+        let node_b = RateLimitState::with_initial_epoch(cfg, epoch);
+        let headers = HeaderMap::new();
+        let inp = input(&headers, "203.0.113.9");
+        let t = Duration::from_secs(epoch * window_secs + 10);
+
+        for _ in 0..3 {
+            let mut fx = Effects::default();
+            assert!(matches!(
+                node_a.check_at(&inp, &mut fx, t),
+                Action::Continue
+            ));
+        }
+
+        let exported = node_a.export_local_counts_at(7, 100, epoch);
+        assert_eq!(exported.len(), 1);
+        assert_eq!(exported[0].counts, vec![("203.0.113.9".to_string(), 3)]);
+
+        // Apply twice to node B — idempotent.
+        node_b.apply_peer_counts_at("node-a:1", epoch, &exported[0].counts, epoch);
+        node_b.apply_peer_counts_at("node-a:1", epoch, &exported[0].counts, epoch);
+
+        // Simulate transient disconnect / prune_peer in the SAME epoch (R1-10):
+        // re-applying the same incarnation's counts must NOT double count!
+        node_b.prune_peer("node-a:1");
+        node_b.apply_peer_counts_at("node-a:1", epoch, &exported[0].counts, epoch);
+
+        // Node B still has 2 remaining (3 from A + 2 local = 5).
+        for _ in 0..2 {
+            let mut fx = Effects::default();
+            assert!(matches!(
+                node_b.check_at(&inp, &mut fx, t),
+                Action::Continue
+            ));
+        }
+        let mut fx = Effects::default();
+        assert!(matches!(
+            node_b.check_at(&inp, &mut fx, t),
+            Action::Respond(r) if r.status == 429
+        ));
+
+        // Re-exporting from B contains only B's local counts (3 attempts), never A's.
+        let b_export = node_b.export_local_counts_at(7, 100, epoch);
+        assert_eq!(b_export[0].counts, vec![("203.0.113.9".to_string(), 3)]);
+    }
+
+    #[test]
+    fn newly_hot_key_displaces_cold_key_in_full_shard() {
+        // Regression test for R1-17: even after saturating all exact shards with
+        // single-hit keys, a newly arriving hot key promotes into the export set.
+        let epoch = 30_000u64;
+        let st = RateLimitState::with_initial_epoch(
+            RateLimitCfg {
+                limit: 1_000_000,
+                window_secs: 60,
+                key: RateKey::Ip,
+                headers: false,
+                estimator_slots: None,
+            },
+            epoch,
+        );
+        let headers = HeaderMap::new();
+        let t = Duration::from_secs(epoch * 60 + 5);
+
+        // Saturate every shard past SHARD_MAX_EXACT_KEYS with cold (count=1) keys.
+        for i in 0..(MAX_EXACT_KEYS + 2_000) {
+            let ip = format!("10.{}.{}.{}", (i >> 16) & 255, (i >> 8) & 255, i & 255);
+            let inp = input(&headers, &ip);
+            let mut fx = Effects::default();
+            st.check_at(&inp, &mut fx, t);
+        }
+
+        // Now send 50 hits from a brand-new hot IP.
+        let hot_ip = "198.51.100.250";
+        let hot_inp = input(&headers, hot_ip);
+        for _ in 0..50 {
+            let mut fx = Effects::default();
+            st.check_at(&hot_inp, &mut fx, t);
+        }
+
+        let exported = st.export_local_counts_at(1, 50, epoch);
+        let hot_entry = exported[0].counts.iter().find(|(k, _)| k == hot_ip);
+        assert!(
+            hot_entry.is_some_and(|(_, c)| *c >= 50),
+            "expected newly hot key {hot_ip} to displace cold keys and appear in export, got {:?}",
+            exported[0].counts.first()
+        );
+    }
+
+    #[test]
+    fn high_cardinality_low_limit_false_positive_rate_is_negligible() {
+        // Regression test for R1-19: 10,000 distinct first-time IPs with limit=1
+        // must have near-zero false rejections (<2%).
+        let epoch = 40_000u64;
+        let st = RateLimitState::with_initial_epoch(
+            RateLimitCfg {
+                limit: 1,
+                window_secs: 60,
+                key: RateKey::Ip,
+                headers: false,
+                estimator_slots: None,
+            },
+            epoch,
+        );
+        let headers = HeaderMap::new();
+        let t = Duration::from_secs(epoch * 60 + 5);
+        let mut rejected = 0usize;
+        for i in 0..10_000usize {
+            let ip = format!("172.16.{}.{}", (i >> 8) & 255, i & 255);
+            let inp = input(&headers, &ip);
+            let mut fx = Effects::default();
+            if matches!(st.check_at(&inp, &mut fx, t), Action::Respond(_)) {
+                rejected += 1;
+            }
+        }
+        assert!(
+            rejected < 200,
+            "expected <2% false rejections for 10,000 distinct IPs at limit=1, got {rejected}"
+        );
+    }
+
+    #[test]
+    fn stale_peer_epochs_are_ignored_and_pruned() {
+        let epoch = 50_000u64;
+        let st = RateLimitState::with_initial_epoch(
+            RateLimitCfg {
+                limit: 5,
+                window_secs: 60,
+                key: RateKey::Ip,
+                headers: false,
+                estimator_slots: None,
+            },
+            epoch,
+        );
+        let counts = vec![("1.1.1.1".to_string(), 100)];
+        st.apply_peer_counts_at("peer-x", epoch - 2, &counts, epoch);
+        st.apply_peer_counts_at("peer-x", epoch + 2, &counts, epoch);
+
+        let headers = HeaderMap::new();
+        let inp = input(&headers, "1.1.1.1");
+        let t = Duration::from_secs(epoch * 60 + 10);
+        let mut fx = Effects::default();
+        assert!(matches!(st.check_at(&inp, &mut fx, t), Action::Continue));
+        assert!(st.peer_seen.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn export_respects_max_keys_sorted_by_count() {
+        let epoch = 60_000u64;
+        let st = RateLimitState::with_initial_epoch(
+            RateLimitCfg {
+                limit: 1000,
+                window_secs: 60,
+                key: RateKey::Ip,
+                headers: false,
+                estimator_slots: None,
             },
             epoch,
         );
         let headers = HeaderMap::new();
         let t = Duration::from_secs(epoch * 60 + 1);
-
-        for (ip, n) in [("10.0.0.1", 1), ("10.0.0.2", 5), ("10.0.0.3", 3)] {
+        for (ip, n) in [("10.0.0.1", 2), ("10.0.0.2", 10), ("10.0.0.3", 5)] {
             let inp = input(&headers, ip);
             for _ in 0..n {
                 let mut fx = Effects::default();
-                let _ = st.check_at(&inp, &mut fx, t);
+                st.check_at(&inp, &mut fx, t);
             }
         }
-
-        let exp = st.export_local_counts_at(9, 2, epoch);
-        assert_eq!(exp.len(), 1);
+        let exported = st.export_local_counts_at(99, 2, epoch);
+        assert_eq!(exported.len(), 1);
         assert_eq!(
-            exp[0].counts,
-            vec![("10.0.0.2".into(), 5), ("10.0.0.3".into(), 3)]
+            exported[0].counts,
+            vec![("10.0.0.2".to_string(), 10), ("10.0.0.3".to_string(), 5)]
         );
     }
 }

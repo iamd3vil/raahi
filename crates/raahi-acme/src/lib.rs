@@ -176,6 +176,9 @@ async fn renew_due_certificates(
     now: DateTime<Utc>,
 ) -> Result<(), AcmeError> {
     for certificate in store.list_certificates().await? {
+        if !handle.is_leader() {
+            return Ok(());
+        }
         if !needs_renewal(&certificate, now) {
             continue;
         }
@@ -196,6 +199,13 @@ async fn renew_due_certificates(
 
         match issue_certificate(store, challenges, &certificate).await {
             Ok((cert_pem, key_pem, expires_at)) => {
+                if !handle.is_leader() {
+                    warn!(
+                        certificate_id = certificate.id,
+                        "ACME leadership lost during issuance; skipping store update"
+                    );
+                    return Ok(());
+                }
                 status.state = AcmeState::Issued;
                 status.issued_at = Some(Utc::now());
                 status.expires_at = Some(expires_at);
@@ -301,7 +311,13 @@ async fn issue_certificate(
                     let challenge_certificate =
                         tls_alpn_certificate(&domain, key_authorization.digest().as_ref())?;
                     challenges.insert(&domain, challenge_certificate);
-                    alpn_domains.push(domain);
+                    alpn_domains.push(domain.clone());
+                    if !challenges.wait_propagated(&domain).await {
+                        warn!(
+                            domain = %domain,
+                            "ACME TLS-ALPN-01 challenge propagation barrier timed out before all peers acknowledged"
+                        );
+                    }
                 }
             }
             challenge.set_ready().await?;

@@ -7,7 +7,6 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use async_trait::async_trait;
-use chitchat::transport::UdpTransport;
 use chitchat::{
     Chitchat, ChitchatConfig, ChitchatHandle, ChitchatId, FailureDetectorConfig, ProtocolVersion,
     Version, spawn_chitchat,
@@ -15,24 +14,43 @@ use chitchat::{
 use pingora::server::ShutdownWatch;
 use pingora::services::background::BackgroundService;
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use tokio::sync::{Mutex, Notify, RwLock, watch};
 use tracing::{debug, info, warn};
 
 use crate::bridge::ClusterBridges;
 use crate::codec::{MAX_KV_PAYLOAD_BYTES, decode_alpn, decode_counts, encode_alpn, encode_counts};
-use crate::config::{ClusterConfig, ClusterRole};
+use crate::config::{ClusterConfig, ClusterRole, validate_peer_url};
+use crate::transport::EncryptedUdpTransport;
 
 const KEY_META_ROLE: &str = "meta:role";
 const KEY_META_ADMIN_URL: &str = "meta:admin_url";
+const KEY_META_INCARNATION: &str = "meta:incarnation";
 const KEY_META_CONFIG_VER: &str = "meta:config_ver";
 const KEY_META_CERT_VER: &str = "meta:cert_ver";
 const KEY_CACHE_PURGE_GEN: &str = "cache:purge_gen";
+const KEY_SESSION_REVOCATIONS: &str = "sess:rev";
 const PREFIX_RATE_LIMIT: &str = "rl:";
 const PREFIX_LOGIN_FAILURE: &str = "lf:";
 const PREFIX_ALPN: &str = "alpn:";
+const PREFIX_ALPN_ACK: &str = "alpn_ack:";
 
 /// Maximum number of hot rate-limit keys exported per plugin epoch.
 const MAX_EXPORT_KEYS_PER_PLUGIN: usize = 256;
+
+/// Cap retained purge-generation history across departed peer incarnations.
+const MAX_RETAINED_PURGE_HISTORY: usize = 256;
+
+/// Maximum serialized revocation list bytes in a single gossip KV entry.
+const MAX_REVOCATION_PAYLOAD_BYTES: usize = 4096;
+
+/// Primary revision signal observed via gossip.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct PrimaryVersionSignal {
+    pub incarnation: String,
+    pub config_version: u64,
+    pub cert_version: u64,
+}
 
 /// Snapshot of a cluster peer's membership and advertised metadata.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -53,11 +71,13 @@ struct ClusterHandleInner {
     enabled: bool,
     admin_url: Option<String>,
     gossip_addr: Option<SocketAddr>,
+    incarnation: RwLock<String>,
     config_version: AtomicU64,
     cert_version: AtomicU64,
     purge_gen: AtomicU64,
     local_meta_notify: Notify,
-    primary_versions_tx: watch::Sender<(u64, u64)>,
+    alpn_ack_notify: Notify,
+    primary_versions_tx: watch::Sender<PrimaryVersionSignal>,
     chitchat: RwLock<Option<Arc<Mutex<Chitchat>>>>,
     started: AtomicBool,
 }
@@ -71,7 +91,7 @@ pub struct ClusterHandle {
 impl ClusterHandle {
     fn new(config: &ClusterConfig) -> Self {
         let enabled = config.gossip_addr.is_some();
-        let (primary_versions_tx, _) = watch::channel((0u64, 0u64));
+        let (primary_versions_tx, _) = watch::channel(PrimaryVersionSignal::default());
         Self {
             inner: Arc::new(ClusterHandleInner {
                 node_id: config.node_id.clone(),
@@ -79,10 +99,12 @@ impl ClusterHandle {
                 enabled,
                 admin_url: config.peer_admin_url.clone().filter(|s| !s.is_empty()),
                 gossip_addr: config.effective_advertise_addr(),
+                incarnation: RwLock::new(String::new()),
                 config_version: AtomicU64::new(0),
                 cert_version: AtomicU64::new(0),
                 purge_gen: AtomicU64::new(0),
                 local_meta_notify: Notify::new(),
+                alpn_ack_notify: Notify::new(),
                 primary_versions_tx,
                 chitchat: RwLock::new(None),
                 started: AtomicBool::new(false),
@@ -92,7 +114,7 @@ impl ClusterHandle {
 
     /// Creates a no-op handle for standalone mode so callers do not need `Option<ClusterHandle>`.
     pub fn standalone(node_id: impl Into<String>) -> Self {
-        let (primary_versions_tx, _) = watch::channel((0u64, 0u64));
+        let (primary_versions_tx, _) = watch::channel(PrimaryVersionSignal::default());
         Self {
             inner: Arc::new(ClusterHandleInner {
                 node_id: node_id.into(),
@@ -100,10 +122,12 @@ impl ClusterHandle {
                 enabled: false,
                 admin_url: None,
                 gossip_addr: None,
+                incarnation: RwLock::new(String::new()),
                 config_version: AtomicU64::new(0),
                 cert_version: AtomicU64::new(0),
                 purge_gen: AtomicU64::new(0),
                 local_meta_notify: Notify::new(),
+                alpn_ack_notify: Notify::new(),
                 primary_versions_tx,
                 chitchat: RwLock::new(None),
                 started: AtomicBool::new(false),
@@ -119,12 +143,32 @@ impl ClusterHandle {
         self.inner.role
     }
 
+    /// Whether gossip was configured on this node.
     pub fn is_enabled(&self) -> bool {
         self.inner.enabled
     }
 
+    /// Whether gossip is actively running (or not configured, so healthy by default).
+    pub fn is_healthy(&self) -> bool {
+        !self.inner.enabled || self.inner.started.load(Ordering::Acquire)
+    }
+
     pub fn is_started(&self) -> bool {
         self.inner.started.load(Ordering::Acquire)
+    }
+
+    pub fn set_incarnation(&self, incarnation: impl Into<String>) {
+        if let Ok(mut guard) = self.inner.incarnation.try_write() {
+            *guard = incarnation.into();
+            self.inner.local_meta_notify.notify_one();
+        } else {
+            let inner = self.inner.clone();
+            let val = incarnation.into();
+            tokio::spawn(async move {
+                *inner.incarnation.write().await = val;
+                inner.local_meta_notify.notify_one();
+            });
+        }
     }
 
     pub fn set_config_version(&self, ver: u64) {
@@ -142,12 +186,68 @@ impl ClusterHandle {
         self.inner.local_meta_notify.notify_one();
     }
 
-    /// Subscribes to `(config_ver, cert_ver)` updates advertised by primary peers via gossip.
-    pub fn subscribe_primary_versions(&self) -> watch::Receiver<(u64, u64)> {
+    /// Subscribes to primary `(incarnation, config_ver, cert_ver)` updates via gossip.
+    pub fn subscribe_primary_versions(&self) -> watch::Receiver<PrimaryVersionSignal> {
         self.inner.primary_versions_tx.subscribe()
     }
 
-    /// Returns all known cluster members including this node.
+    /// Wait up to `timeout` until all currently live peers acknowledge installing
+    /// the local TLS-ALPN-01 challenge for `domain` (by publishing `alpn_ack:<domain>`
+    /// matching our local `alpn:<domain>` digest).
+    ///
+    /// Returns `true` immediately when gossip is disabled or there are no live peers.
+    pub async fn wait_alpn_propagated(&self, domain: &str, timeout: Duration) -> bool {
+        if !self.inner.enabled {
+            return true;
+        }
+        let domain_lc = domain.to_ascii_lowercase();
+        let alpn_key = format!("{PREFIX_ALPN}{domain_lc}");
+        let ack_key = format!("{PREFIX_ALPN_ACK}{domain_lc}");
+        let deadline = tokio::time::Instant::now() + timeout;
+
+        // Wake the sync loop immediately so our newly inserted challenge is published ASAP.
+        self.inner.local_meta_notify.notify_one();
+
+        loop {
+            let maybe_cc = self.inner.chitchat.read().await.clone();
+            if let Some(cc_arc) = maybe_cc {
+                let cc = cc_arc.lock().await;
+                let self_id = cc.self_chitchat_id().clone();
+                let expected_hash = cc
+                    .node_state(&self_id)
+                    .and_then(|ns| ns.get(&alpn_key))
+                    .map(alpn_digest);
+
+                if let Some(expected_hash) = expected_hash {
+                    let newest_live = select_newest_live_peers(&cc, &self_id);
+                    if newest_live.is_empty() {
+                        return true;
+                    }
+                    let all_acked = newest_live.values().all(|cid| {
+                        cc.node_state(cid)
+                            .and_then(|ns| ns.get(&ack_key))
+                            .is_some_and(|ack| ack == expected_hash)
+                    });
+                    if all_acked {
+                        return true;
+                    }
+                }
+            }
+
+            let now = tokio::time::Instant::now();
+            if now >= deadline {
+                return false;
+            }
+            let remaining = (deadline - now).min(Duration::from_millis(50));
+            tokio::select! {
+                _ = tokio::time::sleep(remaining) => {}
+                _ = self.inner.alpn_ack_notify.notified() => {}
+            }
+        }
+    }
+
+    /// Returns all known cluster members including this node (deduplicated to the
+    /// newest incarnation per logical `node_id`).
     pub async fn peers(&self) -> Vec<PeerInfo> {
         let maybe_cc = self.inner.chitchat.read().await.clone();
         let Some(cc_arc) = maybe_cc else {
@@ -161,7 +261,7 @@ impl ClusterHandle {
                     .unwrap_or_default(),
                 admin_url: self.inner.admin_url.clone(),
                 is_self: true,
-                live: true,
+                live: self.is_healthy(),
                 config_version: self.inner.config_version.load(Ordering::Acquire),
                 cert_version: self.inner.cert_version.load(Ordering::Acquire),
             }];
@@ -171,18 +271,35 @@ impl ClusterHandle {
         let self_id = cc.self_chitchat_id().clone();
         let live_set: HashSet<&ChitchatId> = cc.live_nodes().collect();
 
-        let mut peers = Vec::new();
+        // Keep only the highest generation_id per logical node_id so overlapping
+        // restart incarnations do not duplicate peers or endpoints.
+        let mut by_node: HashMap<String, (&ChitchatId, &chitchat::NodeState, bool)> =
+            HashMap::new();
         for (cid, ns) in cc.node_states() {
             let is_self = cid == &self_id;
             let live = is_self || live_set.contains(cid);
+            let node_id = cid.node_id.to_string();
+            match by_node.get(&node_id) {
+                Some((existing_cid, _, existing_live))
+                    if (*existing_live && !live)
+                        || (*existing_live == live
+                            && existing_cid.generation_id > cid.generation_id) => {}
+                _ => {
+                    by_node.insert(node_id, (cid, ns, live));
+                }
+            }
+        }
+
+        let mut peers = Vec::with_capacity(by_node.len().max(1));
+        for (node_id, (cid, ns, live)) in by_node {
+            let is_self = cid == &self_id;
             let role = ns
                 .get(KEY_META_ROLE)
                 .and_then(|s| s.parse().ok())
                 .unwrap_or(ClusterRole::Standalone);
             let admin_url = ns
                 .get(KEY_META_ADMIN_URL)
-                .filter(|s| !s.is_empty())
-                .map(ToOwned::to_owned);
+                .and_then(|s| validate_peer_url(s).ok());
             let config_version = ns
                 .get(KEY_META_CONFIG_VER)
                 .and_then(|s| s.parse().ok())
@@ -192,7 +309,7 @@ impl ClusterHandle {
                 .and_then(|s| s.parse().ok())
                 .unwrap_or(0);
             peers.push(PeerInfo {
-                node_id: cid.node_id.to_string(),
+                node_id,
                 role,
                 gossip_addr: cid.gossip_advertise_addr.to_string(),
                 admin_url,
@@ -203,7 +320,6 @@ impl ClusterHandle {
             });
         }
 
-        // Ensure self is always listed even before the first liveness pass.
         if !peers.iter().any(|p| p.is_self) {
             peers.push(PeerInfo {
                 node_id: self.inner.node_id.clone(),
@@ -221,18 +337,24 @@ impl ClusterHandle {
         peers
     }
 
-    /// Returns admin URLs of all live *other* peers that advertise a non-empty URL.
+    /// Returns deduplicated, validated admin URLs of all live *other* peers.
     pub async fn peer_admin_urls(&self) -> Vec<String> {
-        self.peers()
-            .await
-            .into_iter()
-            .filter(|p| !p.is_self && p.live)
-            .filter_map(|p| p.admin_url.filter(|u| !u.is_empty()))
-            .collect()
+        let mut seen = HashSet::new();
+        let mut out = Vec::new();
+        for p in self.peers().await {
+            if !p.is_self
+                && p.live
+                && let Some(url) = p.admin_url
+                && seen.insert(url.clone())
+            {
+                out.push(url);
+            }
+        }
+        out
     }
 }
 
-/// Background service running Chitchat gossip and syncing local/peer bridge state.
+/// Background service running authenticated/encrypted Chitchat gossip and syncing bridges.
 pub struct ClusterService {
     config: ClusterConfig,
     bridges: ClusterBridges,
@@ -250,7 +372,7 @@ impl ClusterService {
         (svc, handle)
     }
 
-    /// Starts Chitchat (when `gossip_addr` is configured) and runs the sync loop until shutdown.
+    /// Starts encrypted Chitchat (when `gossip_addr` is configured) and runs the sync loop.
     pub async fn run(&self, mut shutdown: watch::Receiver<bool>) -> anyhow::Result<()> {
         let Some(listen_addr) = self.config.gossip_addr else {
             info!(node_id = %self.config.node_id, "cluster gossip disabled (no gossip_addr)");
@@ -263,16 +385,24 @@ impl ClusterService {
             return Ok(());
         };
 
+        let aead_key = self.config.gossip_aead_key().ok_or_else(|| {
+            anyhow::anyhow!(
+                "cluster gossip requires a non-empty cluster secret for authenticated transport"
+            )
+        })?;
+
         let advertise_addr = self.config.effective_advertise_addr().unwrap_or(listen_addr);
         let generation_id = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default()
-            .as_millis() as u64;
+            .as_nanos() as u64;
         let chitchat_id = ChitchatId::new(self.config.node_id.clone(), generation_id, advertise_addr);
         let chitchat_cluster_id = self.config.chitchat_cluster_id();
 
+        let inc = self.handle.inner.incarnation.read().await.clone();
         let mut initial_kv = vec![
             (KEY_META_ROLE.to_string(), self.config.role.to_string()),
+            (KEY_META_INCARNATION.to_string(), inc),
             (
                 KEY_META_CONFIG_VER.to_string(),
                 self.handle
@@ -298,25 +428,33 @@ impl ClusterService {
                     .to_string(),
             ),
         ];
-        if let Some(admin_url) = self.config.peer_admin_url.as_deref().filter(|s| !s.is_empty()) {
-            initial_kv.push((KEY_META_ADMIN_URL.to_string(), admin_url.to_string()));
+        if let Some(admin_url) = self
+            .config
+            .peer_admin_url
+            .as_deref()
+            .and_then(|s| validate_peer_url(s).ok())
+        {
+            initial_kv.push((KEY_META_ADMIN_URL.to_string(), admin_url));
         }
 
         let cc_config = ChitchatConfig {
             chitchat_id,
-            cluster_id: chitchat_cluster_id,
+            cluster_id: chitchat_cluster_id.clone(),
             extra_cluster_ids: HashSet::new(),
             gossip_interval: self.config.gossip_interval,
             listen_addr,
             seed_nodes: self.config.seeds.clone(),
             failure_detector_config: FailureDetectorConfig::default(),
-            marked_for_deletion_grace_period: Duration::from_secs(60 * 15),
+            // Keep tombstone retention compact (60s = 300 rounds at 200ms) so short
+            // rate-limit windows do not accumulate large tombstone backlogs.
+            marked_for_deletion_grace_period: Duration::from_secs(60),
             catchup_callback: None,
             extra_liveness_predicate: None,
             protocol_version: ProtocolVersion::V0,
         };
 
-        let cc_handle: ChitchatHandle = spawn_chitchat(cc_config, initial_kv, &UdpTransport).await?;
+        let transport = EncryptedUdpTransport::new(aead_key, chitchat_cluster_id);
+        let cc_handle: ChitchatHandle = spawn_chitchat(cc_config, initial_kv, &transport).await?;
         let cc_arc = cc_handle.chitchat();
         *self.handle.inner.chitchat.write().await = Some(cc_arc.clone());
         self.handle.inner.started.store(true, Ordering::Release);
@@ -327,10 +465,10 @@ impl ClusterService {
             listen_addr = %listen_addr,
             advertise_addr = %advertise_addr,
             seeds = ?self.config.seeds,
-            "cluster gossip started"
+            "encrypted cluster gossip started"
         );
 
-        let mut sync_state = SyncState::new(&self.handle);
+        let mut sync_state = SyncState::new(&self.handle).await;
         let mut tick = tokio::time::interval(self.config.gossip_interval);
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
@@ -340,7 +478,7 @@ impl ClusterService {
                     sync_once(&cc_arc, &self.handle, &self.bridges, &mut sync_state).await;
                 }
                 _ = self.handle.inner.local_meta_notify.notified() => {
-                    publish_local_meta(&cc_arc, &self.handle, &mut sync_state).await;
+                    sync_once(&cc_arc, &self.handle, &self.bridges, &mut sync_state).await;
                 }
                 changed = shutdown.changed() => {
                     if changed.is_err() || *shutdown.borrow() {
@@ -363,36 +501,48 @@ impl ClusterService {
 impl BackgroundService for ClusterService {
     async fn start(&self, shutdown: ShutdownWatch) {
         if let Err(err) = self.run(shutdown).await {
+            self.handle.inner.started.store(false, Ordering::Release);
             warn!(error = %err, "cluster service exited with error");
         }
     }
 }
 
 struct SyncState {
+    last_incarnation: String,
     last_config_ver: u64,
     last_cert_ver: u64,
     last_purge_gen: u64,
     last_alpn_version: Option<u64>,
+    last_revocations_payload: String,
     published_rl: HashMap<String, String>,
     published_lf: HashMap<String, String>,
     published_alpn: HashMap<String, String>,
+    published_alpn_acks: HashMap<String, String>,
+    /// Active highest generation_id seen per logical `node_id`.
     peer_generations: HashMap<String, u64>,
+    /// Last successfully applied Chitchat KV version per `(incarnation_key, kv_key)`.
     peer_kv_versions: HashMap<(String, String), Version>,
+    /// Retained purge generation history keyed by incarnation `"{node_id}:{gen}"`.
+    /// Persists across temporary disconnects so purges missed during partitions
+    /// are conservatively applied on rediscovery.
     peer_purge_gens: HashMap<String, u64>,
-    peer_alpn_versions: HashMap<String, BTreeMap<String, Version>>,
+    peer_alpn_versions: HashMap<String, BTreeMap<String, (Version, String)>>,
     live_peer_ids: HashSet<String>,
 }
 
 impl SyncState {
-    fn new(handle: &ClusterHandle) -> Self {
+    async fn new(handle: &ClusterHandle) -> Self {
         Self {
+            last_incarnation: handle.inner.incarnation.read().await.clone(),
             last_config_ver: handle.inner.config_version.load(Ordering::Acquire),
             last_cert_ver: handle.inner.cert_version.load(Ordering::Acquire),
             last_purge_gen: handle.inner.purge_gen.load(Ordering::Acquire),
             last_alpn_version: None,
+            last_revocations_payload: String::new(),
             published_rl: HashMap::new(),
             published_lf: HashMap::new(),
             published_alpn: HashMap::new(),
+            published_alpn_acks: HashMap::new(),
             peer_generations: HashMap::new(),
             peer_kv_versions: HashMap::new(),
             peer_purge_gens: HashMap::new(),
@@ -401,66 +551,102 @@ impl SyncState {
         }
     }
 
-    fn forget_peer(&mut self, peer_id: &str) {
-        self.peer_generations.remove(peer_id);
-        self.peer_kv_versions.retain(|(p, _), _| p != peer_id);
-        self.peer_purge_gens.remove(peer_id);
-        self.peer_alpn_versions.remove(peer_id);
-        self.live_peer_ids.remove(peer_id);
+    fn forget_departed_peer(&mut self, node_id: &str) {
+        if let Some(generation) = self.peer_generations.remove(node_id) {
+            let inc_key = format!("{node_id}:{generation}");
+            self.peer_kv_versions.retain(|(p, _), _| p != &inc_key);
+        }
+        // Intentionally retain `peer_purge_gens` across temporary disconnects (bounded).
+        if self.peer_purge_gens.len() > MAX_RETAINED_PURGE_HISTORY {
+            self.peer_purge_gens.clear();
+        }
+        self.peer_alpn_versions.remove(node_id);
+        self.live_peer_ids.remove(node_id);
     }
 }
 
-async fn publish_local_meta(
-    cc_arc: &Arc<Mutex<Chitchat>>,
-    handle: &ClusterHandle,
-    state: &mut SyncState,
-) {
-    let cfg_ver = handle.inner.config_version.load(Ordering::Acquire);
-    let cert_ver = handle.inner.cert_version.load(Ordering::Acquire);
-    let purge_gen = handle.inner.purge_gen.load(Ordering::Acquire);
+/// Select only the highest `generation_id` per logical `node_id` among live peers
+/// so overlapping restart incarnations never oscillate or reapply stale state.
+fn select_newest_live_peers(cc: &Chitchat, self_id: &ChitchatId) -> HashMap<String, ChitchatId> {
+    let mut best: HashMap<String, ChitchatId> = HashMap::new();
+    for cid in cc.live_nodes() {
+        if cid == self_id || cid.node_id == self_id.node_id {
+            continue;
+        }
+        let node_id = cid.node_id.to_string();
+        match best.get(&node_id) {
+            Some(existing) if existing.generation_id >= cid.generation_id => {}
+            _ => {
+                best.insert(node_id, cid.clone());
+            }
+        }
+    }
+    best
+}
 
-    if cfg_ver == state.last_config_ver
-        && cert_ver == state.last_cert_ver
-        && purge_gen == state.last_purge_gen
-    {
-        return;
-    }
+fn alpn_digest(value: &str) -> String {
+    let digest = Sha256::digest(value.as_bytes());
+    hex::encode(&digest[..8])
+}
 
-    let mut cc = cc_arc.lock().await;
-    let self_ns = cc.self_node_state();
-    if cfg_ver != state.last_config_ver {
-        self_ns.set(KEY_META_CONFIG_VER, cfg_ver.to_string());
-        state.last_config_ver = cfg_ver;
+fn encode_revocations(revs: &[(String, u64)], max_bytes: usize) -> String {
+    if revs.is_empty() {
+        return "[]".to_string();
     }
-    if cert_ver != state.last_cert_ver {
-        self_ns.set(KEY_META_CERT_VER, cert_ver.to_string());
-        state.last_cert_ver = cert_ver;
+    let mut sorted: Vec<(&str, u64)> = revs.iter().map(|(s, e)| (s.as_str(), *e)).collect();
+    sorted.sort_unstable_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(b.0)));
+
+    let mut out = String::with_capacity(max_bytes.min(256));
+    out.push('[');
+    let mut first = true;
+    for (sid, exp) in sorted {
+        let Ok(entry) = serde_json::to_string(&(sid, exp)) else {
+            continue;
+        };
+        let extra = entry.len() + usize::from(!first);
+        if out.len() + extra + 1 > max_bytes {
+            continue;
+        }
+        if !first {
+            out.push(',');
+        }
+        out.push_str(&entry);
+        first = false;
     }
-    if purge_gen != state.last_purge_gen {
-        self_ns.set(KEY_CACHE_PURGE_GEN, purge_gen.to_string());
-        state.last_purge_gen = purge_gen;
-    }
+    out.push(']');
+    out
 }
 
 enum PeerAction {
-    PrunePeer(String),
+    PrunePeer {
+        node_id: String,
+        incarnation_key: String,
+    },
     ApplyRateLimit {
-        peer_id: String,
+        incarnation_key: String,
+        kv_key: String,
+        kv_version: Version,
         plugin_id: i64,
         epoch: u64,
         payload: String,
     },
     ApplyLoginFailures {
-        peer_id: String,
+        incarnation_key: String,
+        kv_key: Option<(String, Version)>,
         epoch: u64,
         payload: String,
     },
+    ApplyRevocations {
+        incarnation_key: String,
+        kv_version: Version,
+        payload: String,
+    },
     PurgeCache {
-        peer_id: String,
+        incarnation_key: String,
         purge_gen: u64,
     },
     ReplaceAlpn {
-        peer_id: String,
+        node_id: String,
         entries: HashMap<String, String>,
     },
 }
@@ -472,6 +658,7 @@ async fn sync_once(
     state: &mut SyncState,
 ) {
     // 1. Export local state from bridges without holding the Chitchat lock.
+    let inc = handle.inner.incarnation.read().await.clone();
     let cfg_ver = handle.inner.config_version.load(Ordering::Acquire);
     let cert_ver = handle.inner.cert_version.load(Ordering::Acquire);
     let purge_gen = handle.inner.purge_gen.load(Ordering::Acquire);
@@ -494,6 +681,9 @@ async fn sync_once(
         new_lf.insert(key, encode_counts(&lf_counts, MAX_KV_PAYLOAD_BYTES));
     }
 
+    let local_revs = bridges.session_revocations.export_local();
+    let rev_payload = encode_revocations(&local_revs, MAX_REVOCATION_PAYLOAD_BYTES);
+
     let alpn_ver = bridges.alpn.local_version();
     let new_alpn = if state.last_alpn_version != Some(alpn_ver) {
         let mut map = HashMap::new();
@@ -514,7 +704,9 @@ async fn sync_once(
 
     // 2. Apply local updates and collect peer diffs while holding the Chitchat lock briefly.
     let mut actions = Vec::new();
-    let mut best_primary_ver: Option<(u64, u64)> = None;
+    let mut primary_signal: Option<PrimaryVersionSignal> = None;
+    let mut desired_alpn_acks: HashMap<String, String> = HashMap::new();
+    let mut saw_alpn_ack_update = false;
 
     {
         let mut cc = cc_arc.lock().await;
@@ -522,6 +714,10 @@ async fn sync_once(
         // Publish local metadata & bridge exports.
         {
             let self_ns = cc.self_node_state();
+            if inc != state.last_incarnation {
+                self_ns.set(KEY_META_INCARNATION, &inc);
+                state.last_incarnation = inc;
+            }
             if cfg_ver != state.last_config_ver {
                 self_ns.set(KEY_META_CONFIG_VER, cfg_ver.to_string());
                 state.last_config_ver = cfg_ver;
@@ -534,6 +730,16 @@ async fn sync_once(
                 self_ns.set(KEY_CACHE_PURGE_GEN, purge_gen.to_string());
                 state.last_purge_gen = purge_gen;
             }
+            if rev_payload != state.last_revocations_payload {
+                if rev_payload == "[]" {
+                    if !state.last_revocations_payload.is_empty() {
+                        self_ns.delete(KEY_SESSION_REVOCATIONS);
+                    }
+                } else {
+                    self_ns.set(KEY_SESSION_REVOCATIONS, &rev_payload);
+                }
+                state.last_revocations_payload = rev_payload;
+            }
 
             sync_kv_map(self_ns, &mut state.published_rl, new_rl);
             sync_kv_map(self_ns, &mut state.published_lf, new_lf);
@@ -543,36 +749,41 @@ async fn sync_once(
             }
         }
 
-        // Inspect live peer states.
+        // Select ONLY the newest incarnation per logical live peer node.
         let self_id = cc.self_chitchat_id().clone();
-        let live_peer_cids: Vec<ChitchatId> = cc
-            .live_nodes()
-            .filter(|cid| *cid != &self_id)
-            .cloned()
-            .collect();
+        let newest_live = select_newest_live_peers(&cc, &self_id);
+        let current_live_ids: HashSet<String> = newest_live.keys().cloned().collect();
 
-        let mut current_live_ids = HashSet::with_capacity(live_peer_cids.len());
-        for cid in &live_peer_cids {
-            let peer_id = cid.node_id.to_string();
-            current_live_ids.insert(peer_id.clone());
+        for (node_id, cid) in &newest_live {
+            let incarnation_key = format!("{node_id}:{}", cid.generation_id);
 
-            // Detect peer restart via generation_id change.
-            if let Some(&prev_gen) = state.peer_generations.get(&peer_id)
+            // Detect peer restart via strictly newer generation_id.
+            if let Some(&prev_gen) = state.peer_generations.get(node_id)
                 && prev_gen != cid.generation_id
             {
-                state.forget_peer(&peer_id);
-                actions.push(PeerAction::PrunePeer(peer_id.clone()));
+                let old_inc_key = format!("{node_id}:{prev_gen}");
+                state.peer_kv_versions.retain(|(p, _), _| p != &old_inc_key);
+                state.peer_alpn_versions.remove(node_id);
+                actions.push(PeerAction::PrunePeer {
+                    node_id: node_id.clone(),
+                    incarnation_key: old_inc_key,
+                });
             }
             state
                 .peer_generations
-                .insert(peer_id.clone(), cid.generation_id);
+                .insert(node_id.clone(), cid.generation_id);
 
             let Some(ns) = cc.node_state(cid) else {
                 continue;
             };
 
-            // Track primary advertised (config_ver, cert_ver).
+            // Track primary advertised (incarnation, config_ver, cert_ver).
             if ns.get(KEY_META_ROLE) == Some(ClusterRole::Primary.as_str()) {
+                let p_inc = ns
+                    .get(KEY_META_INCARNATION)
+                    .filter(|s| !s.is_empty())
+                    .map(ToOwned::to_owned)
+                    .unwrap_or_else(|| cid.generation_id.to_string());
                 let p_cfg = ns
                     .get(KEY_META_CONFIG_VER)
                     .and_then(|s| s.parse::<u64>().ok())
@@ -581,28 +792,39 @@ async fn sync_once(
                     .get(KEY_META_CERT_VER)
                     .and_then(|s| s.parse::<u64>().ok())
                     .unwrap_or(0);
-                best_primary_ver = Some(match best_primary_ver {
-                    Some((cur_cfg, cur_cert)) => (cur_cfg.max(p_cfg), cur_cert.max(p_cert)),
-                    None => (p_cfg, p_cert),
+                primary_signal = Some(PrimaryVersionSignal {
+                    incarnation: p_inc,
+                    config_version: p_cfg,
+                    cert_version: p_cert,
                 });
             }
 
-            // Cache purge generation.
+            // Cache purge generation (retained across partitions; conservatively
+            // purge when seeing an unobserved incarnation with purge_gen > 0).
             if let Some(peer_purge) = ns
                 .get(KEY_CACHE_PURGE_GEN)
                 .and_then(|s| s.parse::<u64>().ok())
             {
-                match state.peer_purge_gens.get(&peer_id).copied() {
+                match state.peer_purge_gens.get(&incarnation_key).copied() {
                     Some(prev_gen) if peer_purge > prev_gen => {
-                        state.peer_purge_gens.insert(peer_id.clone(), peer_purge);
+                        state
+                            .peer_purge_gens
+                            .insert(incarnation_key.clone(), peer_purge);
                         actions.push(PeerAction::PurgeCache {
-                            peer_id: peer_id.clone(),
+                            incarnation_key: incarnation_key.clone(),
                             purge_gen: peer_purge,
                         });
                     }
                     None => {
-                        // Record initial generation as baseline on first discovery.
-                        state.peer_purge_gens.insert(peer_id.clone(), peer_purge);
+                        state
+                            .peer_purge_gens
+                            .insert(incarnation_key.clone(), peer_purge);
+                        if peer_purge > 0 {
+                            actions.push(PeerAction::PurgeCache {
+                                incarnation_key: incarnation_key.clone(),
+                                purge_gen: peer_purge,
+                            });
+                        }
                     }
                     Some(_) => {}
                 }
@@ -618,13 +840,15 @@ async fn sync_once(
                     continue;
                 };
                 active_keys.insert(k.to_string());
-                let cache_key = (peer_id.clone(), k.to_string());
+                let cache_key = (incarnation_key.clone(), k.to_string());
                 if state.peer_kv_versions.get(&cache_key).copied() == Some(vv.version) {
                     continue;
                 }
-                state.peer_kv_versions.insert(cache_key, vv.version);
+                // Do NOT advance peer_kv_versions until apply_peer returns `true`!
                 actions.push(PeerAction::ApplyRateLimit {
-                    peer_id: peer_id.clone(),
+                    incarnation_key: incarnation_key.clone(),
+                    kv_key: k.to_string(),
+                    kv_version: vv.version,
                     plugin_id,
                     epoch,
                     payload: vv.value.clone(),
@@ -640,24 +864,38 @@ async fn sync_once(
                     continue;
                 };
                 active_keys.insert(k.to_string());
-                let cache_key = (peer_id.clone(), k.to_string());
+                let cache_key = (incarnation_key.clone(), k.to_string());
                 if state.peer_kv_versions.get(&cache_key).copied() == Some(vv.version) {
                     continue;
                 }
-                state.peer_kv_versions.insert(cache_key, vv.version);
                 actions.push(PeerAction::ApplyLoginFailures {
-                    peer_id: peer_id.clone(),
+                    incarnation_key: incarnation_key.clone(),
+                    kv_key: Some((k.to_string(), vv.version)),
                     epoch,
                     payload: vv.value.clone(),
                 });
             }
 
-            // Drop cached version entries for keys that have been deleted/removed on this peer.
-            // When an `lf:<epoch>` key vanishes (e.g. a successful login cleared the peer's
-            // last failure in that epoch), push an empty snapshot so stale counts are cleared.
+            // Session revocations (`sess:rev`).
+            if let Some(vv) = ns.get_versioned(KEY_SESSION_REVOCATIONS)
+                && !vv.is_deleted()
+            {
+                active_keys.insert(KEY_SESSION_REVOCATIONS.to_string());
+                let cache_key = (incarnation_key.clone(), KEY_SESSION_REVOCATIONS.to_string());
+                if state.peer_kv_versions.get(&cache_key).copied() != Some(vv.version) {
+                    actions.push(PeerAction::ApplyRevocations {
+                        incarnation_key: incarnation_key.clone(),
+                        kv_version: vv.version,
+                        payload: vv.value.clone(),
+                    });
+                }
+            }
+
+            // Drop cached version entries for keys that vanished on this peer.
+            // Vanished `lf:<epoch>` keys push an empty snapshot to clear stale failures.
             let mut vanished_lf_epochs = Vec::new();
             state.peer_kv_versions.retain(|(p, k), _| {
-                if p != &peer_id || active_keys.contains(k) {
+                if p != &incarnation_key || active_keys.contains(k) {
                     return true;
                 }
                 if let Some(epoch) = parse_lf_key(k) {
@@ -667,13 +905,14 @@ async fn sync_once(
             });
             for epoch in vanished_lf_epochs {
                 actions.push(PeerAction::ApplyLoginFailures {
-                    peer_id: peer_id.clone(),
+                    incarnation_key: incarnation_key.clone(),
+                    kv_key: None,
                     epoch,
                     payload: "[]".to_string(),
                 });
             }
 
-            // ALPN entries (`alpn:<domain>`).
+            // ALPN entries (`alpn:<domain>`) + compute ACKs to advertise once installed.
             let mut current_alpn_versions = BTreeMap::new();
             let mut current_alpn_values = HashMap::new();
             for (k, vv) in ns.iter_prefix(PREFIX_ALPN) {
@@ -681,11 +920,13 @@ async fn sync_once(
                     continue;
                 }
                 if let Some(domain) = k.strip_prefix(PREFIX_ALPN) {
-                    current_alpn_versions.insert(domain.to_string(), vv.version);
+                    let digest = alpn_digest(&vv.value);
+                    desired_alpn_acks.insert(format!("{PREFIX_ALPN_ACK}{domain}"), digest.clone());
+                    current_alpn_versions.insert(domain.to_string(), (vv.version, digest));
                     current_alpn_values.insert(domain.to_string(), vv.value.clone());
                 }
             }
-            let prev_alpn_versions = state.peer_alpn_versions.get(&peer_id);
+            let prev_alpn_versions = state.peer_alpn_versions.get(node_id);
             let changed = match prev_alpn_versions {
                 Some(prev) => prev != &current_alpn_versions,
                 None => !current_alpn_versions.is_empty(),
@@ -693,11 +934,16 @@ async fn sync_once(
             if changed {
                 state
                     .peer_alpn_versions
-                    .insert(peer_id.clone(), current_alpn_versions);
+                    .insert(node_id.clone(), current_alpn_versions);
                 actions.push(PeerAction::ReplaceAlpn {
-                    peer_id: peer_id.clone(),
+                    node_id: node_id.clone(),
                     entries: current_alpn_values,
                 });
+            }
+
+            // Check if peer has any ALPN acks so waiters wake promptly.
+            if ns.iter_prefix(PREFIX_ALPN_ACK).any(|(_, vv)| !vv.is_deleted()) {
+                saw_alpn_ack_update = true;
             }
         }
 
@@ -707,63 +953,125 @@ async fn sync_once(
             .difference(&current_live_ids)
             .cloned()
             .collect();
-        for peer_id in departed {
-            state.forget_peer(&peer_id);
-            actions.push(PeerAction::PrunePeer(peer_id));
+        for node_id in departed {
+            let inc_key = state
+                .peer_generations
+                .get(&node_id)
+                .map(|g| format!("{node_id}:{g}"))
+                .unwrap_or_else(|| node_id.clone());
+            state.forget_departed_peer(&node_id);
+            actions.push(PeerAction::PrunePeer {
+                node_id,
+                incarnation_key: inc_key,
+            });
         }
         state.live_peer_ids = current_live_ids;
     }
 
-    // 3. Notify primary version watch channel if a primary peer advertised newer versions.
-    if let Some((p_cfg, p_cert)) = best_primary_ver {
-        let cur = *handle.inner.primary_versions_tx.borrow();
-        if p_cfg > cur.0 || p_cert > cur.1 {
-            let next = (cur.0.max(p_cfg), cur.1.max(p_cert));
-            let _ = handle.inner.primary_versions_tx.send(next);
+    // 3. Notify primary version watch channel if incarnation changed or version increased.
+    if let Some(sig) = primary_signal {
+        let cur = handle.inner.primary_versions_tx.borrow().clone();
+        let changed = cur.incarnation != sig.incarnation
+            || sig.config_version > cur.config_version
+            || sig.cert_version > cur.cert_version;
+        if changed {
+            let _ = handle.inner.primary_versions_tx.send(sig);
         }
     }
 
-    // 4. Execute bridge callbacks outside the Chitchat lock.
+    // 4. Execute bridge callbacks outside the Chitchat lock and only record
+    //    KV deduplication versions for updates that were actually applied.
+    let mut alpn_installed = false;
     for action in actions {
         match action {
-            PeerAction::PrunePeer(peer_id) => {
-                debug!(peer_id = %peer_id, "pruning departed peer state");
-                bridges.rate_limit.prune_peer(&peer_id);
-                bridges.login_failures.prune_peer(&peer_id);
-                bridges.alpn.remove_peer(&peer_id);
+            PeerAction::PrunePeer {
+                node_id,
+                incarnation_key,
+            } => {
+                debug!(node_id = %node_id, incarnation = %incarnation_key, "pruning departed peer state");
+                bridges.rate_limit.prune_peer(&incarnation_key);
+                bridges.login_failures.prune_peer(&incarnation_key);
+                bridges.alpn.remove_peer(&node_id);
             }
             PeerAction::ApplyRateLimit {
-                peer_id,
+                incarnation_key,
+                kv_key,
+                kv_version,
                 plugin_id,
                 epoch,
                 payload,
             } => match decode_counts(&payload) {
                 Ok(counts) => {
-                    bridges
+                    if bridges
                         .rate_limit
-                        .apply_peer(&peer_id, plugin_id, epoch, &counts);
+                        .apply_peer(&incarnation_key, plugin_id, epoch, &counts)
+                    {
+                        state
+                            .peer_kv_versions
+                            .insert((incarnation_key, kv_key), kv_version);
+                    }
                 }
                 Err(err) => {
-                    warn!(peer_id = %peer_id, plugin_id, epoch, error = %err, "invalid peer rl payload");
+                    warn!(peer = %incarnation_key, plugin_id, epoch, error = %err, "invalid peer rl payload");
+                    state
+                        .peer_kv_versions
+                        .insert((incarnation_key, kv_key), kv_version);
                 }
             },
             PeerAction::ApplyLoginFailures {
-                peer_id,
+                incarnation_key,
+                kv_key,
                 epoch,
                 payload,
             } => match decode_counts(&payload) {
                 Ok(counts) => {
-                    bridges.login_failures.apply_peer(&peer_id, epoch, &counts);
+                    if bridges
+                        .login_failures
+                        .apply_peer(&incarnation_key, epoch, &counts)
+                        && let Some((k, v)) = kv_key
+                    {
+                        state.peer_kv_versions.insert((incarnation_key, k), v);
+                    }
                 }
                 Err(err) => {
-                    warn!(peer_id = %peer_id, epoch, error = %err, "invalid peer lf payload");
+                    warn!(peer = %incarnation_key, epoch, error = %err, "invalid peer lf payload");
+                    if let Some((k, v)) = kv_key {
+                        state.peer_kv_versions.insert((incarnation_key, k), v);
+                    }
                 }
             },
-            PeerAction::PurgeCache { peer_id, purge_gen } => {
+            PeerAction::ApplyRevocations {
+                incarnation_key,
+                kv_version,
+                payload,
+            } => match serde_json::from_str::<Vec<(String, u64)>>(&payload) {
+                Ok(revs) => {
+                    if bridges
+                        .session_revocations
+                        .apply_peer(&incarnation_key, &revs)
+                    {
+                        state.peer_kv_versions.insert(
+                            (incarnation_key, KEY_SESSION_REVOCATIONS.to_string()),
+                            kv_version,
+                        );
+                    }
+                }
+                Err(err) => {
+                    warn!(peer = %incarnation_key, error = %err, "invalid peer revocation payload");
+                    state.peer_kv_versions.insert(
+                        (incarnation_key, KEY_SESSION_REVOCATIONS.to_string()),
+                        kv_version,
+                    );
+                }
+            },
+            PeerAction::PurgeCache {
+                incarnation_key,
+                purge_gen,
+            } => {
                 let purged = bridges.cache_purge.purge_local();
-                info!(peer_id = %peer_id, purge_gen, purged, "applied peer cache purge broadcast");
+                info!(peer = %incarnation_key, purge_gen, purged, "applied peer cache purge broadcast");
             }
-            PeerAction::ReplaceAlpn { peer_id, entries } => {
+            PeerAction::ReplaceAlpn { node_id, entries } => {
                 let mut decoded = HashMap::with_capacity(entries.len());
                 for (domain, payload) in entries {
                     match decode_alpn(&payload) {
@@ -771,13 +1079,27 @@ async fn sync_once(
                             decoded.insert(domain, (p.cert_pem, p.key_pem));
                         }
                         Err(err) => {
-                            warn!(peer_id = %peer_id, domain = %domain, error = %err, "invalid peer alpn payload");
+                            warn!(peer = %node_id, domain = %domain, error = %err, "invalid peer alpn payload");
                         }
                     }
                 }
-                bridges.alpn.replace_peer(&peer_id, decoded);
+                bridges.alpn.replace_peer(&node_id, decoded);
+                alpn_installed = true;
             }
         }
+    }
+
+    // 5. Publish ALPN ACKs AFTER the peer challenges have been installed locally.
+    if alpn_installed || desired_alpn_acks != state.published_alpn_acks {
+        let mut cc = cc_arc.lock().await;
+        sync_kv_map(
+            cc.self_node_state(),
+            &mut state.published_alpn_acks,
+            desired_alpn_acks,
+        );
+    }
+    if saw_alpn_ack_update {
+        handle.inner.alpn_ack_notify.notify_waiters();
     }
 }
 
@@ -839,5 +1161,6 @@ mod tests {
         assert_eq!(h.node_id(), "solo-1");
         assert_eq!(h.role(), ClusterRole::Standalone);
         assert!(!h.is_enabled());
+        assert!(h.is_healthy());
     }
 }

@@ -14,19 +14,21 @@ mod sso;
 
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
+use arc_swap::ArcSwap;
 use async_trait::async_trait;
 use axum::Router;
-use axum::routing::get;
+use axum::routing::{get, post};
 use pingora::server::ShutdownWatch;
 use pingora::services::background::BackgroundService;
 use raahi_acme::AcmeHandle;
-use raahi_cluster::{ClusterHandle, ClusterRole, PeerClient};
+use raahi_cluster::{ClusterHandle, ClusterRole, PeerClient, derive_rpc_token};
+use raahi_core::{ClusterAuthSnapshot, ClusterSnapshot};
 use raahi_discovery::{ConfigPublisher, DiscoveryHandle, DiscoveryRegistry};
 use raahi_proxy::{CertHandle, CertStore, ConfigHandle, Metrics};
 use raahi_store::Store;
-use tokio::sync::broadcast;
+use tokio::sync::{broadcast, watch};
 use tower_http::services::{ServeDir, ServeFile};
 use tower_http::trace::TraceLayer;
 use tracing::{error, info};
@@ -49,11 +51,67 @@ pub struct AppState {
     /// Live auth configuration (admin token hash, user presence, SSO settings).
     pub auth: Arc<AuthState>,
     pub cluster: ClusterHandle,
-    pub cluster_secret: Option<String>,
+    /// Derived internal HTTP RPC authentication token (never the raw cluster secret).
+    pub cluster_rpc_token: Option<String>,
+    pub primary_incarnation: String,
     pub primary_url: Option<String>,
     pub peer_client: PeerClient,
     pub cert_version: Arc<AtomicU64>,
     pub cluster_events_tx: broadcast::Sender<(u64, u64)>,
+    /// Coherent immutable snapshot served on `/internal/cluster/snapshot` (Primary)
+    /// or last applied snapshot metadata on Workers.
+    pub cluster_snapshot: Arc<ArcSwap<Option<Arc<ClusterSnapshot>>>>,
+    /// Readiness flag (always `true` on Standalone/Primary; set `true` on Workers
+    /// once a valid cache or authoritative Primary snapshot has been applied).
+    pub ready: Arc<AtomicBool>,
+    /// Shutdown signal for terminating long-lived SSE streams cleanly.
+    pub shutdown_rx: watch::Receiver<bool>,
+}
+
+/// Build a coherent [`ClusterSnapshot`] from the store + live versions, store it in
+/// `state.cluster_snapshot`, and return it.
+pub async fn refresh_cluster_snapshot(state: &AppState) -> ApiResult<Arc<ClusterSnapshot>> {
+    let mut config = state.store.build_snapshot().await?;
+    config.version = state.config.load().data.version;
+    let certificates = state.store.list_certificates().await?;
+    let settings = state.store.get_settings().await?;
+    let cert_version = state.cert_version.load(Ordering::Acquire);
+    let admin_token_hash = state.store.get_admin_token_hash().await?;
+    let users = state.store.list_users().await?;
+    let sso = state.store.get_sso_config().await?;
+    let mut snap = ClusterSnapshot {
+        primary_incarnation: state.primary_incarnation.clone(),
+        version: config.version,
+        cert_version,
+        config_hash: String::new(),
+        cert_hash: String::new(),
+        config,
+        certificates,
+        active_certificate_id: settings.active_certificate_id,
+        auth: Some(ClusterAuthSnapshot {
+            admin_token_hash,
+            has_users: !users.is_empty(),
+            sso,
+            users,
+        }),
+    };
+    snap.compute_hashes();
+    let arc = Arc::new(snap);
+    state.cluster_snapshot.store(Arc::new(Some(arc.clone())));
+    Ok(arc)
+}
+
+/// Notify Workers after an admin auth/user/SSO change on Primary by bumping the
+/// config snapshot revision and emitting an SSE + gossip update.
+pub async fn notify_auth_changed(state: &AppState) {
+    if state.cluster.role() != ClusterRole::Primary {
+        return;
+    }
+    let cfg_ver = state.config.load().data.version;
+    let cert_ver = state.cert_version.fetch_add(1, Ordering::AcqRel) + 1;
+    let _ = refresh_cluster_snapshot(state).await;
+    state.cluster.set_cert_version(cert_ver);
+    let _ = state.cluster_events_tx.send((cfg_ver, cert_ver));
 }
 
 /// Rebuild the config snapshot from the store and atomically swap it into the proxy.
@@ -65,6 +123,9 @@ pub async fn reload(state: &AppState) -> ApiResult<()> {
         .map_err(|error| ApiError::Internal(error.to_string()))?;
     let cfg_ver = state.config.load().data.version;
     let cert_ver = state.cert_version.load(Ordering::Acquire);
+    if state.cluster.role() == ClusterRole::Primary {
+        let _ = refresh_cluster_snapshot(state).await;
+    }
     state.cluster.set_config_version(cfg_ver);
     let _ = state.cluster_events_tx.send((cfg_ver, cert_ver));
     Ok(())
@@ -81,6 +142,9 @@ pub async fn reload_certs(state: &AppState) -> ApiResult<()> {
         .store(CertStore::from_certs(certs, settings.active_certificate_id));
     let cert_ver = state.cert_version.fetch_add(1, Ordering::AcqRel) + 1;
     let cfg_ver = state.config.load().data.version;
+    if state.cluster.role() == ClusterRole::Primary {
+        let _ = refresh_cluster_snapshot(state).await;
+    }
     state.cluster.set_cert_version(cert_ver);
     let _ = state.cluster_events_tx.send((cfg_ver, cert_ver));
     Ok(())
@@ -118,10 +182,10 @@ pub fn build_router(state: AppState) -> Router {
                 .put(acme_accounts::save)
                 .delete(acme_accounts::remove),
         )
-        .route("/applications", axum::routing::post(applications::create))
+        .route("/applications", post(applications::create))
         .route(
             "/applications/test-upstream",
-            axum::routing::post(applications::test_upstream),
+            post(applications::test_upstream),
         )
         .route("/services", get(list_services).post(create_service))
         .route(
@@ -149,7 +213,7 @@ pub fn build_router(state: AppState) -> Router {
         )
         .route(
             "/discovery-sources/{id}/refresh",
-            axum::routing::post(refresh_discovery_source),
+            post(refresh_discovery_source),
         )
         .route(
             "/discovery-sources/{id}/status",
@@ -173,7 +237,7 @@ pub fn build_router(state: AppState) -> Router {
             "/plugins/{id}",
             get(get_plugin).put(update_plugin).delete(delete_plugin),
         )
-        .route("/cache/purge", axum::routing::post(purge_cache))
+        .route("/cache/purge", post(purge_cache))
         .route("/consumers", get(list_consumers).post(create_consumer))
         .route(
             "/consumers/{id}",
@@ -197,10 +261,7 @@ pub fn build_router(state: AppState) -> Router {
             "/certificates/{id}",
             axum::routing::delete(delete_certificate),
         )
-        .route(
-            "/certificates/{id}/renew",
-            axum::routing::post(renew_certificate),
-        )
+        .route("/certificates/{id}/renew", post(renew_certificate))
         .route(
             "/acme/cloudflare-token",
             get(get_cloudflare_token_status)
@@ -220,16 +281,16 @@ pub fn build_router(state: AppState) -> Router {
         .route("/requests", get(requests))
         .route("/events", get(events))
         .route("/config", get(config_summary))
-        .route("/config/apply", axum::routing::post(declarative::apply))
+        .route("/config/apply", post(declarative::apply))
         .route("/config/current", get(declarative::current))
         .route("/health", get(target_health))
         .route("/cluster/status", get(cluster::status))
         .route("/router/test", get(router_test))
         .route("/export", get(export_config))
-        .route("/import", axum::routing::post(import_config))
+        .route("/import", post(import_config))
         .route(
             "/admin/token",
-            axum::routing::post(auth::create_admin_token).delete(auth::delete_admin_token),
+            post(auth::create_admin_token).delete(auth::delete_admin_token),
         )
         // Users, SSO settings (admin role), and the signed-in user's own endpoints.
         .route("/users", get(auth::list_users).post(auth::create_user))
@@ -248,7 +309,7 @@ pub fn build_router(state: AppState) -> Router {
             "/auth/me/password",
             axum::routing::put(auth::change_password),
         )
-        .route("/auth/logout", axum::routing::post(auth::logout))
+        .route("/auth/logout", post(auth::logout))
         .layer(axum::middleware::from_fn_with_state(
             state.clone(),
             cluster::worker_read_only_guard,
@@ -260,27 +321,38 @@ pub fn build_router(state: AppState) -> Router {
         // Open endpoints: status (so the UI can show the right login screen),
         // password login, and the OIDC redirect pair.
         .route("/admin/status", get(auth::status))
-        .route("/auth/login", axum::routing::post(auth::login))
+        .route("/auth/login", post(auth::login))
         .route("/auth/sso/start", get(sso::start))
         .route("/auth/sso/callback", get(sso::callback));
 
-    let internal_cluster = Router::new()
-        .route("/snapshot", get(cluster::snapshot))
-        .route("/events", get(cluster::events))
-        .route("/metrics", get(cluster::metrics))
-        .route("/requests", get(cluster::requests))
-        .layer(axum::middleware::from_fn_with_state(
-            state.clone(),
-            cluster::secret_guard,
-        ));
-
     let mut app = Router::new()
         .route("/healthz", get(healthz))
+        .route("/readyz", get(readyz))
         .route("/metrics", get(prometheus_metrics))
         .route("/openapi.yaml", get(openapi::spec))
         .route("/docs", get(openapi::docs))
-        .nest("/internal/cluster", internal_cluster)
         .nest("/api/v1", api);
+
+    // Mount `/internal/cluster/*` ONLY when clustered (never on ordinary standalone
+    // nodes), and restrict authoritative replication endpoints to Primary nodes.
+    let is_clustered =
+        state.cluster.is_enabled() || state.cluster.role() != ClusterRole::Standalone;
+    if is_clustered {
+        let mut internal_cluster = Router::new()
+            .route("/metrics", get(cluster::metrics))
+            .route("/requests", get(cluster::requests));
+        if state.cluster.role() == ClusterRole::Primary {
+            internal_cluster = internal_cluster
+                .route("/snapshot", get(cluster::snapshot))
+                .route("/events", get(cluster::events))
+                .route("/sso/resolve", post(cluster::sso_resolve));
+        }
+        internal_cluster = internal_cluster.layer(axum::middleware::from_fn_with_state(
+            state.clone(),
+            cluster::secret_guard,
+        ));
+        app = app.nest("/internal/cluster", internal_cluster);
+    }
 
     // Serve the built SPA (if present) with a fallback to index.html for client routing.
     if let Some(dir) = &state.ui_dir {
@@ -310,9 +382,14 @@ pub struct ApiService {
     pub publisher: ConfigPublisher,
     pub ui_dir: Option<PathBuf>,
     pub cluster: ClusterHandle,
+    pub cluster_id: String,
     pub cluster_secret: Option<String>,
+    pub primary_incarnation: String,
     pub primary_url: Option<String>,
+    pub cert_version: Arc<AtomicU64>,
+    pub ready: Arc<AtomicBool>,
     pub auth_slot: Arc<std::sync::RwLock<Option<Arc<AuthState>>>>,
+    pub cluster_snapshot: Arc<ArcSwap<Option<Arc<ClusterSnapshot>>>>,
 }
 
 #[async_trait]
@@ -335,20 +412,35 @@ impl BackgroundService for ApiService {
         let initial_cfg_ver = self.config.load().data.version;
         self.cluster.set_config_version(initial_cfg_ver);
 
-        let cert_version = Arc::new(AtomicU64::new(self.acme_handle.cert_version()));
         let (cluster_events_tx, _) = broadcast::channel(64);
         let cluster_secret = self.cluster_secret.clone().filter(|s| !s.is_empty());
+        let cluster_rpc_token = cluster_secret
+            .as_deref()
+            .map(|s| derive_rpc_token(&self.cluster_id, s));
 
-        // Load auth state once; the guard middleware reads the live handles.
-        let auth = Arc::new(AuthState::with_cluster_secret(
-            store.get_admin_token_hash().await.ok().flatten(),
-            store.count_users().await.unwrap_or(0) > 0,
-            store.get_sso_config().await.ok().flatten(),
-            cluster_secret.as_deref(),
-        ));
-        if let Ok(mut slot) = self.auth_slot.write() {
-            *slot = Some(auth.clone());
-        }
+        // Reuse pre-populated AuthState (e.g. Worker fail-closed auth bootstrapped before
+        // listeners bound), or initialize from SQLite for Standalone/Primary.
+        let existing_auth = self.auth_slot.read().ok().and_then(|g| g.clone());
+        let auth = match existing_auth {
+            Some(a) => a,
+            None => {
+                let a = if self.cluster.role() == ClusterRole::Worker {
+                    Arc::new(AuthState::new_worker(cluster_secret.as_deref()))
+                } else {
+                    Arc::new(AuthState::with_cluster_secret(
+                        store.get_admin_token_hash().await.ok().flatten(),
+                        store.count_users().await.unwrap_or(0) > 0,
+                        store.get_sso_config().await.ok().flatten(),
+                        cluster_secret.as_deref(),
+                    ))
+                };
+                if let Ok(mut slot) = self.auth_slot.write() {
+                    *slot = Some(a.clone());
+                }
+                a
+            }
+        };
+
         if auth.enabled() {
             info!(
                 "admin API auth: enabled (token: {}, users: {}, sso: {})",
@@ -359,43 +451,6 @@ impl BackgroundService for ApiService {
         } else {
             info!("admin API auth: open (no admin token and no users)");
         }
-
-        // Propagate Discovery config publishes and ACME cert renewals to cluster metadata + SSE.
-        let mut pub_rx = self.publisher.subscribe();
-        let mut acme_rx = self.acme_handle.subscribe_cert_updates();
-        let watch_cluster = self.cluster.clone();
-        let watch_config = self.config.clone();
-        let watch_cert_ver = cert_version.clone();
-        let watch_events_tx = cluster_events_tx.clone();
-        let mut watch_shutdown = shutdown.clone();
-        let watcher = tokio::spawn(async move {
-            let _ = pub_rx.borrow_and_update();
-            let _ = acme_rx.borrow_and_update();
-            loop {
-                tokio::select! {
-                    res = pub_rx.changed() => {
-                        if res.is_err() {
-                            break;
-                        }
-                        let cfg_ver = *pub_rx.borrow_and_update();
-                        let cert_ver = watch_cert_ver.load(Ordering::Acquire);
-                        watch_cluster.set_config_version(cfg_ver);
-                        let _ = watch_events_tx.send((cfg_ver, cert_ver));
-                    }
-                    res = acme_rx.changed() => {
-                        if res.is_err() {
-                            break;
-                        }
-                        let _ = acme_rx.borrow_and_update();
-                        let cert_ver = watch_cert_ver.fetch_add(1, Ordering::AcqRel) + 1;
-                        let cfg_ver = watch_config.load().data.version;
-                        watch_cluster.set_cert_version(cert_ver);
-                        let _ = watch_events_tx.send((cfg_ver, cert_ver));
-                    }
-                    _ = watch_shutdown.changed() => break,
-                }
-            }
-        });
 
         let state = AppState {
             store,
@@ -409,12 +464,63 @@ impl BackgroundService for ApiService {
             ui_dir: self.ui_dir.clone(),
             auth,
             cluster: self.cluster.clone(),
-            cluster_secret: cluster_secret.clone(),
+            cluster_rpc_token: cluster_rpc_token.clone(),
+            primary_incarnation: self.primary_incarnation.clone(),
             primary_url: self.primary_url.clone(),
-            peer_client: PeerClient::default_with_secret(cluster_secret),
-            cert_version,
-            cluster_events_tx,
+            peer_client: PeerClient::default_with_secret(cluster_rpc_token),
+            cert_version: self.cert_version.clone(),
+            cluster_events_tx: cluster_events_tx.clone(),
+            cluster_snapshot: self.cluster_snapshot.clone(),
+            ready: self.ready.clone(),
+            shutdown_rx: shutdown.clone(),
         };
+
+        if self.cluster.role() == ClusterRole::Primary
+            && let Err(err) = refresh_cluster_snapshot(&state).await
+        {
+            error!("admin API: initial cluster snapshot build failed: {err:?}");
+        }
+
+        // Propagate Discovery config publishes and ACME cert renewals to cluster metadata + SSE.
+        let mut pub_rx = self.publisher.subscribe();
+        let mut acme_rx = self.acme_handle.subscribe_cert_updates();
+        let watch_state = state.clone();
+        let mut watch_shutdown = shutdown.clone();
+        let watcher = tokio::spawn(async move {
+            let _ = pub_rx.borrow_and_update();
+            let _ = acme_rx.borrow_and_update();
+            loop {
+                tokio::select! {
+                    res = pub_rx.changed() => {
+                        if res.is_err() {
+                            break;
+                        }
+                        let cfg_ver = *pub_rx.borrow_and_update();
+                        let cert_ver = watch_state.cert_version.load(Ordering::Acquire);
+                        if watch_state.cluster.role() == ClusterRole::Primary {
+                            let _ = refresh_cluster_snapshot(&watch_state).await;
+                        }
+                        watch_state.cluster.set_config_version(cfg_ver);
+                        let _ = watch_state.cluster_events_tx.send((cfg_ver, cert_ver));
+                    }
+                    res = acme_rx.changed() => {
+                        if res.is_err() {
+                            break;
+                        }
+                        let _ = acme_rx.borrow_and_update();
+                        let cert_ver = watch_state.cert_version.fetch_add(1, Ordering::AcqRel) + 1;
+                        let cfg_ver = watch_state.config.load().data.version;
+                        if watch_state.cluster.role() == ClusterRole::Primary {
+                            let _ = refresh_cluster_snapshot(&watch_state).await;
+                        }
+                        watch_state.cluster.set_cert_version(cert_ver);
+                        let _ = watch_state.cluster_events_tx.send((cfg_ver, cert_ver));
+                    }
+                    _ = watch_shutdown.changed() => break,
+                }
+            }
+        });
+
         let app = build_router(state);
 
         let listener = match tokio::net::TcpListener::bind(&self.addr).await {

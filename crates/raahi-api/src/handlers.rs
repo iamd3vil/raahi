@@ -4,12 +4,16 @@
 use std::convert::Infallible;
 
 use axum::extract::{Path, Query, State};
+use axum::http::StatusCode;
 use axum::response::sse::{Event, KeepAlive, Sse};
+use axum::response::IntoResponse;
 use axum::{Extension, Json};
 use chrono::Utc;
+use raahi_cluster::ClusterRole;
 use raahi_core::*;
 use serde::Deserialize;
 use serde_json::{Value, json};
+use std::sync::atomic::Ordering;
 use tokio_stream::wrappers::BroadcastStream;
 use tokio_stream::{Stream, StreamExt};
 
@@ -23,8 +27,35 @@ pub async fn healthz() -> &'static str {
     "ok"
 }
 
+/// Readiness probe: returns `200 OK` when initial authoritative state has been
+/// loaded (always true on Standalone/Primary; true on Worker once cache or
+/// Primary snapshot has been applied) and configured gossip is running.
+pub async fn readyz(State(s): State<AppState>) -> impl IntoResponse {
+    let snapshot_ready = s.ready.load(Ordering::Acquire);
+    let gossip_healthy = s.cluster.is_healthy();
+    let ok = snapshot_ready && gossip_healthy;
+    let status = if ok {
+        StatusCode::OK
+    } else {
+        StatusCode::SERVICE_UNAVAILABLE
+    };
+    (
+        status,
+        Json(json!({
+            "ready": ok,
+            "snapshot_ready": snapshot_ready,
+            "gossip_healthy": gossip_healthy,
+        })),
+    )
+}
+
 // ---- services ----------------------------------------------------------------
 pub async fn list_services(State(s): State<AppState>) -> ApiResult<Json<Vec<Service>>> {
+    if s.cluster.role() == ClusterRole::Worker {
+        let mut items: Vec<Service> = s.config.load().data.services.values().cloned().collect();
+        items.sort_by_key(|svc| svc.id);
+        return Ok(Json(items));
+    }
     Ok(Json(s.store.list_services().await?))
 }
 
@@ -32,6 +63,17 @@ pub async fn get_service(
     State(s): State<AppState>,
     Path(id): Path<Id>,
 ) -> ApiResult<Json<Service>> {
+    if s.cluster.role() == ClusterRole::Worker {
+        return s
+            .config
+            .load()
+            .data
+            .services
+            .get(&id)
+            .cloned()
+            .map(Json)
+            .ok_or(ApiError::NotFound);
+    }
     s.store
         .get_service(id)
         .await?
@@ -167,6 +209,17 @@ pub async fn list_targets(
     State(s): State<AppState>,
     Path(service_id): Path<Id>,
 ) -> ApiResult<Json<Vec<Target>>> {
+    if s.cluster.role() == ClusterRole::Worker {
+        return Ok(Json(
+            s.config
+                .load()
+                .data
+                .targets
+                .get(&service_id)
+                .cloned()
+                .unwrap_or_default(),
+        ));
+    }
     Ok(Json(s.store.list_targets_for(service_id).await?))
 }
 
@@ -317,10 +370,25 @@ pub async fn discovery_source_status(
 
 // ---- routes ------------------------------------------------------------------
 pub async fn list_routes(State(s): State<AppState>) -> ApiResult<Json<Vec<Route>>> {
+    if s.cluster.role() == ClusterRole::Worker {
+        return Ok(Json(s.config.load().data.routes.clone()));
+    }
     Ok(Json(s.store.list_routes().await?))
 }
 
 pub async fn get_route(State(s): State<AppState>, Path(id): Path<Id>) -> ApiResult<Json<Route>> {
+    if s.cluster.role() == ClusterRole::Worker {
+        return s
+            .config
+            .load()
+            .data
+            .routes
+            .iter()
+            .find(|r| r.id == id)
+            .cloned()
+            .map(Json)
+            .ok_or(ApiError::NotFound);
+    }
     s.store
         .get_route(id)
         .await?
@@ -423,6 +491,9 @@ async fn validate_stream_route(s: &AppState, spec: &StreamRouteSpec) -> ApiResul
 }
 
 pub async fn list_stream_routes(State(s): State<AppState>) -> ApiResult<Json<Vec<StreamRoute>>> {
+    if s.cluster.role() == ClusterRole::Worker {
+        return Ok(Json(s.config.load().data.stream_routes.clone()));
+    }
     Ok(Json(s.store.list_stream_routes().await?))
 }
 
@@ -475,10 +546,25 @@ pub async fn delete_stream_route(
 
 // ---- plugins -----------------------------------------------------------------
 pub async fn list_plugins(State(s): State<AppState>) -> ApiResult<Json<Vec<Plugin>>> {
+    if s.cluster.role() == ClusterRole::Worker {
+        return Ok(Json(s.config.load().data.plugins.clone()));
+    }
     Ok(Json(s.store.list_plugins().await?))
 }
 
 pub async fn get_plugin(State(s): State<AppState>, Path(id): Path<Id>) -> ApiResult<Json<Plugin>> {
+    if s.cluster.role() == ClusterRole::Worker {
+        return s
+            .config
+            .load()
+            .data
+            .plugins
+            .iter()
+            .find(|p| p.id == id)
+            .cloned()
+            .map(Json)
+            .ok_or(ApiError::NotFound);
+    }
     s.store
         .get_plugin(id)
         .await?
@@ -644,15 +730,31 @@ pub(crate) fn validate_plugin_config(plugin_type: PluginType, config: &Value) ->
     Ok(())
 }
 
-/// Drop every proxy-cache entry (process-global cache) and broadcast to cluster peers.
+/// Drop every proxy-cache entry (process-global cache) and queue a gossip broadcast.
 pub async fn purge_cache(State(s): State<AppState>) -> Json<Value> {
     let purged = raahi_proxy::purge_cache();
     s.cluster.broadcast_cache_purge();
-    Json(json!({ "purged": purged, "broadcast": s.cluster.is_enabled() }))
+    let live_peers = s
+        .cluster
+        .peers()
+        .await
+        .into_iter()
+        .filter(|p| !p.is_self && p.live)
+        .count();
+    Json(json!({
+        "purged": purged,
+        "broadcast": s.cluster.is_enabled(),
+        "live_peers": live_peers,
+    }))
 }
 
 // ---- consumers + credentials -------------------------------------------------
 pub async fn list_consumers(State(s): State<AppState>) -> ApiResult<Json<Vec<Consumer>>> {
+    if s.cluster.role() == ClusterRole::Worker {
+        let mut items: Vec<Consumer> = s.config.load().data.consumers.values().cloned().collect();
+        items.sort_by_key(|c| c.id);
+        return Ok(Json(items));
+    }
     Ok(Json(s.store.list_consumers().await?))
 }
 
@@ -660,6 +762,17 @@ pub async fn get_consumer(
     State(s): State<AppState>,
     Path(id): Path<Id>,
 ) -> ApiResult<Json<Consumer>> {
+    if s.cluster.role() == ClusterRole::Worker {
+        return s
+            .config
+            .load()
+            .data
+            .consumers
+            .get(&id)
+            .cloned()
+            .map(Json)
+            .ok_or(ApiError::NotFound);
+    }
     s.store
         .get_consumer(id)
         .await?
@@ -863,6 +976,16 @@ pub async fn delete_wasm_module(
 // ---- certificates ------------------------------------------------------------
 pub async fn list_certificates(State(s): State<AppState>) -> ApiResult<Json<Vec<Certificate>>> {
     // key_pem is skipped in serialization.
+    if s.cluster.role() == ClusterRole::Worker {
+        let certs = s
+            .cluster_snapshot
+            .load()
+            .as_ref()
+            .as_ref()
+            .map(|snap| snap.certificates.clone())
+            .unwrap_or_default();
+        return Ok(Json(certs));
+    }
     Ok(Json(s.store.list_certificates().await?))
 }
 
@@ -985,6 +1108,9 @@ pub async fn delete_cloudflare_token(State(s): State<AppState>) -> ApiResult<Jso
 
 // ---- settings ----------------------------------------------------------------
 pub async fn get_settings(State(s): State<AppState>) -> ApiResult<Json<Settings>> {
+    if s.cluster.role() == ClusterRole::Worker {
+        return Ok(Json(s.config.load().data.settings.clone()));
+    }
     Ok(Json(s.store.get_settings().await?))
 }
 
@@ -1007,24 +1133,24 @@ pub struct LocalQuery {
 }
 
 pub async fn metrics(State(s): State<AppState>, Query(q): Query<LocalQuery>) -> Json<Value> {
-    let local = s.metrics.snapshot();
+    let local_internal = s.metrics.internal_snapshot();
     if !q.local && s.cluster.is_enabled() {
         let urls = s.cluster.peer_admin_urls().await;
         if !urls.is_empty() {
             let mut all = Vec::with_capacity(urls.len() + 1);
-            all.push(local);
+            all.push(local_internal);
             let peers = s
                 .peer_client
-                .fetch_peer_json::<raahi_proxy::MetricsSnapshot>(
+                .fetch_peer_json::<raahi_proxy::InternalMetricsSnapshot>(
                     &urls,
                     "/internal/cluster/metrics",
                 )
                 .await;
             all.extend(peers);
-            return Json(json!(raahi_proxy::MetricsSnapshot::merge(&all)));
+            return Json(json!(raahi_proxy::MetricsSnapshot::merge_internal(&all)));
         }
     }
-    Json(json!(local))
+    Json(json!(local_internal.snapshot))
 }
 
 #[derive(Deserialize)]
@@ -1113,7 +1239,7 @@ pub async fn prometheus_metrics(State(s): State<AppState>) -> impl axum::respons
     m("# TYPE raahi_no_route_total counter".into());
     m(format!("raahi_no_route_total {}", snap.no_route));
 
-    m("# HELP raahi_request_latency_ms Request latency in milliseconds (recent-window percentiles).".into());
+    m("# HELP raahi_request_latency_ms Request latency in milliseconds (cumulative histogram percentiles).".into());
     m("# TYPE raahi_request_latency_ms gauge".into());
     for (q, v) in [
         ("0.5", snap.p50_latency_ms),
@@ -1553,6 +1679,22 @@ mod settings_tests {
         let (_, discovery_handle, publisher, discovery_registry) =
             DiscoveryService::new("sqlite::memory:".into(), store.clone(), config.clone());
         let (cluster_events_tx, _) = tokio::sync::broadcast::channel(16);
+        let (_shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+        let rpc_token = cluster_secret
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .map(|s| raahi_cluster::derive_rpc_token("test-cluster", s));
+        let auth = if cluster.role() == ClusterRole::Worker {
+            Arc::new(crate::AuthState::new_worker(cluster_secret.as_deref()))
+        } else {
+            Arc::new(crate::AuthState::with_cluster_secret(
+                None,
+                false,
+                None,
+                cluster_secret.as_deref(),
+            ))
+        };
+        let is_worker = cluster.role() == ClusterRole::Worker;
         let state = AppState {
             store,
             config,
@@ -1563,18 +1705,17 @@ mod settings_tests {
             discovery_registry,
             publisher,
             ui_dir: None,
-            auth: Arc::new(crate::AuthState::with_cluster_secret(
-                None,
-                false,
-                None,
-                cluster_secret.as_deref(),
-            )),
+            auth,
             cluster,
-            peer_client: raahi_cluster::PeerClient::default_with_secret(cluster_secret.clone()),
-            cluster_secret,
+            peer_client: raahi_cluster::PeerClient::default_with_secret(rpc_token.clone()),
+            cluster_rpc_token: rpc_token,
+            primary_incarnation: "test-inc-1".to_string(),
             primary_url,
             cert_version: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             cluster_events_tx,
+            cluster_snapshot: Arc::new(arc_swap::ArcSwap::from_pointee(None)),
+            ready: Arc::new(std::sync::atomic::AtomicBool::new(!is_worker)),
+            shutdown_rx,
         };
         let router = crate::build_router(state.clone());
         (router, state)
@@ -1700,13 +1841,59 @@ mod settings_tests {
     }
 
     #[tokio::test]
-    async fn internal_cluster_snapshot_enforces_secret_auth() {
-        let (app, state) = test_app_with_cluster(
-            raahi_cluster::ClusterHandle::standalone("primary-1"),
-            Some("top-secret".into()),
-            None,
-        )
-        .await;
+    async fn standalone_without_cluster_does_not_expose_internal_endpoints() {
+        // Regression test for R1-1: an authenticated standalone installation with
+        // no cluster configuration MUST NOT mount or leak /internal/cluster/*.
+        let (app, state) = test_app().await;
+        let token_hash = crate::sha256_hex("admin-secret-token");
+        state
+            .store
+            .set_admin_token_hash(Some(&token_hash))
+            .await
+            .unwrap();
+        state.auth.admin_hash.store(Arc::new(Some(token_hash)));
+
+        for path in [
+            "/internal/cluster/snapshot",
+            "/internal/cluster/events",
+            "/internal/cluster/metrics",
+            "/internal/cluster/requests",
+            "/internal/cluster/sso/resolve",
+        ] {
+            let res = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method(Method::GET)
+                        .uri(path)
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(
+                res.status(),
+                StatusCode::NOT_FOUND,
+                "standalone must not expose {path}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn internal_cluster_snapshot_enforces_secret_auth_and_etag_304() {
+        use raahi_cluster::{ClusterBridges, ClusterConfig, ClusterService};
+
+        let cfg = ClusterConfig {
+            role: ClusterRole::Primary,
+            node_id: "primary-1".into(),
+            cluster_id: "test-cluster".into(),
+            secret: Some("top-secret".into()),
+            ..ClusterConfig::default()
+        };
+        let (_svc, handle) = ClusterService::new(cfg, ClusterBridges::default());
+        let (app, state) = test_app_with_cluster(handle, Some("top-secret".into()), None).await;
+        let rpc_token = state.cluster_rpc_token.clone().unwrap();
+
         let _svc = state
             .store
             .create_service(&ServiceSpec {
@@ -1742,23 +1929,9 @@ mod settings_tests {
             .unwrap();
         assert_eq!(res.status(), StatusCode::UNAUTHORIZED);
 
-        // Wrong secret -> 401.
+        // Raw cluster secret (instead of derived RPC token) -> 401.
         let res = app
             .clone()
-            .oneshot(
-                Request::builder()
-                    .method(Method::GET)
-                    .uri("/internal/cluster/snapshot")
-                    .header(raahi_cluster::CLUSTER_SECRET_HEADER, "wrong")
-                    .body(Body::empty())
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        assert_eq!(res.status(), StatusCode::UNAUTHORIZED);
-
-        // Correct secret -> 200 with ClusterSnapshot.
-        let res = app
             .oneshot(
                 Request::builder()
                     .method(Method::GET)
@@ -1769,13 +1942,56 @@ mod settings_tests {
             )
             .await
             .unwrap();
+        assert_eq!(res.status(), StatusCode::UNAUTHORIZED);
+
+        // Correct derived RPC token -> 200 with Cache-Control: no-store and ETag.
+        let res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::GET)
+                    .uri("/internal/cluster/snapshot")
+                    .header(raahi_cluster::CLUSTER_SECRET_HEADER, &rpc_token)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
         assert_eq!(res.status(), StatusCode::OK);
+        assert_eq!(
+            res.headers()
+                .get(axum::http::header::CACHE_CONTROL)
+                .and_then(|v| v.to_str().ok()),
+            Some("no-store")
+        );
+        let etag = res
+            .headers()
+            .get(axum::http::header::ETAG)
+            .and_then(|v| v.to_str().ok())
+            .expect("ETag header")
+            .to_string();
         let bytes = axum::body::to_bytes(res.into_body(), usize::MAX)
             .await
             .unwrap();
         let snap: ClusterSnapshot = serde_json::from_slice(&bytes).unwrap();
         assert_eq!(snap.version, state.config.load().data.version);
         assert_eq!(snap.config.services.len(), 1);
+        assert!(!snap.config_hash.is_empty());
+
+        // Matching If-None-Match -> 304 Not Modified.
+        let res304 = app
+            .oneshot(
+                Request::builder()
+                    .method(Method::GET)
+                    .uri("/internal/cluster/snapshot")
+                    .header(raahi_cluster::CLUSTER_SECRET_HEADER, &rpc_token)
+                    .header(axum::http::header::IF_NONE_MATCH, &etag)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res304.status(), StatusCode::NOT_MODIFIED);
     }
 
     #[tokio::test]
@@ -1808,7 +2024,7 @@ mod settings_tests {
                     let m = peer_metrics.clone();
                     move || {
                         let m = m.clone();
-                        async move { Json(json!(m.snapshot())) }
+                        async move { Json(json!(m.internal_snapshot())) }
                     }
                 }),
             )
@@ -1874,6 +2090,7 @@ mod settings_tests {
         .expect("node-a should discover node-b");
 
         let (app, state) = test_app_with_cluster(handle_a, Some("s3cr3t".into()), None).await;
+        let rpc_token = state.cluster_rpc_token.clone().unwrap();
         state.metrics.record(make_rec(100, 200));
 
         // Internal metrics returns local-only (1 request).
@@ -1883,7 +2100,7 @@ mod settings_tests {
                 Request::builder()
                     .method(Method::GET)
                     .uri("/internal/cluster/metrics")
-                    .header(raahi_cluster::CLUSTER_SECRET_HEADER, "s3cr3t")
+                    .header(raahi_cluster::CLUSTER_SECRET_HEADER, &rpc_token)
                     .body(Body::empty())
                     .unwrap(),
             )
@@ -1950,30 +2167,113 @@ mod settings_tests {
     }
 
     #[tokio::test]
-    async fn worker_read_only_guard_blocks_writes_but_allows_reads_and_cache_purge() {
+    async fn worker_fails_closed_until_auth_replicated_and_blocks_writes() {
         use raahi_cluster::{ClusterBridges, ClusterConfig, ClusterRole, ClusterService};
 
         let cfg = ClusterConfig {
             role: ClusterRole::Worker,
             node_id: "worker-1".into(),
+            cluster_id: "test-cluster".into(),
+            secret: Some("cluster-secret".into()),
             primary_url: Some("http://primary:9080".into()),
             ..ClusterConfig::default()
         };
         let (_svc, handle) = ClusterService::new(cfg, ClusterBridges::default());
-        let (app, _state) = test_app_with_cluster(
+        let (app, state) = test_app_with_cluster(
             handle,
-            None,
+            Some("cluster-secret".into()),
             Some("http://primary:9080".into()),
         )
         .await;
 
-        // Config write -> 409 Conflict with primary_url.
+        // Fresh worker starts unready (/readyz = 503) and MUST fail closed (R1-4, R1-6).
+        let ready_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::GET)
+                    .uri("/readyz")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(ready_res.status(), StatusCode::SERVICE_UNAVAILABLE);
+
+        // Unauthenticated read and cache purge MUST return 401 on a fresh worker!
+        for (method, uri) in [
+            (Method::GET, "/api/v1/services"),
+            (Method::GET, "/api/v1/metrics"),
+            (Method::GET, "/api/v1/cluster/status"),
+            (Method::POST, "/api/v1/cache/purge"),
+        ] {
+            let res = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method(method)
+                        .uri(uri)
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(
+                res.status(),
+                StatusCode::UNAUTHORIZED,
+                "fresh worker must fail closed on {uri}"
+            );
+        }
+
+        // Workers must NOT mount /internal/cluster/snapshot (Primary-only, R1-1).
+        let snap_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::GET)
+                    .uri("/internal/cluster/snapshot")
+                    .header(
+                        raahi_cluster::CLUSTER_SECRET_HEADER,
+                        state.cluster_rpc_token.as_deref().unwrap(),
+                    )
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(snap_res.status(), StatusCode::NOT_FOUND);
+
+        // Apply Primary's authoritative auth snapshot (admin token enabled).
+        let admin_token = "primary-admin-tok";
+        state.auth.apply_cluster_auth(&ClusterAuthSnapshot {
+            admin_token_hash: Some(crate::sha256_hex(admin_token)),
+            has_users: false,
+            sso: None,
+            users: vec![],
+        });
+        state.ready.store(true, Ordering::Release);
+
+        let ready_ok = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::GET)
+                    .uri("/readyz")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(ready_ok.status(), StatusCode::OK);
+
+        // Authenticated config write -> 409 Conflict with primary_url.
         let res = app
             .clone()
             .oneshot(
                 Request::builder()
                     .method(Method::POST)
                     .uri("/api/v1/services")
+                    .header("authorization", format!("Bearer {admin_token}"))
                     .header("content-type", "application/json")
                     .body(Body::from(json!({"name": "blocked"}).to_string()))
                     .unwrap(),
@@ -1984,13 +2284,14 @@ mod settings_tests {
         let body = json_body(res).await;
         assert_eq!(body["primary_url"], json!("http://primary:9080"));
 
-        // Read -> 200 OK.
+        // Authenticated read -> 200 OK.
         let res = app
             .clone()
             .oneshot(
                 Request::builder()
                     .method(Method::GET)
                     .uri("/api/v1/services")
+                    .header("authorization", format!("Bearer {admin_token}"))
                     .body(Body::empty())
                     .unwrap(),
             )
@@ -1998,13 +2299,14 @@ mod settings_tests {
             .unwrap();
         assert_eq!(res.status(), StatusCode::OK);
 
-        // Cluster status -> 200 OK with worker role.
+        // Authenticated cluster status -> 200 OK with worker role.
         let res = app
             .clone()
             .oneshot(
                 Request::builder()
                     .method(Method::GET)
                     .uri("/api/v1/cluster/status")
+                    .header("authorization", format!("Bearer {admin_token}"))
                     .body(Body::empty())
                     .unwrap(),
             )
@@ -2013,12 +2315,13 @@ mod settings_tests {
         assert_eq!(res.status(), StatusCode::OK);
         assert_eq!(json_body(res).await["role"], json!("worker"));
 
-        // Cache purge -> 200 OK allowed on worker.
+        // Authenticated cache purge -> 200 OK allowed on worker.
         let res = app
             .oneshot(
                 Request::builder()
                     .method(Method::POST)
                     .uri("/api/v1/cache/purge")
+                    .header("authorization", format!("Bearer {admin_token}"))
                     .body(Body::empty())
                     .unwrap(),
             )

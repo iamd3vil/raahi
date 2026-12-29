@@ -1,8 +1,16 @@
 use std::collections::HashMap;
+use std::future::Future;
+use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 
 use serde::{Deserialize, Serialize};
+
+/// Async callback invoked by ACME after inserting a local TLS-ALPN-01 challenge
+/// certificate and before calling `challenge.set_ready()`, allowing clustered
+/// deployments to wait for peer propagation acknowledgements.
+pub type AlpnPropagationBarrier =
+    Arc<dyn Fn(&str) -> Pin<Box<dyn Future<Output = bool> + Send>> + Send + Sync>;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AlpnChallengeCertificate {
@@ -14,6 +22,7 @@ pub struct AlpnChallengeCertificate {
 struct RegistryState {
     local: HashMap<String, AlpnChallengeCertificate>,
     peers: HashMap<String, HashMap<String, AlpnChallengeCertificate>>,
+    propagation_barrier: Option<AlpnPropagationBarrier>,
 }
 
 #[derive(Clone, Default)]
@@ -100,6 +109,31 @@ impl AlpnChallengeRegistry {
             .expect("ACME challenge registry poisoned")
             .peers
             .remove(peer_id);
+    }
+
+    /// Install an optional async propagation barrier invoked before ACME signals
+    /// TLS-ALPN-01 readiness to the CA.
+    pub fn set_propagation_barrier(&self, barrier: AlpnPropagationBarrier) {
+        self.inner
+            .write()
+            .expect("ACME challenge registry poisoned")
+            .propagation_barrier = Some(barrier);
+    }
+
+    /// Wait for a locally inserted TLS-ALPN-01 challenge to propagate to cluster
+    /// peers, if a propagation barrier is installed. Returns `true` immediately
+    /// in standalone mode (no barrier).
+    pub async fn wait_propagated(&self, domain: &str) -> bool {
+        let barrier = self
+            .inner
+            .read()
+            .expect("ACME challenge registry poisoned")
+            .propagation_barrier
+            .clone();
+        match barrier {
+            Some(f) => f(&domain.to_ascii_lowercase()).await,
+            None => true,
+        }
     }
 }
 

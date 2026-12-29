@@ -17,14 +17,19 @@ pub struct RateLimitExport {
 /// Bridge for replicating epoch-aligned rate-limit counters across cluster peers.
 pub trait RateLimitBridge: Send + Sync + 'static {
     fn export_local(&self, max_keys_per_plugin: usize) -> Vec<RateLimitExport>;
-    fn apply_peer(&self, peer_id: &str, plugin_id: i64, epoch: u64, counts: &[(String, u32)]);
+    /// Apply peer counts for `plugin_id`. Returns `true` if the plugin was present
+    /// and accepted the update, or `false` if not yet installed (so gossip retries).
+    fn apply_peer(&self, peer_id: &str, plugin_id: i64, epoch: u64, counts: &[(String, u32)])
+        -> bool;
     fn prune_peer(&self, peer_id: &str);
 }
 
 /// Bridge for replicating login-failure counters across cluster peers.
 pub trait LoginFailureBridge: Send + Sync + 'static {
     fn export_local(&self) -> (u64, Vec<(String, u32)>);
-    fn apply_peer(&self, peer_id: &str, epoch: u64, counts: &[(String, u32)]);
+    /// Apply peer login-failure counts. Returns `true` if the auth subsystem was
+    /// ready and accepted the update, or `false` to retry on the next tick.
+    fn apply_peer(&self, peer_id: &str, epoch: u64, counts: &[(String, u32)]) -> bool;
     fn prune_peer(&self, peer_id: &str);
 }
 
@@ -41,6 +46,14 @@ pub trait AlpnBridge: Send + Sync + 'static {
     fn remove_peer(&self, peer_id: &str);
 }
 
+/// Bridge for replicating revoked stateless cluster session IDs (logout / user delete).
+pub trait SessionRevocationBridge: Send + Sync + 'static {
+    /// Export locally-revoked `(session_id, exp_unix)` pairs not yet expired.
+    fn export_local(&self) -> Vec<(String, u64)>;
+    /// Merge peer-revoked `(session_id, exp_unix)` pairs. Returns `true` if applied.
+    fn apply_peer(&self, peer_id: &str, revocations: &[(String, u64)]) -> bool;
+}
+
 /// No-op [`RateLimitBridge`].
 #[derive(Debug, Default, Clone, Copy)]
 pub struct NoopRateLimitBridge;
@@ -50,7 +63,15 @@ impl RateLimitBridge for NoopRateLimitBridge {
         Vec::new()
     }
 
-    fn apply_peer(&self, _peer_id: &str, _plugin_id: i64, _epoch: u64, _counts: &[(String, u32)]) {}
+    fn apply_peer(
+        &self,
+        _peer_id: &str,
+        _plugin_id: i64,
+        _epoch: u64,
+        _counts: &[(String, u32)],
+    ) -> bool {
+        true
+    }
 
     fn prune_peer(&self, _peer_id: &str) {}
 }
@@ -64,7 +85,9 @@ impl LoginFailureBridge for NoopLoginFailureBridge {
         (0, Vec::new())
     }
 
-    fn apply_peer(&self, _peer_id: &str, _epoch: u64, _counts: &[(String, u32)]) {}
+    fn apply_peer(&self, _peer_id: &str, _epoch: u64, _counts: &[(String, u32)]) -> bool {
+        true
+    }
 
     fn prune_peer(&self, _peer_id: &str) {}
 }
@@ -97,6 +120,20 @@ impl AlpnBridge for NoopAlpnBridge {
     fn remove_peer(&self, _peer_id: &str) {}
 }
 
+/// No-op [`SessionRevocationBridge`].
+#[derive(Debug, Default, Clone, Copy)]
+pub struct NoopSessionRevocationBridge;
+
+impl SessionRevocationBridge for NoopSessionRevocationBridge {
+    fn export_local(&self) -> Vec<(String, u64)> {
+        Vec::new()
+    }
+
+    fn apply_peer(&self, _peer_id: &str, _revocations: &[(String, u64)]) -> bool {
+        true
+    }
+}
+
 /// Bundle of state bridges supplied to [`crate::ClusterService`].
 #[derive(Clone)]
 pub struct ClusterBridges {
@@ -104,6 +141,7 @@ pub struct ClusterBridges {
     pub login_failures: Arc<dyn LoginFailureBridge>,
     pub cache_purge: Arc<dyn CachePurgeBridge>,
     pub alpn: Arc<dyn AlpnBridge>,
+    pub session_revocations: Arc<dyn SessionRevocationBridge>,
 }
 
 impl Default for ClusterBridges {
@@ -113,6 +151,7 @@ impl Default for ClusterBridges {
             login_failures: Arc::new(NoopLoginFailureBridge),
             cache_purge: Arc::new(NoopCachePurgeBridge),
             alpn: Arc::new(NoopAlpnBridge),
+            session_revocations: Arc::new(NoopSessionRevocationBridge),
         }
     }
 }
@@ -135,6 +174,11 @@ impl ClusterBridges {
 
     pub fn with_alpn(mut self, bridge: Arc<dyn AlpnBridge>) -> Self {
         self.alpn = bridge;
+        self
+    }
+
+    pub fn with_session_revocations(mut self, bridge: Arc<dyn SessionRevocationBridge>) -> Self {
+        self.session_revocations = bridge;
         self
     }
 }

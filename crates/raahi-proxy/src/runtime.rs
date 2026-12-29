@@ -239,15 +239,16 @@ impl RuntimeConfig {
     }
 
     /// Apply a peer's exported rate-limit counts idempotently for one plugin.
+    /// Returns `true` if the plugin existed and accepted the update.
     pub fn apply_peer_rate_limits(
         &self,
         peer_id: &str,
         plugin_id: Id,
         epoch: u64,
         counts: &[(String, u32)],
-    ) {
+    ) -> bool {
         self.plugins
-            .apply_peer_rate_limits(peer_id, plugin_id, epoch, counts);
+            .apply_peer_rate_limits(peer_id, plugin_id, epoch, counts)
     }
 
     /// Remove tracked rate-limit state for a departed peer across all plugins.
@@ -405,16 +406,17 @@ impl ConfigHandle {
     }
 
     /// Apply a peer's exported rate-limit counts idempotently for one plugin.
+    /// Returns `true` if the plugin existed and accepted the update.
     pub fn apply_peer_rate_limits(
         &self,
         peer_id: &str,
         plugin_id: Id,
         epoch: u64,
         counts: &[(String, u32)],
-    ) {
+    ) -> bool {
         self.inner
             .load()
-            .apply_peer_rate_limits(peer_id, plugin_id, epoch, counts);
+            .apply_peer_rate_limits(peer_id, plugin_id, epoch, counts)
     }
 
     /// Remove tracked rate-limit state for a departed peer across all plugins.

@@ -1,7 +1,7 @@
-//! Cluster configuration types and secret verification helpers.
+//! Cluster configuration types, key derivation, URL validation, and fail-closed secret verification.
 
 use std::fmt;
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
 use std::str::FromStr;
 use std::time::Duration;
@@ -12,7 +12,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
 
-/// HTTP header carrying the shared cluster secret on internal endpoints.
+/// HTTP header carrying the derived cluster RPC authentication token on internal endpoints.
 pub const CLUSTER_SECRET_HEADER: &str = "X-Raahi-Cluster-Secret";
 
 type HmacSha256 = Hmac<Sha256>;
@@ -59,7 +59,7 @@ impl FromStr for ClusterRole {
 }
 
 /// Configuration for cluster membership, gossip, snapshot sync, and peer RPC.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct ClusterConfig {
     pub role: ClusterRole,
     pub node_id: String,
@@ -72,6 +72,27 @@ pub struct ClusterConfig {
     pub peer_admin_url: Option<String>,
     pub gossip_interval: Duration,
     pub snapshot_cache_path: Option<PathBuf>,
+}
+
+impl fmt::Debug for ClusterConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ClusterConfig")
+            .field("role", &self.role)
+            .field("node_id", &self.node_id)
+            .field("cluster_id", &self.cluster_id)
+            .field("gossip_addr", &self.gossip_addr)
+            .field("advertise_addr", &self.advertise_addr)
+            .field("seeds", &self.seeds)
+            .field(
+                "secret",
+                &self.secret.as_ref().map(|_| "<redacted>"),
+            )
+            .field("primary_url", &self.primary_url)
+            .field("peer_admin_url", &self.peer_admin_url)
+            .field("gossip_interval", &self.gossip_interval)
+            .field("snapshot_cache_path", &self.snapshot_cache_path)
+            .finish()
+    }
 }
 
 impl Default for ClusterConfig {
@@ -98,25 +119,35 @@ impl ClusterConfig {
         self.advertise_addr.or(self.gossip_addr)
     }
 
-    /// Returns the effective cluster secret header value if a non-empty secret is configured.
+    /// Returns the derived internal HTTP RPC token if a non-empty cluster secret is configured.
+    ///
+    /// The raw cluster secret is never sent directly over HTTP; each subsystem
+    /// (gossip AEAD, HTTP RPC, SSO cookies, cluster sessions) uses an independent
+    /// domain-separated key derived via HMAC-SHA256.
+    pub fn rpc_token(&self) -> Option<String> {
+        normalize_secret(self.secret.as_deref())
+            .map(|secret| derive_rpc_token(&self.cluster_id, secret))
+    }
+
+    /// Backwards-compatible alias for [`Self::rpc_token`].
     pub fn cluster_secret_header_value(&self) -> Option<String> {
-        normalize_secret(self.secret.as_deref()).map(ToOwned::to_owned)
+        self.rpc_token()
+    }
+
+    /// Derives the 32-byte ChaCha20-Poly1305 key used by [`crate::EncryptedUdpTransport`].
+    pub fn gossip_aead_key(&self) -> Option<[u8; 32]> {
+        normalize_secret(self.secret.as_deref())
+            .map(|secret| derive_gossip_key(&self.cluster_id, secret))
     }
 
     /// Computes the Chitchat `cluster_id`.
     ///
     /// When a non-empty shared secret is configured, domain-separates the cluster ID
-    /// with a truncated HMAC-SHA256 tag so nodes with a mismatched secret are rejected
-    /// during the Chitchat handshake.
+    /// with a truncated HMAC-SHA256 tag in addition to AEAD datagram encryption.
     pub fn chitchat_cluster_id(&self) -> String {
         match normalize_secret(self.secret.as_deref()) {
             Some(secret) => {
-                let mut mac = HmacSha256::new_from_slice(secret.as_bytes())
-                    .expect("HMAC accepts keys of any length");
-                mac.update(b"raahi-chitchat-v1:");
-                mac.update(self.cluster_id.as_bytes());
-                let digest = mac.finalize().into_bytes();
-                let tag = hex::encode(&digest[..8]);
+                let tag = hex::encode(&hmac_sha256(secret, b"raahi-chitchat-id-v1:", &self.cluster_id)[..8]);
                 format!("{}:{tag}", self.cluster_id)
             }
             None => self.cluster_id.clone(),
@@ -124,14 +155,46 @@ impl ClusterConfig {
     }
 }
 
-/// Constant-time check for `X-Raahi-Cluster-Secret`.
+fn hmac_sha256(secret: &str, domain: &[u8], context: &str) -> [u8; 32] {
+    let mut mac =
+        HmacSha256::new_from_slice(secret.as_bytes()).expect("HMAC accepts keys of any length");
+    mac.update(domain);
+    mac.update(context.as_bytes());
+    let bytes = mac.finalize().into_bytes();
+    let mut out = [0u8; 32];
+    out.copy_from_slice(&bytes);
+    out
+}
+
+/// Derive the 32-byte ChaCha20-Poly1305 key for authenticated/encrypted gossip UDP packets.
+pub fn derive_gossip_key(cluster_id: &str, secret: &str) -> [u8; 32] {
+    hmac_sha256(secret, b"raahi-gossip-aead-v1:", cluster_id)
+}
+
+/// Derive the bearer token sent in `X-Raahi-Cluster-Secret` for internal cluster HTTP RPCs.
+pub fn derive_rpc_token(cluster_id: &str, secret: &str) -> String {
+    hex::encode(hmac_sha256(secret, b"raahi-cluster-rpc-v1:", cluster_id))
+}
+
+/// Derive the 32-byte AEAD key for stateless OIDC flow cookies.
+pub fn derive_sso_key(secret: &str) -> [u8; 32] {
+    hmac_sha256(secret, b"raahi-sso-cookie-v1:", "")
+}
+
+/// Derive the 32-byte AEAD key for stateless cluster admin session cookies.
+pub fn derive_session_key(secret: &str) -> [u8; 32] {
+    hmac_sha256(secret, b"raahi-cluster-session-v1:", "")
+}
+
+/// Fail-closed constant-time verification for `X-Raahi-Cluster-Secret`.
 ///
-/// When `expected` is `None` (or empty), authentication is disabled and this returns `true`.
-pub fn verify_cluster_secret(expected: Option<&str>, got: Option<&str>) -> bool {
-    let Some(expected) = normalize_secret(expected) else {
-        return true;
+/// When `expected_token` is `None` or empty, this ALWAYS returns `false` so
+/// unconfigured endpoints can never accept unauthenticated internal requests.
+pub fn verify_cluster_secret(expected_token: Option<&str>, got: Option<&str>) -> bool {
+    let Some(expected) = normalize_secret(expected_token) else {
+        return false;
     };
-    let Some(got) = got else {
+    let Some(got) = got.filter(|s| !s.is_empty()) else {
         return false;
     };
     // Compare SHA-256 digests in constant time so neither content nor length leaks.
@@ -140,8 +203,58 @@ pub fn verify_cluster_secret(expected: Option<&str>, got: Option<&str>) -> bool 
     expected_hash.ct_eq(&got_hash).into()
 }
 
+/// Validate a peer or primary HTTP base URL.
+///
+/// Requires `http` or `https` scheme, a non-empty host, no embedded credentials,
+/// and no query string or fragment. Returns the normalized URL without trailing slash.
+pub fn validate_peer_url(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    let parsed = url::Url::parse(trimmed).map_err(|e| format!("invalid peer URL '{trimmed}': {e}"))?;
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return Err(format!(
+            "peer URL '{trimmed}' must use http or https scheme"
+        ));
+    }
+    if parsed.host_str().is_none_or(str::is_empty) {
+        return Err(format!("peer URL '{trimmed}' must include a host"));
+    }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err(format!(
+            "peer URL '{trimmed}' must not embed credentials"
+        ));
+    }
+    if parsed.query().is_some() || parsed.fragment().is_some() {
+        return Err(format!(
+            "peer URL '{trimmed}' must not contain a query string or fragment"
+        ));
+    }
+    Ok(parsed.as_str().trim_end_matches('/').to_string())
+}
+
+/// Returns `true` if `raw` points to a loopback host (`localhost`, `127.0.0.0/8`, `::1`).
+pub fn is_loopback_url(raw: &str) -> bool {
+    let Ok(parsed) = url::Url::parse(raw.trim()) else {
+        return false;
+    };
+    let Some(host) = parsed.host_str() else {
+        return false;
+    };
+    if host.eq_ignore_ascii_case("localhost") {
+        return true;
+    }
+    let clean = host.trim_start_matches('[').trim_end_matches(']');
+    clean.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback())
+}
+
 fn normalize_secret(secret: Option<&str>) -> Option<&str> {
     secret.filter(|s| !s.is_empty())
+}
+
+/// Generates a random 128-bit hex incarnation identifier.
+pub fn random_incarnation() -> String {
+    let mut rnd = [0u8; 16];
+    rand::rng().fill_bytes(&mut rnd);
+    hex::encode(rnd)
 }
 
 /// Generates a default node identifier from the local hostname and a short random hex suffix.
@@ -187,14 +300,55 @@ mod tests {
     }
 
     #[test]
-    fn secret_verification_is_exact_and_optional() {
-        assert!(verify_cluster_secret(None, None));
-        assert!(verify_cluster_secret(None, Some("anything")));
-        assert!(verify_cluster_secret(Some(""), None));
+    fn secret_verification_fails_closed_when_unconfigured() {
+        assert!(!verify_cluster_secret(None, None));
+        assert!(!verify_cluster_secret(None, Some("anything")));
+        assert!(!verify_cluster_secret(Some(""), None));
+        assert!(!verify_cluster_secret(Some(""), Some("")));
         assert!(verify_cluster_secret(Some("s3cr3t"), Some("s3cr3t")));
         assert!(!verify_cluster_secret(Some("s3cr3t"), None));
         assert!(!verify_cluster_secret(Some("s3cr3t"), Some("s3cr3T")));
         assert!(!verify_cluster_secret(Some("s3cr3t"), Some("short")));
+    }
+
+    #[test]
+    fn derived_keys_are_domain_separated_and_redacted_in_debug() {
+        let cfg = ClusterConfig {
+            secret: Some("super-secret-value".into()),
+            ..ClusterConfig::default()
+        };
+        let dbg = format!("{cfg:?}");
+        assert!(!dbg.contains("super-secret-value"));
+        assert!(dbg.contains("<redacted>"));
+
+        let rpc = cfg.rpc_token().unwrap();
+        assert_ne!(rpc, "super-secret-value");
+        let gossip_key = derive_gossip_key("raahi", "super-secret-value");
+        let sso_key = derive_sso_key("super-secret-value");
+        let sess_key = derive_session_key("super-secret-value");
+        assert_ne!(gossip_key, sso_key);
+        assert_ne!(gossip_key, sess_key);
+        assert_ne!(sso_key, sess_key);
+    }
+
+    #[test]
+    fn peer_url_validation_rejects_bad_schemes_and_credentials() {
+        assert_eq!(
+            validate_peer_url("https://10.0.0.1:9100/").unwrap(),
+            "https://10.0.0.1:9100"
+        );
+        assert_eq!(
+            validate_peer_url("http://127.0.0.1:9100").unwrap(),
+            "http://127.0.0.1:9100"
+        );
+        assert!(validate_peer_url("ftp://10.0.0.1:9100").is_err());
+        assert!(validate_peer_url("http://user:pass@10.0.0.1:9100").is_err());
+        assert!(validate_peer_url("http://10.0.0.1:9100?a=b").is_err());
+        assert!(validate_peer_url("not-a-url").is_err());
+        assert!(is_loopback_url("http://127.0.0.1:9100"));
+        assert!(is_loopback_url("http://localhost:9100"));
+        assert!(is_loopback_url("http://[::1]:9100"));
+        assert!(!is_loopback_url("http://10.0.0.1:9100"));
     }
 
     #[test]
