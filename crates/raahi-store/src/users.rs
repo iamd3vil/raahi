@@ -9,7 +9,7 @@ use sqlx::sqlite::SqliteRow;
 use crate::rows::parse_dt;
 use crate::{Store, StoreError};
 
-fn map_user(r: &SqliteRow) -> User {
+pub(crate) fn map_user(r: &SqliteRow) -> User {
     User {
         id: r.get("id"),
         email: r.get("email"),

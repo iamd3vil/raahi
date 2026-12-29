@@ -14,10 +14,13 @@ use axum::http::{HeaderMap, HeaderValue};
 use axum::response::{IntoResponse, Redirect, Response};
 use chacha20poly1305::aead::{Aead, KeyInit};
 use chacha20poly1305::{ChaCha20Poly1305, Nonce};
-use raahi_core::{SsoConfig, User};
+use raahi_core::SsoConfig;
 use serde::{Deserialize, Serialize};
 
-use crate::auth::{cookie_value, is_https, random_hex, start_session};
+use crate::auth::{
+    MintedClusterSession, SESSION_TTL_SECS, cookie_value, is_https, random_hex, session_cookie,
+    start_session,
+};
 use crate::error::{ApiError, ApiResult};
 use crate::{AppState, digest_eq};
 
@@ -278,12 +281,17 @@ pub fn verify_id_token(
     Ok(data.claims)
 }
 
-/// Map verified claims to a local user, auto-provisioning when configured.
+/// Map verified claims to a user and produce the `Set-Cookie` header value.
 ///
-/// On Worker nodes, checks the replicated user directory first; if the user is
-/// new and auto-provisioning is enabled, delegates user creation to the Primary
-/// over `/internal/cluster/sso/resolve` so SQLite remains single-writer.
-async fn resolve_user(s: &AppState, cfg: &SsoConfig, claims: &IdClaims) -> Result<User, String> {
+/// On Worker nodes, ALWAYS delegates user resolution and durable session minting
+/// to Primary's `/internal/cluster/sso/resolve` so sessions are persisted in
+/// Primary's SQLite and immediately usable on both Worker and Primary.
+async fn resolve_and_start_session(
+    s: &AppState,
+    headers: &HeaderMap,
+    cfg: &SsoConfig,
+    claims: &IdClaims,
+) -> Result<String, String> {
     let email = claims
         .email
         .as_deref()
@@ -294,19 +302,8 @@ async fn resolve_user(s: &AppState, cfg: &SsoConfig, claims: &IdClaims) -> Resul
         return Err("the identity provider reports this email as unverified".into());
     }
     if s.cluster.role() == raahi_cluster::ClusterRole::Worker {
-        if let Some(u) = s.auth.find_replicated_user_by_email(email) {
-            return Ok(u);
-        }
-        let Some(role) = cfg.auto_provision_role else {
-            return Err(format!(
-                "no Raahi account for {email}; ask an admin to add you"
-            ));
-        };
-        if !cfg.domain_allowed(email) {
-            return Err(format!("{email} is not in an allowed domain"));
-        }
         let Some(primary_url) = s.primary_url.as_deref() else {
-            return Err("worker has no primary_url configured for SSO provisioning".into());
+            return Err("worker has no primary_url configured for SSO sign-in".into());
         };
         let name = claims
             .name
@@ -320,7 +317,7 @@ async fn resolve_user(s: &AppState, cfg: &SsoConfig, claims: &IdClaims) -> Resul
         let mut req = s.auth.http.post(&url).json(&serde_json::json!({
             "email": email,
             "name": name.trim(),
-            "role": role,
+            "role": cfg.auto_provision_role.unwrap_or(raahi_core::Role::Viewer),
         }));
         if let Some(token) = s.cluster_rpc_token.as_deref() {
             req = req.header(raahi_cluster::CLUSTER_SECRET_HEADER, token);
@@ -331,49 +328,61 @@ async fn resolve_user(s: &AppState, cfg: &SsoConfig, claims: &IdClaims) -> Resul
             .map_err(|e| format!("primary SSO user resolution failed: {e}"))?;
         if !resp.status().is_success() {
             return Err(format!(
-                "primary rejected SSO user provisioning ({})",
+                "primary rejected SSO sign-in ({})",
                 resp.status()
             ));
         }
-        let user: User = resp
+        let minted: MintedClusterSession = resp
             .json()
             .await
-            .map_err(|e| format!("invalid user response from primary: {e}"))?;
-        return Ok(user);
+            .map_err(|e| format!("invalid SSO session response from primary: {e}"))?;
+        s.auth.register_local_cluster_session(
+            minted.sid_hash,
+            minted.user.id,
+            minted.expires_at_unix,
+            minted.user,
+            minted.primary_incarnation,
+            minted.cert_version,
+        );
+        return Ok(session_cookie(headers, &minted.session_token, SESSION_TTL_SECS));
     }
 
-    if let Some(u) = s
+    let user = if let Some(u) = s
         .store
         .get_user_by_email(email)
         .await
         .map_err(|e| e.to_string())?
     {
-        return Ok(u);
-    }
-    let Some(role) = cfg.auto_provision_role else {
-        return Err(format!(
-            "no Raahi account for {email}; ask an admin to add you"
-        ));
+        u
+    } else {
+        let Some(role) = cfg.auto_provision_role else {
+            return Err(format!(
+                "no Raahi account for {email}; ask an admin to add you"
+            ));
+        };
+        if !cfg.domain_allowed(email) {
+            return Err(format!("{email} is not in an allowed domain"));
+        }
+        let name = claims
+            .name
+            .clone()
+            .or_else(|| claims.preferred_username.clone())
+            .unwrap_or_default();
+        let user = s
+            .store
+            .create_user(email, name.trim(), role, None)
+            .await
+            .map_err(|e| e.to_string())?;
+        s.auth
+            .has_users
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        crate::notify_auth_changed(s).await;
+        tracing::info!("sso: auto-provisioned {} as {}", user.email, role.as_str());
+        user
     };
-    if !cfg.domain_allowed(email) {
-        return Err(format!("{email} is not in an allowed domain"));
-    }
-    let name = claims
-        .name
-        .clone()
-        .or_else(|| claims.preferred_username.clone())
-        .unwrap_or_default();
-    let user = s
-        .store
-        .create_user(email, name.trim(), role, None)
+    start_session(s, headers, &user)
         .await
-        .map_err(|e| e.to_string())?;
-    s.auth
-        .has_users
-        .store(true, std::sync::atomic::Ordering::Relaxed);
-    crate::notify_auth_changed(s).await;
-    tracing::info!("sso: auto-provisioned {} as {}", user.email, role.as_str());
-    Ok(user)
+        .map_err(|e| format!("could not create a session: {e:?}"))
 }
 
 /// Provider redirect target: exchange the code, verify the id_token, sign in.
@@ -413,14 +422,8 @@ async fn callback_inner(s: &AppState, headers: &HeaderMap, q: CallbackQuery) -> 
     };
 
     match complete(s, &cfg, &flow, &code).await {
-        Ok(claims) => match resolve_user(s, &cfg, &claims).await {
-            Ok(user) => match start_session(s, headers, &user).await {
-                Ok(cookie) => ([(SET_COOKIE, cookie)], Redirect::to("/")).into_response(),
-                Err(e) => {
-                    tracing::error!("sso: session create failed: {e:?}");
-                    ui_error("could not create a session")
-                }
-            },
+        Ok(claims) => match resolve_and_start_session(s, headers, &cfg, &claims).await {
+            Ok(cookie) => ([(SET_COOKIE, cookie)], Redirect::to("/")).into_response(),
             Err(msg) => ui_error(&msg),
         },
         Err(msg) => {
@@ -564,16 +567,30 @@ mod tests {
             None,
             false,
             None,
+            "cluster-a",
             Some("shared-cluster-secret"),
         );
         let node_b = crate::auth::AuthState::with_cluster_secret(
             None,
             false,
             None,
+            "cluster-a",
             Some("shared-cluster-secret"),
         );
-        let other =
-            crate::auth::AuthState::with_cluster_secret(None, false, None, Some("wrong-secret"));
+        let other = crate::auth::AuthState::with_cluster_secret(
+            None,
+            false,
+            None,
+            "cluster-a",
+            Some("wrong-secret"),
+        );
+        let other_cluster = crate::auth::AuthState::with_cluster_secret(
+            None,
+            false,
+            None,
+            "cluster-b",
+            Some("shared-cluster-secret"),
+        );
 
         let now = 1_700_000_000;
         let flow = SealedLogin {
@@ -592,8 +609,9 @@ mod tests {
         assert!(digest_eq(&opened.state, "state-123"));
         assert!(!digest_eq(&opened.state, "wrong-state"));
 
-        // Different secret fails authentication.
+        // Different secret or different cluster_id fails authentication (R2-11).
         assert!(open_flow(other.sso_cookie_key(), &token, now).is_err());
+        assert!(open_flow(other_cluster.sso_cookie_key(), &token, now).is_err());
 
         // Expired token fails.
         assert!(open_flow(node_b.sso_cookie_key(), &token, now + FLOW_TTL_SECS).is_err());

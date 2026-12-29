@@ -1,21 +1,27 @@
-//! Primary → Worker snapshot pull, secure local disk cache, and SSE + gossip change listener.
+//! Primary → Worker snapshot pull, authenticated encrypted disk cache, and SSE + gossip listener.
 
 use std::fs::OpenOptions;
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
-use std::time::Duration;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, RwLock};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use async_trait::async_trait;
+use chacha20poly1305::aead::{Aead, KeyInit, Payload};
+use chacha20poly1305::{ChaCha20Poly1305, Key, Nonce};
 use pingora::server::ShutdownWatch;
 use pingora::services::background::BackgroundService;
 use rand::RngCore;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use thiserror::Error;
 use tokio::sync::{mpsc, watch};
 use tracing::{debug, info, warn};
 
-use crate::config::CLUSTER_SECRET_HEADER;
+use crate::config::{
+    CLUSTER_SECRET_HEADER, HEADER_CERT_VERSION, HEADER_CONFIG_VERSION, HEADER_INCARNATION,
+};
 use crate::gossip::{ClusterHandle, PrimaryVersionSignal};
 
 const DEFAULT_FALLBACK_POLL_INTERVAL: Duration = Duration::from_secs(30);
@@ -24,12 +30,48 @@ const SSE_INITIAL_BACKOFF: Duration = Duration::from_millis(250);
 const SSE_MAX_BACKOFF: Duration = Duration::from_secs(30);
 const SSE_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
 
+/// Default maximum age accepted for a cached snapshot on disk (24 hours).
+pub const DEFAULT_MAX_CACHE_AGE: Duration = Duration::from_secs(24 * 60 * 60);
+
 /// Maximum snapshot HTTP response body size (32 MiB).
 pub const MAX_SNAPSHOT_BYTES: usize = 32 * 1024 * 1024;
 /// Maximum buffered SSE line length (64 KiB).
 const MAX_SSE_LINE_BYTES: usize = 64 * 1024;
 /// Maximum accumulated SSE event payload size (256 KiB).
 const MAX_SSE_EVENT_BYTES: usize = 256 * 1024;
+
+const CACHE_MAGIC: &[u8; 4] = b"RHC1";
+const CACHE_NONCE_LEN: usize = 12;
+
+/// Shared observable sync status exposed in `/api/v1/cluster/status` and `/readyz`.
+#[derive(Debug, Default)]
+pub struct SnapshotSyncStatus {
+    pub consecutive_failures: AtomicU64,
+    pub last_sync_unix: AtomicU64,
+    pub last_snapshot_bytes: AtomicU64,
+    pub last_error: RwLock<Option<String>>,
+}
+
+impl SnapshotSyncStatus {
+    pub fn record_success(&self, bytes: usize) {
+        self.consecutive_failures.store(0, Ordering::Release);
+        self.last_sync_unix.store(now_unix_secs(), Ordering::Release);
+        if bytes > 0 {
+            self.last_snapshot_bytes
+                .store(bytes as u64, Ordering::Release);
+        }
+        if let Ok(mut e) = self.last_error.write() {
+            *e = None;
+        }
+    }
+
+    pub fn record_failure(&self, err: &str) {
+        self.consecutive_failures.fetch_add(1, Ordering::AcqRel);
+        if let Ok(mut e) = self.last_error.write() {
+            *e = Some(err.to_string());
+        }
+    }
+}
 
 /// Result returned by [`SnapshotApplier::apply_snapshot_json`].
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -41,9 +83,19 @@ pub struct AppliedSnapshot {
     pub changed: bool,
 }
 
-/// Applies a JSON-encoded cluster snapshot received from the Primary (or local cache).
+/// Applies a JSON-encoded cluster snapshot received from the Primary (or authenticated cache).
 pub trait SnapshotApplier: Send + Sync + 'static {
     fn apply_snapshot_json(&self, bytes: &[u8]) -> Result<AppliedSnapshot, String>;
+
+    /// Update Worker advertised revision metadata when Primary returns `304 Not Modified`
+    /// with newer revision headers (R2-13) without rebuilding runtime or purging cache.
+    fn apply_not_modified_versions(
+        &self,
+        _incarnation: &str,
+        _config_version: u64,
+        _cert_version: u64,
+    ) {
+    }
 }
 
 #[derive(Debug, Error)]
@@ -56,6 +108,8 @@ pub enum SnapshotSyncError {
     Oversized(usize),
     #[error("failed to apply snapshot: {0}")]
     Apply(String),
+    #[error("cached snapshot rejected: {0}")]
+    InvalidCache(String),
     #[error("snapshot cache io error: {0}")]
     Io(#[from] std::io::Error),
 }
@@ -63,7 +117,11 @@ pub enum SnapshotSyncError {
 /// Outcome of a single snapshot pull attempt.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PullOutcome {
-    NotModified,
+    NotModified {
+        incarnation: Option<String>,
+        config_version: Option<u64>,
+        cert_version: Option<u64>,
+    },
     Applied {
         snapshot: AppliedSnapshot,
         etag: Option<String>,
@@ -77,15 +135,99 @@ enum SseSignal {
     Refresh,
 }
 
+/// Authenticated cache envelope settings binding disk caches to `(cluster_id, primary_url, key, max_age)`.
+#[derive(Clone)]
+pub struct CacheAuthConfig {
+    pub cluster_id: String,
+    pub primary_url: String,
+    pub cache_key: [u8; 32],
+    pub max_age: Duration,
+}
+
+#[derive(Serialize, Deserialize)]
+struct CacheEnvelopeInner {
+    saved_at_unix: u64,
+    snapshot_bytes: Vec<u8>,
+}
+
+fn cache_aad(cluster_id: &str, primary_url: &str) -> Vec<u8> {
+    format!("raahi-cache-v1:{cluster_id}:{}", primary_url.trim_end_matches('/')).into_bytes()
+}
+
+/// Encrypt and authenticate `snapshot_bytes` for disk persistence (R2-5).
+pub fn seal_cache_envelope(cfg: &CacheAuthConfig, snapshot_bytes: &[u8]) -> Result<Vec<u8>, String> {
+    let inner = CacheEnvelopeInner {
+        saved_at_unix: now_unix_secs(),
+        snapshot_bytes: snapshot_bytes.to_vec(),
+    };
+    let plaintext = serde_json::to_vec(&inner).map_err(|e| format!("encode cache envelope: {e}"))?;
+    let mut nonce = [0u8; CACHE_NONCE_LEN];
+    rand::rng().fill_bytes(&mut nonce);
+    let cipher = ChaCha20Poly1305::new(Key::from_slice(&cfg.cache_key));
+    let aad = cache_aad(&cfg.cluster_id, &cfg.primary_url);
+    let ciphertext = cipher
+        .encrypt(
+            Nonce::from_slice(&nonce),
+            Payload {
+                msg: &plaintext,
+                aad: &aad,
+            },
+        )
+        .map_err(|_| "AEAD encrypt cache envelope failed".to_string())?;
+    let mut out = Vec::with_capacity(CACHE_MAGIC.len() + CACHE_NONCE_LEN + ciphertext.len());
+    out.extend_from_slice(CACHE_MAGIC);
+    out.extend_from_slice(&nonce);
+    out.extend_from_slice(&ciphertext);
+    Ok(out)
+}
+
+/// Verify and decrypt a disk cache envelope, checking cluster/primary binding and age (R2-5).
+pub fn open_cache_envelope(cfg: &CacheAuthConfig, raw: &[u8]) -> Result<Vec<u8>, String> {
+    if raw.len() <= CACHE_MAGIC.len() + CACHE_NONCE_LEN || &raw[..CACHE_MAGIC.len()] != CACHE_MAGIC
+    {
+        return Err("unauthenticated or malformed cache file (missing RHC1 envelope)".into());
+    }
+    let nonce = Nonce::from_slice(&raw[CACHE_MAGIC.len()..CACHE_MAGIC.len() + CACHE_NONCE_LEN]);
+    let ciphertext = &raw[CACHE_MAGIC.len() + CACHE_NONCE_LEN..];
+    let cipher = ChaCha20Poly1305::new(Key::from_slice(&cfg.cache_key));
+    let aad = cache_aad(&cfg.cluster_id, &cfg.primary_url);
+    let plaintext = cipher
+        .decrypt(
+            nonce,
+            Payload {
+                msg: ciphertext,
+                aad: &aad,
+            },
+        )
+        .map_err(|_| {
+            "cache envelope authentication failed (wrong cluster secret, cluster ID, or primary URL)"
+                .to_string()
+        })?;
+    let inner: CacheEnvelopeInner =
+        serde_json::from_slice(&plaintext).map_err(|e| format!("corrupt cache payload: {e}"))?;
+    let now = now_unix_secs();
+    let age_secs = now.saturating_sub(inner.saved_at_unix);
+    if age_secs > cfg.max_age.as_secs() {
+        return Err(format!(
+            "cached snapshot expired (age {age_secs}s exceeds max {}s)",
+            cfg.max_age.as_secs()
+        ));
+    }
+    Ok(inner.snapshot_bytes)
+}
+
 /// Background service that keeps a Worker node's config/certs synced with the Primary.
 pub struct SnapshotSyncService {
     primary_url: String,
     rpc_token: Option<String>,
     cache_path: Option<PathBuf>,
+    cache_auth: Option<CacheAuthConfig>,
     cluster: ClusterHandle,
     applier: Arc<dyn SnapshotApplier>,
     fallback_poll_interval: Duration,
     http: reqwest::Client,
+    initial_state: Option<(AppliedSnapshot, Option<String>)>,
+    status: Arc<SnapshotSyncStatus>,
 }
 
 impl SnapshotSyncService {
@@ -100,16 +242,40 @@ impl SnapshotSyncService {
             .timeout(DEFAULT_REQUEST_TIMEOUT)
             .redirect(reqwest::redirect::Policy::none())
             .build()
-            .unwrap_or_else(|_| reqwest::Client::new());
+            .expect("snapshot sync reqwest client with no-redirect policy");
         Self {
             primary_url: primary_url.trim_end_matches('/').to_string(),
             rpc_token: rpc_token.filter(|s| !s.is_empty()),
             cache_path,
+            cache_auth: None,
             cluster,
             applier,
             fallback_poll_interval: DEFAULT_FALLBACK_POLL_INTERVAL,
             http,
+            initial_state: None,
+            status: Arc::new(SnapshotSyncStatus::default()),
         }
+    }
+
+    pub fn with_cache_auth(mut self, auth: CacheAuthConfig) -> Self {
+        self.cache_auth = Some(auth);
+        self
+    }
+
+    /// Pass state already applied during startup bootstrap so the background sync
+    /// loop NEVER reloads a stale disk cache over a newer network snapshot (R2-6).
+    pub fn with_initial_state(
+        mut self,
+        applied: AppliedSnapshot,
+        etag: Option<String>,
+    ) -> Self {
+        self.initial_state = Some((applied, etag));
+        self
+    }
+
+    pub fn with_status(mut self, status: Arc<SnapshotSyncStatus>) -> Self {
+        self.status = status;
+        self
     }
 
     pub fn with_fallback_poll_interval(mut self, interval: Duration) -> Self {
@@ -117,7 +283,8 @@ impl SnapshotSyncService {
         self
     }
 
-    /// Loads and applies the cached snapshot from disk, if configured and present.
+    /// Loads, verifies (AEAD envelope + cluster/primary binding + max age when configured),
+    /// and applies the cached snapshot from disk.
     pub fn load_cached_snapshot(&self) -> Result<Option<AppliedSnapshot>, SnapshotSyncError> {
         let Some(path) = self.cache_path.as_deref() else {
             return Ok(None);
@@ -126,25 +293,33 @@ impl SnapshotSyncService {
             return Ok(None);
         }
         let meta = std::fs::metadata(path)?;
-        if meta.len() as usize > MAX_SNAPSHOT_BYTES {
+        if meta.len() as usize > MAX_SNAPSHOT_BYTES + 1024 {
             return Err(SnapshotSyncError::Oversized(MAX_SNAPSHOT_BYTES));
         }
-        let bytes = std::fs::read(path)?;
+        let raw = std::fs::read(path)?;
+        let json_bytes = match &self.cache_auth {
+            Some(cfg) => open_cache_envelope(cfg, &raw).map_err(SnapshotSyncError::InvalidCache)?,
+            None => raw,
+        };
+        if json_bytes.len() > MAX_SNAPSHOT_BYTES {
+            return Err(SnapshotSyncError::Oversized(MAX_SNAPSHOT_BYTES));
+        }
         let applied = self
             .applier
-            .apply_snapshot_json(&bytes)
+            .apply_snapshot_json(&json_bytes)
             .map_err(SnapshotSyncError::Apply)?;
+        self.status.record_success(json_bytes.len());
         info!(
             path = %path.display(),
             config_version = applied.config_version,
             cert_version = applied.cert_version,
-            "loaded cached cluster snapshot"
+            "loaded verified cached cluster snapshot"
         );
         Ok(Some(applied))
     }
 
     /// Pulls a snapshot from Primary (sending `If-None-Match` when `etag` is known),
-    /// applies it if modified, and atomically updates the disk cache only on change.
+    /// applies it if modified, and atomically persists an authenticated cache envelope.
     pub async fn pull_if_modified(
         &self,
         etag: Option<&str>,
@@ -157,18 +332,55 @@ impl SnapshotSyncService {
         if let Some(tag) = etag {
             req = req.header(reqwest::header::IF_NONE_MATCH, tag);
         }
-        let mut resp = req.send().await?;
+        let mut resp = match req.send().await {
+            Ok(r) => r,
+            Err(err) => {
+                self.status.record_failure(&err.to_string());
+                return Err(SnapshotSyncError::Http(err));
+            }
+        };
         if resp.status() == reqwest::StatusCode::NOT_MODIFIED {
+            let incarnation = resp
+                .headers()
+                .get(HEADER_INCARNATION)
+                .and_then(|v| v.to_str().ok())
+                .map(ToOwned::to_owned);
+            let config_version = resp
+                .headers()
+                .get(HEADER_CONFIG_VERSION)
+                .and_then(|v| v.to_str().ok())
+                .and_then(|s| s.parse::<u64>().ok());
+            let cert_version = resp
+                .headers()
+                .get(HEADER_CERT_VERSION)
+                .and_then(|v| v.to_str().ok())
+                .and_then(|s| s.parse::<u64>().ok());
+            if let (Some(cfg_v), Some(cert_v)) = (config_version, cert_version) {
+                self.applier.apply_not_modified_versions(
+                    incarnation.as_deref().unwrap_or(""),
+                    cfg_v,
+                    cert_v,
+                );
+            }
+            self.status.record_success(0);
             debug!("cluster snapshot unchanged (304 Not Modified)");
-            return Ok(PullOutcome::NotModified);
+            return Ok(PullOutcome::NotModified {
+                incarnation,
+                config_version,
+                cert_version,
+            });
         }
         if !resp.status().is_success() {
-            return Err(SnapshotSyncError::Status(resp.status()));
+            let err = SnapshotSyncError::Status(resp.status());
+            self.status.record_failure(&err.to_string());
+            return Err(err);
         }
         if let Some(len) = resp.content_length()
             && len as usize > MAX_SNAPSHOT_BYTES
         {
-            return Err(SnapshotSyncError::Oversized(MAX_SNAPSHOT_BYTES));
+            let err = SnapshotSyncError::Oversized(MAX_SNAPSHOT_BYTES);
+            self.status.record_failure(&err.to_string());
+            return Err(err);
         }
         let new_etag = resp
             .headers()
@@ -179,21 +391,40 @@ impl SnapshotSyncService {
         let mut bytes = Vec::new();
         while let Some(chunk) = resp.chunk().await? {
             if bytes.len().saturating_add(chunk.len()) > MAX_SNAPSHOT_BYTES {
-                return Err(SnapshotSyncError::Oversized(MAX_SNAPSHOT_BYTES));
+                let err = SnapshotSyncError::Oversized(MAX_SNAPSHOT_BYTES);
+                self.status.record_failure(&err.to_string());
+                return Err(err);
             }
             bytes.extend_from_slice(&chunk);
         }
 
-        let applied = self
-            .applier
-            .apply_snapshot_json(&bytes)
-            .map_err(SnapshotSyncError::Apply)?;
+        let applied = match self.applier.apply_snapshot_json(&bytes) {
+            Ok(v) => v,
+            Err(e) => {
+                self.status.record_failure(&e);
+                return Err(SnapshotSyncError::Apply(e));
+            }
+        };
+
+        self.status.record_success(bytes.len());
 
         if applied.changed
             && let Some(path) = self.cache_path.as_deref()
-            && let Err(err) = write_atomic(path, &bytes)
         {
-            warn!(path = %path.display(), error = %err, "failed to write snapshot cache file");
+            let to_write = match &self.cache_auth {
+                Some(cfg) => seal_cache_envelope(cfg, &bytes),
+                None => Ok(bytes),
+            };
+            match to_write {
+                Ok(encoded) => {
+                    if let Err(err) = write_atomic(path, &encoded) {
+                        warn!(path = %path.display(), error = %err, "failed to write snapshot cache file");
+                    }
+                }
+                Err(err) => {
+                    warn!(path = %path.display(), error = %err, "failed to seal snapshot cache envelope");
+                }
+            }
         }
 
         debug!(
@@ -209,37 +440,39 @@ impl SnapshotSyncService {
         })
     }
 
-    /// Unconditional snapshot pull (used for startup bootstrap and tests).
-    pub async fn pull_and_apply(&self) -> Result<AppliedSnapshot, SnapshotSyncError> {
+    /// Unconditional snapshot pull returning both applied state and ETag.
+    pub async fn pull_and_apply(&self) -> Result<(AppliedSnapshot, Option<String>), SnapshotSyncError> {
         match self.pull_if_modified(None).await? {
-            PullOutcome::Applied { snapshot, .. } => Ok(snapshot),
-            PullOutcome::NotModified => Ok(AppliedSnapshot::default()),
+            PullOutcome::Applied { snapshot, etag } => Ok((snapshot, etag)),
+            PullOutcome::NotModified { .. } => Ok((AppliedSnapshot::default(), None)),
         }
     }
 
     /// Runs the snapshot sync loop until `shutdown` signals true.
     pub async fn run(&self, mut shutdown: watch::Receiver<bool>) {
-        let mut applied = match self.load_cached_snapshot() {
-            Ok(Some(v)) => v,
-            Ok(None) => AppliedSnapshot::default(),
-            Err(err) => {
-                warn!(error = %err, "failed to load cached cluster snapshot");
-                AppliedSnapshot::default()
+        // If startup bootstrap already applied an authoritative snapshot, keep it
+        // and NEVER roll back by reloading an older disk cache (R2-6).
+        let (mut applied, mut last_etag) = match &self.initial_state {
+            Some((a, tag)) => (a.clone(), tag.clone()),
+            None => {
+                let cached = match self.load_cached_snapshot() {
+                    Ok(Some(v)) => v,
+                    Ok(None) => AppliedSnapshot::default(),
+                    Err(err) => {
+                        warn!(error = %err, "failed to load cached cluster snapshot");
+                        AppliedSnapshot::default()
+                    }
+                };
+                match self.pull_if_modified(None).await {
+                    Ok(PullOutcome::Applied { snapshot, etag }) => (snapshot, etag),
+                    Ok(PullOutcome::NotModified { .. }) => (cached, None),
+                    Err(err) => {
+                        warn!(primary_url = %self.primary_url, error = %err, "initial snapshot pull failed");
+                        (cached, None)
+                    }
+                }
             }
         };
-        let mut last_etag: Option<String> = None;
-
-        // Initial pull from Primary (non-fatal if temporarily unreachable).
-        match self.pull_if_modified(None).await {
-            Ok(PullOutcome::Applied { snapshot, etag }) => {
-                applied = snapshot;
-                last_etag = etag;
-            }
-            Ok(PullOutcome::NotModified) => {}
-            Err(err) => {
-                warn!(primary_url = %self.primary_url, error = %err, "initial snapshot pull failed");
-            }
-        }
 
         let (sse_tx, mut sse_rx) = mpsc::channel::<SseSignal>(32);
         let sse_url = format!("{}/internal/cluster/events", self.primary_url);
@@ -269,7 +502,9 @@ impl SnapshotSyncService {
                                 applied = snapshot;
                                 last_etag = etag;
                             }
-                            Ok(PullOutcome::NotModified) => {}
+                            Ok(PullOutcome::NotModified { incarnation, config_version, cert_version }) => {
+                                update_applied_from_304(&mut applied, incarnation, config_version, cert_version);
+                            }
                             Err(err) => warn!(error = %err, "snapshot pull after SSE event failed"),
                         }
                     }
@@ -288,7 +523,9 @@ impl SnapshotSyncService {
                                     applied = snapshot;
                                     last_etag = etag;
                                 }
-                                Ok(PullOutcome::NotModified) => {}
+                                Ok(PullOutcome::NotModified { incarnation, config_version, cert_version }) => {
+                                    update_applied_from_304(&mut applied, incarnation, config_version, cert_version);
+                                }
                                 Err(err) => warn!(error = %err, "snapshot pull after gossip version update failed"),
                             }
                         }
@@ -300,7 +537,9 @@ impl SnapshotSyncService {
                             applied = snapshot;
                             last_etag = etag;
                         }
-                        Ok(PullOutcome::NotModified) => {}
+                        Ok(PullOutcome::NotModified { incarnation, config_version, cert_version }) => {
+                            update_applied_from_304(&mut applied, incarnation, config_version, cert_version);
+                        }
                         Err(err) => debug!(error = %err, "periodic snapshot poll failed"),
                     }
                 }
@@ -316,11 +555,37 @@ impl SnapshotSyncService {
     }
 }
 
+fn update_applied_from_304(
+    applied: &mut AppliedSnapshot,
+    incarnation: Option<String>,
+    config_version: Option<u64>,
+    cert_version: Option<u64>,
+) {
+    if let Some(inc) = incarnation
+        && !inc.is_empty()
+    {
+        applied.incarnation = inc;
+    }
+    if let Some(cfg_v) = config_version {
+        applied.config_version = cfg_v;
+    }
+    if let Some(cert_v) = cert_version {
+        applied.cert_version = cert_v;
+    }
+}
+
 fn needs_pull(applied: &AppliedSnapshot, sig: &PrimaryVersionSignal) -> bool {
     if !sig.incarnation.is_empty() && sig.incarnation != applied.incarnation {
         return true;
     }
     sig.config_version > applied.config_version || sig.cert_version > applied.cert_version
+}
+
+fn now_unix_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
 }
 
 #[async_trait]
@@ -336,12 +601,11 @@ async fn run_sse_listener(
     tx: mpsc::Sender<SseSignal>,
     mut shutdown: watch::Receiver<bool>,
 ) {
-    // Dedicated client with connect timeout, no redirects, and per-chunk idle timeout below.
     let client = reqwest::Client::builder()
         .connect_timeout(DEFAULT_REQUEST_TIMEOUT)
         .redirect(reqwest::redirect::Policy::none())
         .build()
-        .unwrap_or_else(|_| reqwest::Client::new());
+        .expect("SSE reqwest client with no-redirect policy");
 
     let mut backoff = SSE_INITIAL_BACKOFF;
 
@@ -357,13 +621,14 @@ async fn run_sse_listener(
             req = req.header(CLUSTER_SECRET_HEADER, token);
         }
 
+        // Bound header wait with DEFAULT_REQUEST_TIMEOUT so stalled headers cannot hang SSE.
         let resp_res = tokio::select! {
-            r = req.send() => r,
+            r = tokio::time::timeout(DEFAULT_REQUEST_TIMEOUT, req.send()) => r,
             _ = shutdown.changed() => return,
         };
 
         match resp_res {
-            Ok(mut resp) if resp.status().is_success() => {
+            Ok(Ok(mut resp)) if resp.status().is_success() => {
                 backoff = SSE_INITIAL_BACKOFF;
                 let mut buf = String::new();
                 let mut data_lines: Vec<String> = Vec::new();
@@ -411,7 +676,7 @@ async fn run_sse_listener(
                                 break;
                             }
                         }
-                        Ok(Ok(None)) => break, // Server closed stream; reconnect.
+                        Ok(Ok(None)) => break,
                         Ok(Err(err)) => {
                             debug!(error = %err, "SSE stream error, reconnecting");
                             break;
@@ -423,11 +688,14 @@ async fn run_sse_listener(
                     }
                 }
             }
-            Ok(resp) => {
+            Ok(Ok(resp)) => {
                 debug!(status = %resp.status(), "SSE endpoint returned non-2xx, backing off");
             }
-            Err(err) => {
+            Ok(Err(err)) => {
                 debug!(error = %err, "SSE connect failed, backing off");
+            }
+            Err(_) => {
+                debug!("SSE response header timeout, backing off");
             }
         }
 
@@ -439,7 +707,6 @@ async fn run_sse_listener(
     }
 }
 
-/// Parses an SSE `data:` payload into a versioned or generic refresh signal.
 fn parse_sse_signal(data: &str) -> SseSignal {
     if let Some(sig) = parse_sse_versions_with_incarnation(data) {
         SseSignal::Versions(sig)
@@ -448,7 +715,6 @@ fn parse_sse_signal(data: &str) -> SseSignal {
     }
 }
 
-/// Extracts `(incarnation, config_version, cert_version)` from a JSON SSE payload.
 pub fn parse_sse_versions_with_incarnation(data: &str) -> Option<PrimaryVersionSignal> {
     let val: Value = serde_json::from_str(data).ok()?;
     let obj = val.as_object()?;
@@ -488,24 +754,40 @@ pub fn parse_sse_versions_with_incarnation(data: &str) -> Option<PrimaryVersionS
     }
 }
 
-/// Backwards-compatible helper extracting `(config_version, cert_version)`.
 pub fn parse_sse_versions(data: &str) -> Option<(u64, u64)> {
     let sig = parse_sse_versions_with_incarnation(data)?;
     Some((sig.config_version, sig.cert_version))
 }
 
 /// Atomically writes sensitive snapshot cache bytes with owner-only permissions
-/// (`0o600` on Unix), `create_new(true)`, and parent directory fsync.
+/// (`0o600` on Unix), `create_new(true)`, restrictive directory permissions, and
+/// parent directory fsync (including `.` for bare filenames).
 pub fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
-    let parent = path.parent().filter(|p| !p.as_os_str().is_empty());
-    if let Some(dir) = parent
-        && !dir.exists()
-    {
-        std::fs::create_dir_all(dir)?;
+    let parent = match path.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        _ => Path::new("."),
+    };
+    if !parent.exists() {
+        std::fs::create_dir_all(parent)?;
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            let _ = std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700));
+            std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700))?;
+        }
+    } else {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            if let Ok(meta) = std::fs::metadata(parent) {
+                let mode = meta.permissions().mode() & 0o777;
+                if mode & 0o002 != 0 {
+                    warn!(
+                        dir = %parent.display(),
+                        mode = format!("{mode:04o}"),
+                        "snapshot cache parent directory is world-writable; consider chmod 0700"
+                    );
+                }
+            }
         }
     }
     let file_name = path
@@ -519,10 +801,7 @@ pub fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
         std::process::id(),
         hex::encode(rnd)
     );
-    let tmp_path = match parent {
-        Some(dir) => dir.join(tmp_name),
-        None => PathBuf::from(tmp_name),
-    };
+    let tmp_path = parent.join(tmp_name);
 
     let write_res = (|| -> std::io::Result<()> {
         let mut opts = OpenOptions::new();
@@ -537,11 +816,8 @@ pub fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
         f.sync_all()?;
         drop(f);
         std::fs::rename(&tmp_path, path)?;
-        if let Some(dir) = parent
-            && let Ok(dir_file) = std::fs::File::open(dir)
-        {
-            let _ = dir_file.sync_all();
-        }
+        let dir_file = std::fs::File::open(parent)?;
+        dir_file.sync_all()?;
         Ok(())
     })();
 
@@ -577,6 +853,66 @@ mod tests {
         .unwrap();
         assert_eq!(with_inc.incarnation, "abc");
         assert_eq!(with_inc.config_version, 1);
+    }
+
+    #[test]
+    fn cache_envelope_binds_cluster_primary_and_age() {
+        let cfg_a = CacheAuthConfig {
+            cluster_id: "prod".into(),
+            primary_url: "https://primary-a:9080".into(),
+            cache_key: [0x11; 32],
+            max_age: Duration::from_secs(3600),
+        };
+        let sealed = seal_cache_envelope(&cfg_a, br#"{"hello":"world"}"#).unwrap();
+        assert_eq!(
+            open_cache_envelope(&cfg_a, &sealed).unwrap(),
+            br#"{"hello":"world"}"#
+        );
+
+        // Wrong cluster_id rejected.
+        let mut wrong_cluster = cfg_a.clone();
+        wrong_cluster.cluster_id = "staging".into();
+        assert!(open_cache_envelope(&wrong_cluster, &sealed).is_err());
+
+        // Wrong primary_url rejected.
+        let mut wrong_primary = cfg_a.clone();
+        wrong_primary.primary_url = "https://primary-b:9080".into();
+        assert!(open_cache_envelope(&wrong_primary, &sealed).is_err());
+
+        // Wrong key rejected.
+        let mut wrong_key = cfg_a.clone();
+        wrong_key.cache_key = [0x22; 32];
+        assert!(open_cache_envelope(&wrong_key, &sealed).is_err());
+
+        // Plain unauthenticated JSON rejected.
+        assert!(open_cache_envelope(&cfg_a, br#"{"hello":"world"}"#).is_err());
+
+        // Expired cache rejected.
+        let mut zero_age = cfg_a.clone();
+        zero_age.max_age = Duration::from_secs(0);
+        // Backdate saved_at_unix by sealing manually with old timestamp.
+        let old_inner = serde_json::to_vec(&CacheEnvelopeInner {
+            saved_at_unix: now_unix_secs().saturating_sub(100),
+            snapshot_bytes: b"{}".to_vec(),
+        })
+        .unwrap();
+        let cipher = ChaCha20Poly1305::new(Key::from_slice(&cfg_a.cache_key));
+        let nonce = [0x33u8; CACHE_NONCE_LEN];
+        let aad = cache_aad(&cfg_a.cluster_id, &cfg_a.primary_url);
+        let ct = cipher
+            .encrypt(
+                Nonce::from_slice(&nonce),
+                Payload {
+                    msg: &old_inner,
+                    aad: &aad,
+                },
+            )
+            .unwrap();
+        let mut old_raw = Vec::new();
+        old_raw.extend_from_slice(CACHE_MAGIC);
+        old_raw.extend_from_slice(&nonce);
+        old_raw.extend_from_slice(&ct);
+        assert!(open_cache_envelope(&zero_age, &old_raw).is_err());
     }
 
     #[test]

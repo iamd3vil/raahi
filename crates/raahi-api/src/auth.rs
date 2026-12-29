@@ -14,14 +14,14 @@
 //! services, because choosing a root grants read access to host files.
 
 use std::collections::HashMap;
-use std::net::IpAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use arc_swap::ArcSwap;
-use axum::extract::{Path, Request, State};
+use axum::extract::{ConnectInfo, Path, Request, State};
 use axum::http::header::{COOKIE, SET_COOKIE};
 use axum::http::{HeaderMap, Method, StatusCode};
 use axum::middleware::Next;
@@ -30,17 +30,18 @@ use axum::{Extension, Json};
 use base64::Engine;
 use chacha20poly1305::aead::{Aead, KeyInit};
 use chacha20poly1305::{ChaCha20Poly1305, Key, Nonce};
-use raahi_cluster::{ClusterRole, derive_session_key, derive_sso_key};
+use raahi_cluster::{CLUSTER_SECRET_HEADER, ClusterRole, derive_session_key, derive_sso_key};
 use raahi_core::{ClusterAuthSnapshot, Id, Role, SsoConfig, User, UserSpec};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use tokio::sync::Semaphore;
 
 use crate::error::{ApiError, ApiResult};
 use crate::{AppState, digest_eq, sha256_hex};
 
 pub const SESSION_COOKIE: &str = "raahi_session";
 const CLUSTER_SESSION_PREFIX: &str = "cs1.";
-const SESSION_TTL_SECS: i64 = 7 * 24 * 3600;
+pub(crate) const SESSION_TTL_SECS: i64 = 7 * 24 * 3600;
 const MIN_PASSWORD_LEN: usize = 8;
 /// Failed password logins allowed per client IP within [`LOGIN_WINDOW_SECS`].
 const LOGIN_MAX_FAILURES: u32 = 10;
@@ -49,6 +50,10 @@ const LOGIN_WINDOW_SECS: u64 = 15 * 60;
 const MAX_LOGIN_FAILURE_IPS: usize = 4096;
 /// Cap on retained session revocation entries.
 const MAX_REVOKED_SESSIONS: usize = 4096;
+/// Cap on in-flight Worker-local minted session cache entries awaiting next snapshot.
+const MAX_LOCAL_MINTED_SESSIONS: usize = 4096;
+/// Maximum concurrent bcrypt password verifications per node (bounds CPU / blocking pool).
+const MAX_CONCURRENT_BCRYPT: usize = 8;
 /// bcrypt hash of an unguessable string; verified against when the email is
 /// unknown so a login attempt costs the same either way.
 const DUMMY_HASH: &str = "$2b$12$C6UzMDM.H6dfI/f/IKxGhuRl0Zdk1o0yZ9Yq0N3v5pC1eWq3PQjJa";
@@ -64,9 +69,9 @@ fn current_login_epoch() -> u64 {
     now_unix_secs() / LOGIN_WINDOW_SECS
 }
 
-fn derive_sso_cookie_key(cluster_secret: Option<&str>) -> [u8; 32] {
+fn derive_sso_cookie_key(cluster_id: &str, cluster_secret: Option<&str>) -> [u8; 32] {
     if let Some(secret) = cluster_secret.filter(|s| !s.is_empty()) {
-        derive_sso_key(secret)
+        derive_sso_key(cluster_id, secret)
     } else {
         use rand::RngCore;
         let mut key = [0u8; 32];
@@ -77,12 +82,32 @@ fn derive_sso_cookie_key(cluster_secret: Option<&str>) -> [u8; 32] {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub(crate) struct ClusterSessionClaims {
+    pub cluster_id: String,
     pub sid: String,
     pub user_id: Id,
     pub email: String,
     pub name: String,
     pub role: Role,
     pub exp_unix: u64,
+}
+
+#[derive(Clone)]
+struct LocalMintedSession {
+    user_id: Id,
+    exp_unix: u64,
+    user: User,
+    /// Primary incarnation + snapshot `cert_version` at which Primary persisted this
+    /// session; once the Worker applies a snapshot from the SAME incarnation with
+    /// `cert_version >= min_cert_version`, `replicated_sessions` becomes strictly authoritative.
+    incarnation: String,
+    min_cert_version: u64,
+}
+
+#[derive(Default)]
+struct LocalMintedState {
+    applied_incarnation: String,
+    applied_cert_version: u64,
+    sessions: HashMap<String, LocalMintedSession>,
 }
 
 #[derive(Default)]
@@ -109,6 +134,8 @@ impl LoginFailuresState {
 /// Live auth configuration shared by the guard middleware and the handlers that
 /// change it. Nothing here touches the DB on the request path except session lookup.
 pub struct AuthState {
+    /// Logical cluster ID scoping derived session/SSO keys and claims (R2-11).
+    pub cluster_id: String,
     /// SHA-256 hex of the admin token; `None` = token auth off.
     pub admin_hash: ArcSwap<Option<String>>,
     /// Whether any user rows exist (auth is enforced iff token or users).
@@ -119,14 +146,23 @@ pub struct AuthState {
     pub sso: ArcSwap<Option<SsoConfig>>,
     /// Replicated user directory on Workers (updated from Primary's `ClusterSnapshot`).
     replicated_users: ArcSwap<Vec<User>>,
+    /// Replicated active session table on Workers (`sid_hash -> (user_id, expires_at_unix)`).
+    replicated_sessions: ArcSwap<HashMap<String, (Id, u64)>>,
+    /// Short-lived cache on Workers for sessions just minted by Primary via internal RPC
+    /// before the snapshot carrying `(incarnation, min_cert_version)` arrives.
+    local_minted_sessions: Mutex<LocalMintedState>,
     /// Epoch-aligned failed password logins (local + peer-replicated).
     login_failures: Mutex<LoginFailuresState>,
     /// 256-bit AEAD key used to seal stateless OIDC login-flow cookies.
     sso_cookie_key: [u8; 32],
-    /// Optional 256-bit AEAD key for stateless cluster session cookies (`cs1.*`).
+    /// Optional 256-bit AEAD key for cluster session cookies (`cs1.*`).
     cluster_session_key: Option<[u8; 32]>,
-    /// Revoked stateless cluster session IDs (`sid -> exp_unix`), replicated via gossip.
+    /// Revoked cluster session IDs (`sid -> exp_unix`), replicated via gossip for fast convergence.
     revoked_sessions: Mutex<HashMap<String, u64>>,
+    /// Trusted proxy peer IPs allowed to supply `X-Forwarded-For` for login throttling (R2-10).
+    trusted_proxies: Arc<Vec<IpAddr>>,
+    /// Bounds concurrent bcrypt verifications to protect Tokio's blocking pool (R2-10).
+    bcrypt_sem: Arc<Semaphore>,
     /// Cached OIDC discovery document for the configured issuer.
     pub(crate) discovery: Mutex<Option<crate::sso::Discovery>>,
     pub(crate) http: reqwest::Client,
@@ -134,31 +170,37 @@ pub struct AuthState {
 
 impl AuthState {
     pub fn new(admin_hash: Option<String>, has_users: bool, sso: Option<SsoConfig>) -> Self {
-        Self::with_cluster_secret(admin_hash, has_users, sso, None)
+        Self::with_cluster_secret(admin_hash, has_users, sso, "standalone", None)
     }
 
     pub fn with_cluster_secret(
         admin_hash: Option<String>,
         has_users: bool,
         sso: Option<SsoConfig>,
+        cluster_id: &str,
         cluster_secret: Option<&str>,
     ) -> Self {
         let cluster_session_key = cluster_secret
             .filter(|s| !s.is_empty())
-            .map(derive_session_key);
+            .map(|s| derive_session_key(cluster_id, s));
         AuthState {
+            cluster_id: cluster_id.to_string(),
             admin_hash: ArcSwap::from_pointee(admin_hash),
             has_users: AtomicBool::new(has_users),
             worker_fail_closed: AtomicBool::new(false),
             sso: ArcSwap::from_pointee(sso),
             replicated_users: ArcSwap::from_pointee(Vec::new()),
+            replicated_sessions: ArcSwap::from_pointee(HashMap::new()),
+            local_minted_sessions: Mutex::new(LocalMintedState::default()),
             login_failures: Mutex::new(LoginFailuresState {
                 local_epoch: current_login_epoch(),
                 ..Default::default()
             }),
-            sso_cookie_key: derive_sso_cookie_key(cluster_secret),
+            sso_cookie_key: derive_sso_cookie_key(cluster_id, cluster_secret),
             cluster_session_key,
             revoked_sessions: Mutex::new(HashMap::new()),
+            trusted_proxies: Arc::new(Vec::new()),
+            bcrypt_sem: Arc::new(Semaphore::new(MAX_CONCURRENT_BCRYPT)),
             discovery: Mutex::new(None),
             http: reqwest::Client::builder()
                 .timeout(Duration::from_secs(10))
@@ -170,14 +212,29 @@ impl AuthState {
 
     /// Construct a Worker `AuthState` that fails closed until Primary's authoritative
     /// `ClusterAuthSnapshot` is applied via [`Self::apply_cluster_auth`].
-    pub fn new_worker(cluster_secret: Option<&str>) -> Self {
-        let st = Self::with_cluster_secret(None, false, None, cluster_secret);
+    pub fn new_worker(cluster_id: &str, cluster_secret: Option<&str>) -> Self {
+        let st = Self::with_cluster_secret(None, false, None, cluster_id, cluster_secret);
         st.worker_fail_closed.store(true, Ordering::Release);
         st
     }
 
+    /// Configure trusted reverse-proxy IPs permitted to supply `X-Forwarded-For`.
+    pub fn with_trusted_proxies(mut self, proxies: Vec<IpAddr>) -> Self {
+        self.trusted_proxies = Arc::new(proxies);
+        self
+    }
+
+    pub fn is_trusted_proxy(&self, ip: IpAddr) -> bool {
+        self.trusted_proxies.contains(&ip)
+    }
+
     /// Apply authoritative Primary auth state onto a Worker.
-    pub fn apply_cluster_auth(&self, auth: &ClusterAuthSnapshot) {
+    pub fn apply_cluster_auth(
+        &self,
+        auth: &ClusterAuthSnapshot,
+        snapshot_incarnation: &str,
+        snapshot_cert_version: u64,
+    ) {
         self.admin_hash.store(Arc::new(auth.admin_token_hash.clone()));
         self.has_users.store(auth.has_users, Ordering::Release);
         let prev_sso = self.sso.load();
@@ -185,7 +242,104 @@ impl AuthState {
             self.set_sso(auth.sso.clone());
         }
         self.replicated_users.store(Arc::new(auth.users.clone()));
+        let now = now_unix_secs();
+        let sess_map: HashMap<String, (Id, u64)> = auth
+            .active_sessions
+            .iter()
+            .filter(|s| s.expires_at_unix > now)
+            .map(|s| (s.sid_hash.clone(), (s.user_id, s.expires_at_unix)))
+            .collect();
+        self.replicated_sessions.store(Arc::new(sess_map));
+        self.advance_auth_watermark(snapshot_incarnation, snapshot_cert_version);
         self.worker_fail_closed.store(false, Ordering::Release);
+    }
+
+    /// Advance the applied `(incarnation, cert_version)` watermark on a Worker and
+    /// prune any locally cached newly-minted sessions now superseded by the snapshot.
+    pub fn advance_auth_watermark(&self, snapshot_incarnation: &str, snapshot_cert_version: u64) {
+        let now = now_unix_secs();
+        let mut local = self.local_minted_sessions.lock().unwrap();
+        local.applied_incarnation = snapshot_incarnation.to_string();
+        local.applied_cert_version = snapshot_cert_version;
+        local.sessions.retain(|_, entry| {
+            entry.exp_unix > now
+                && (entry.incarnation != snapshot_incarnation
+                    || entry.min_cert_version > snapshot_cert_version)
+        });
+    }
+
+    /// Cache a session just minted by Primary via internal RPC on a Worker so it works
+    /// immediately before the snapshot carrying `(incarnation, min_cert_version)` arrives.
+    pub(crate) fn register_local_cluster_session(
+        &self,
+        sid_hash: String,
+        user_id: Id,
+        exp_unix: u64,
+        user: User,
+        incarnation: String,
+        min_cert_version: u64,
+    ) {
+        let now = now_unix_secs();
+        if exp_unix <= now {
+            return;
+        }
+        let mut local = self.local_minted_sessions.lock().unwrap();
+        local.sessions.retain(|_, entry| entry.exp_unix > now);
+        if local.sessions.len() >= MAX_LOCAL_MINTED_SESSIONS
+            && let Some(oldest) = local
+                .sessions
+                .iter()
+                .min_by_key(|(_, e)| e.exp_unix)
+                .map(|(k, _)| k.clone())
+        {
+            local.sessions.remove(&oldest);
+        }
+        local.sessions.insert(
+            sid_hash,
+            LocalMintedSession {
+                user_id,
+                exp_unix,
+                user,
+                incarnation,
+                min_cert_version,
+            },
+        );
+    }
+
+    pub(crate) fn remove_local_cluster_session(&self, sid_hash: &str) {
+        self.local_minted_sessions
+            .lock()
+            .unwrap()
+            .sessions
+            .remove(sid_hash);
+    }
+
+    pub(crate) fn verify_worker_session(
+        &self,
+        sid_hash: &str,
+        claims: &ClusterSessionClaims,
+    ) -> Option<User> {
+        let now = now_unix_secs();
+        let norm_claim_email = raahi_store::normalize_email(&claims.email);
+        if let Some(&(uid, exp)) = self.replicated_sessions.load().get(sid_hash)
+            && uid == claims.user_id
+            && exp > now
+            && let Some(user) = self.find_replicated_user_by_id(uid)
+            && raahi_store::normalize_email(&user.email) == norm_claim_email
+        {
+            return Some(user);
+        }
+        let local = self.local_minted_sessions.lock().unwrap();
+        if let Some(entry) = local.sessions.get(sid_hash)
+            && (entry.incarnation != local.applied_incarnation
+                || entry.min_cert_version > local.applied_cert_version)
+            && entry.user_id == claims.user_id
+            && entry.exp_unix > now
+            && raahi_store::normalize_email(&entry.user.email) == norm_claim_email
+        {
+            return Some(entry.user.clone());
+        }
+        None
     }
 
     pub fn find_replicated_user_by_email(&self, email: &str) -> Option<User> {
@@ -220,15 +374,19 @@ impl AuthState {
         *self.discovery.lock().unwrap() = None;
     }
 
-    pub(crate) fn seal_cluster_session(&self, user: &User) -> Option<String> {
+    pub(crate) fn seal_cluster_session(&self, user: &User) -> Option<(String, String, u64)> {
         let key = self.cluster_session_key?;
+        let sid = random_hex(16);
+        let sid_hash = sha256_hex(&sid);
+        let exp_unix = now_unix_secs().saturating_add(SESSION_TTL_SECS as u64);
         let claims = ClusterSessionClaims {
-            sid: random_hex(16),
+            cluster_id: self.cluster_id.clone(),
+            sid,
             user_id: user.id,
             email: user.email.clone(),
             name: user.name.clone(),
             role: user.role,
-            exp_unix: now_unix_secs().saturating_add(SESSION_TTL_SECS as u64),
+            exp_unix,
         };
         let plaintext = serde_json::to_vec(&claims).ok()?;
         let mut nonce_bytes = [0u8; 12];
@@ -242,7 +400,7 @@ impl AuthState {
         raw.extend_from_slice(&nonce_bytes);
         raw.extend_from_slice(&ciphertext);
         let encoded = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(&raw);
-        Some(format!("{CLUSTER_SESSION_PREFIX}{encoded}"))
+        Some((format!("{CLUSTER_SESSION_PREFIX}{encoded}"), sid_hash, exp_unix))
     }
 
     pub(crate) fn open_cluster_session(&self, cookie: &str) -> Option<ClusterSessionClaims> {
@@ -259,6 +417,9 @@ impl AuthState {
             .decrypt(Nonce::from_slice(&raw[..12]), &raw[12..])
             .ok()?;
         let claims: ClusterSessionClaims = serde_json::from_slice(&plaintext).ok()?;
+        if claims.cluster_id != self.cluster_id {
+            return None;
+        }
         if claims.exp_unix <= now_unix_secs() {
             return None;
         }
@@ -316,7 +477,7 @@ impl AuthState {
     }
 
     /// Whether `ip` has exceeded the failed-login budget across local and peer nodes.
-    fn login_blocked(&self, ip: &str) -> bool {
+    pub(crate) fn login_blocked(&self, ip: &str) -> bool {
         self.login_blocked_at(ip, current_login_epoch())
     }
 
@@ -330,7 +491,7 @@ impl AuthState {
         total >= LOGIN_MAX_FAILURES
     }
 
-    fn record_login_failure(&self, ip: &str) {
+    pub(crate) fn record_login_failure(&self, ip: &str) {
         self.record_login_failure_at(ip, current_login_epoch());
     }
 
@@ -351,7 +512,7 @@ impl AuthState {
         *count = count.saturating_add(1);
     }
 
-    fn clear_login_failures(&self, ip: &str) {
+    pub(crate) fn clear_login_failures(&self, ip: &str) {
         self.clear_login_failures_at(ip, current_login_epoch());
     }
 
@@ -378,6 +539,10 @@ impl AuthState {
     }
 
     /// Idempotently apply a peer's login failure snapshot for `epoch`.
+    ///
+    /// Within the same epoch, non-empty updates merge monotonically via `max` so
+    /// truncated gossip payloads can never erase failure counts for other IPs (R2-20).
+    /// An empty `counts` slice (from a vanished `lf:<epoch>` key) clears the peer's entries.
     pub fn apply_peer_login_failures(
         &self,
         peer_id: &str,
@@ -407,16 +572,39 @@ impl AuthState {
         {
             return;
         }
-        let map: HashMap<String, u32> = counts
+        if counts.is_empty() {
+            // Clear peer counts for this epoch while retaining `epoch` as the watermark
+            // so stale `epoch - 1` messages cannot be replayed after a clear.
+            state.peers.insert(peer_id.to_string(), (epoch, HashMap::new()));
+            return;
+        }
+        let filtered: Vec<(String, u32)> = counts
             .iter()
             .filter(|(ip, count)| *count > 0 && is_valid_login_key(ip))
             .take(MAX_LOGIN_FAILURE_IPS)
             .map(|(ip, count)| (ip.clone(), *count))
             .collect();
-        if map.is_empty() {
-            state.peers.remove(peer_id);
-        } else {
-            state.peers.insert(peer_id.to_string(), (epoch, map));
+        if filtered.is_empty() {
+            state.peers.insert(peer_id.to_string(), (epoch, HashMap::new()));
+            return;
+        }
+        match state.peers.get_mut(peer_id) {
+            Some((existing_epoch, existing_map)) if *existing_epoch == epoch => {
+                for (ip, count) in filtered {
+                    if !existing_map.contains_key(&ip) && existing_map.len() >= MAX_LOGIN_FAILURE_IPS
+                    {
+                        continue;
+                    }
+                    existing_map
+                        .entry(ip)
+                        .and_modify(|c| *c = (*c).max(count))
+                        .or_insert(count);
+                }
+            }
+            _ => {
+                let map: HashMap<String, u32> = filtered.into_iter().collect();
+                state.peers.insert(peer_id.to_string(), (epoch, map));
+            }
         }
     }
 
@@ -569,12 +757,21 @@ async fn authenticate(
             let Some(claims) = state.auth.open_cluster_session(&cookie) else {
                 return Err(unauthorized("session expired or invalid; sign in again"));
             };
-            // Resolve live user record so role changes or deletions take effect immediately.
+            let sid_hash = sha256_hex(&claims.sid);
+            // Verify the session is still durably active AND bound to the same user & email
+            // (fixes R2-1 cross-DB privilege escalation, R2-2 password reset, R2-3 durable logout).
             let live_user = if state.cluster.role() == ClusterRole::Worker {
-                state.auth.find_replicated_user_by_id(claims.user_id)
+                state.auth.verify_worker_session(&sid_hash, &claims)
             } else {
-                match state.store.get_user(claims.user_id).await {
-                    Ok(u) => u,
+                match state.store.session_user(&sid_hash).await {
+                    Ok(Some(user))
+                        if user.id == claims.user_id
+                            && raahi_store::normalize_email(&user.email)
+                                == raahi_store::normalize_email(&claims.email) =>
+                    {
+                        Some(user)
+                    }
+                    Ok(_) => None,
                     Err(e) => {
                         tracing::error!("session user lookup failed: {e}");
                         return Err(ApiError::Store(e).into_response());
@@ -627,15 +824,25 @@ pub async fn guard(State(state): State<AppState>, mut req: Request, next: Next) 
     next.run(req).await
 }
 
-fn client_ip(headers: &HeaderMap) -> String {
-    headers
-        .get("x-forwarded-for")
-        .and_then(|h| h.to_str().ok())
-        .and_then(|v| v.split(',').next())
-        .map(str::trim)
-        .and_then(|s| s.parse::<IpAddr>().ok())
-        .map(|ip| ip.to_string())
-        .unwrap_or_else(|| "direct".to_string())
+/// Derive the client IP for login throttling: only honor `X-Forwarded-For` when the
+/// direct TCP peer is explicitly listed in `auth.trusted_proxies` (R2-10).
+fn client_ip(auth: &AuthState, peer: Option<SocketAddr>, headers: &HeaderMap) -> String {
+    match peer {
+        Some(addr) => {
+            if auth.is_trusted_proxy(addr.ip())
+                && let Some(forwarded) = headers
+                    .get("x-forwarded-for")
+                    .and_then(|h| h.to_str().ok())
+                    .and_then(|v| v.split(',').next())
+                    .map(str::trim)
+                    .and_then(|s| s.parse::<IpAddr>().ok())
+            {
+                return forwarded.to_string();
+            }
+            addr.ip().to_string()
+        }
+        None => "direct".to_string(),
+    }
 }
 
 pub fn random_hex(bytes: usize) -> String {
@@ -652,7 +859,10 @@ async fn hash_password(password: String) -> ApiResult<String> {
         .map_err(|e| ApiError::Internal(e.to_string()))
 }
 
-async fn verify_password(password: String, hash: String) -> bool {
+pub(crate) async fn verify_password(auth: &AuthState, password: String, hash: String) -> bool {
+    let Ok(_permit) = auth.bcrypt_sem.acquire().await else {
+        return false;
+    };
     tokio::task::spawn_blocking(move || bcrypt::verify(password, &hash).unwrap_or(false))
         .await
         .unwrap_or(false)
@@ -675,35 +885,114 @@ fn validate_email(e: &str) -> ApiResult<()> {
     Ok(())
 }
 
-/// Create a session for `user` and produce the matching `Set-Cookie` value.
+/// Minted session material returned by Primary for internal Worker auth/SSO RPCs.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MintedClusterSession {
+    pub user: User,
+    pub session_token: String,
+    pub sid_hash: String,
+    pub expires_at_unix: u64,
+    #[serde(default)]
+    pub primary_incarnation: String,
+    pub cert_version: u64,
+}
+
+/// Mint a durable session on Primary/Standalone and return its raw token + metadata.
 ///
-/// When a cluster secret is configured, issues an AEAD-encrypted stateless cluster
-/// session cookie (`cs1.*`) verifiable on any cluster node (with logout revocation
-/// propagated via Chitchat). In standalone mode without a cluster secret, stores
-/// an opaque hashed session token in SQLite.
-pub async fn start_session(
+/// Workers MUST NEVER mint sessions locally (R2-1); they delegate to Primary instead.
+pub async fn mint_authoritative_session(
     state: &AppState,
-    headers: &HeaderMap,
     user: &User,
-) -> ApiResult<String> {
-    if let Some(token) = state.auth.seal_cluster_session(user) {
-        if state.cluster.role() != ClusterRole::Worker {
-            let _ = state.store.touch_user_login(user.id).await;
-        }
-        return Ok(session_cookie(headers, &token, SESSION_TTL_SECS));
+) -> ApiResult<MintedClusterSession> {
+    if state.cluster.role() == ClusterRole::Worker {
+        return Err(ApiError::Internal(
+            "worker nodes must not mint sessions locally".into(),
+        ));
+    }
+    if let Some((token, sid_hash, exp_unix)) = state.auth.seal_cluster_session(user) {
+        state
+            .store
+            .create_session(
+                &sid_hash,
+                user.id,
+                chrono::Duration::seconds(SESSION_TTL_SECS),
+            )
+            .await?;
+        state.store.touch_user_login(user.id).await?;
+        let cert_version = crate::notify_auth_changed(state).await;
+        return Ok(MintedClusterSession {
+            user: user.clone(),
+            session_token: token,
+            sid_hash,
+            expires_at_unix: exp_unix,
+            primary_incarnation: state.primary_incarnation.clone(),
+            cert_version,
+        });
     }
 
     let token = random_hex(32);
+    let sid_hash = sha256_hex(&token);
+    let exp_unix = now_unix_secs().saturating_add(SESSION_TTL_SECS as u64);
     state
         .store
         .create_session(
-            &sha256_hex(&token),
+            &sid_hash,
             user.id,
             chrono::Duration::seconds(SESSION_TTL_SECS),
         )
         .await?;
     state.store.touch_user_login(user.id).await?;
-    Ok(session_cookie(headers, &token, SESSION_TTL_SECS))
+    Ok(MintedClusterSession {
+        user: user.clone(),
+        session_token: token,
+        sid_hash,
+        expires_at_unix: exp_unix,
+        primary_incarnation: state.primary_incarnation.clone(),
+        cert_version: 0,
+    })
+}
+
+/// Create a session for `user` on Primary/Standalone and produce the matching `Set-Cookie` value.
+pub async fn start_session(
+    state: &AppState,
+    headers: &HeaderMap,
+    user: &User,
+) -> ApiResult<String> {
+    let minted = mint_authoritative_session(state, user).await?;
+    Ok(session_cookie(headers, &minted.session_token, SESSION_TTL_SECS))
+}
+
+/// Verify credentials against Primary's SQLite database and mint a durable session.
+/// Used both by direct Primary login and Primary's `/internal/cluster/auth/login` RPC.
+pub(crate) async fn verify_credentials_and_mint(
+    s: &AppState,
+    email: &str,
+    password: String,
+    ip: &str,
+) -> ApiResult<Result<MintedClusterSession, StatusCode>> {
+    if s.auth.login_blocked(ip) {
+        return Ok(Err(StatusCode::TOO_MANY_REQUESTS));
+    }
+    let user = s.store.get_user_by_email(email).await?;
+    let hash = match &user {
+        Some(u) => s.store.get_user_password_hash(u.id).await?,
+        None => None,
+    };
+    let ok = verify_password(
+        &s.auth,
+        password,
+        hash.clone().unwrap_or_else(|| DUMMY_HASH.into()),
+    )
+    .await
+        && hash.is_some();
+
+    let Some(user) = user.filter(|_| ok) else {
+        s.auth.record_login_failure(ip);
+        return Ok(Err(StatusCode::UNAUTHORIZED));
+    };
+    s.auth.clear_login_failures(ip);
+    let minted = mint_authoritative_session(s, &user).await?;
+    Ok(Ok(minted))
 }
 
 // ---- public handlers -----------------------------------------------------------
@@ -729,12 +1018,16 @@ pub struct LoginBody {
 }
 
 /// Password login: sets the session cookie.
+///
+/// On Worker nodes, NEVER reads local SQLite or self-issues cookies (R2-1):
+/// forwards authentication to Primary's `/internal/cluster/auth/login`.
 pub async fn login(
     State(s): State<AppState>,
+    peer: Option<Extension<ConnectInfo<SocketAddr>>>,
     headers: HeaderMap,
     Json(body): Json<LoginBody>,
 ) -> ApiResult<Response> {
-    let ip = client_ip(&headers);
+    let ip = client_ip(&s.auth, peer.map(|Extension(ConnectInfo(addr))| addr), &headers);
     if s.auth.login_blocked(&ip) {
         return Ok((
             StatusCode::TOO_MANY_REQUESTS,
@@ -743,37 +1036,145 @@ pub async fn login(
             .into_response());
     }
 
-    let user = s.store.get_user_by_email(&body.email).await?;
-    let hash = match &user {
-        Some(u) => s.store.get_user_password_hash(u.id).await?,
-        None => None,
-    };
-    let ok = verify_password(
-        body.password,
-        hash.clone().unwrap_or_else(|| DUMMY_HASH.into()),
-    )
-    .await
-        && hash.is_some();
+    if s.cluster.role() == ClusterRole::Worker {
+        let Some(primary_url) = s.primary_url.as_deref() else {
+            return Ok((
+                StatusCode::SERVICE_UNAVAILABLE,
+                Json(json!({ "error": "worker has no primary_url configured for authentication" })),
+            )
+                .into_response());
+        };
+        let url = format!(
+            "{}/internal/cluster/auth/login",
+            primary_url.trim_end_matches('/')
+        );
+        let mut req = s.auth.http.post(&url).json(&json!({
+            "email": body.email,
+            "password": body.password,
+            "client_ip": ip,
+        }));
+        if let Some(token) = s.cluster_rpc_token.as_deref() {
+            req = req.header(CLUSTER_SECRET_HEADER, token);
+        }
+        let resp = match req.send().await {
+            Ok(r) => r,
+            Err(e) => {
+                tracing::warn!("worker login forwarding to primary failed: {e}");
+                return Ok((
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    Json(json!({ "error": "authentication service temporarily unavailable" })),
+                )
+                    .into_response());
+            }
+        };
+        if resp.status() == StatusCode::TOO_MANY_REQUESTS {
+            return Ok((
+                StatusCode::TOO_MANY_REQUESTS,
+                Json(json!({ "error": "too many failed sign-in attempts; try again later" })),
+            )
+                .into_response());
+        }
+        if resp.status() == StatusCode::UNAUTHORIZED {
+            return Ok(unauthorized("invalid email or password"));
+        }
+        if !resp.status().is_success() {
+            return Ok((
+                StatusCode::SERVICE_UNAVAILABLE,
+                Json(json!({ "error": "primary authentication failed" })),
+            )
+                .into_response());
+        }
+        let minted: MintedClusterSession = resp
+            .json()
+            .await
+            .map_err(|e| ApiError::Internal(format!("invalid login response from primary: {e}")))?;
+        s.auth.register_local_cluster_session(
+            minted.sid_hash,
+            minted.user.id,
+            minted.expires_at_unix,
+            minted.user.clone(),
+            minted.primary_incarnation,
+            minted.cert_version,
+        );
+        let cookie = session_cookie(&headers, &minted.session_token, SESSION_TTL_SECS);
+        return Ok((
+            [(SET_COOKIE, cookie)],
+            Json(json!({ "user": minted.user, "role": minted.user.role, "method": AuthMethod::Session })),
+        )
+            .into_response());
+    }
 
-    let Some(user) = user.filter(|_| ok) else {
-        s.auth.record_login_failure(&ip);
-        return Ok(unauthorized("invalid email or password"));
-    };
-    s.auth.clear_login_failures(&ip);
-
-    let cookie = start_session(&s, &headers, &user).await?;
-    Ok((
-        [(SET_COOKIE, cookie)],
-        Json(json!({ "user": user, "role": user.role, "method": AuthMethod::Session })),
-    )
-        .into_response())
+    match verify_credentials_and_mint(&s, &body.email, body.password, &ip).await? {
+        Ok(minted) => {
+            let cookie = session_cookie(&headers, &minted.session_token, SESSION_TTL_SECS);
+            Ok((
+                [(SET_COOKIE, cookie)],
+                Json(json!({ "user": minted.user, "role": minted.user.role, "method": AuthMethod::Session })),
+            )
+                .into_response())
+        }
+        Err(StatusCode::TOO_MANY_REQUESTS) => Ok((
+            StatusCode::TOO_MANY_REQUESTS,
+            Json(json!({ "error": "too many failed sign-in attempts; try again later" })),
+        )
+            .into_response()),
+        Err(_) => Ok(unauthorized("invalid email or password")),
+    }
 }
 
 /// End the current session (idempotent) and clear the cookie.
+///
+/// Durably removes the session from Primary's SQLite store (forwarding from Workers
+/// via `/internal/cluster/auth/logout`) AND gossips fast revocation (R2-3).
 pub async fn logout(State(s): State<AppState>, headers: HeaderMap) -> ApiResult<Response> {
     if let Some(cookie) = cookie_value(&headers, SESSION_COOKIE) {
         if let Some(claims) = s.auth.open_cluster_session(&cookie) {
+            let sid_hash = sha256_hex(&claims.sid);
             s.auth.revoke_session(&claims.sid, claims.exp_unix);
+            s.auth.remove_local_cluster_session(&sid_hash);
+            if s.cluster.role() == ClusterRole::Worker {
+                if let Some(primary_url) = s.primary_url.as_deref() {
+                    let url = format!(
+                        "{}/internal/cluster/auth/logout",
+                        primary_url.trim_end_matches('/')
+                    );
+                    let mut req = s.auth.http.post(&url).json(&json!({
+                        "sid": claims.sid,
+                        "sid_hash": sid_hash,
+                        "exp_unix": claims.exp_unix,
+                    }));
+                    if let Some(token) = s.cluster_rpc_token.as_deref() {
+                        req = req.header(CLUSTER_SECRET_HEADER, token);
+                    }
+                    match req.send().await {
+                        Ok(r) if r.status().is_success() => {}
+                        Ok(r) => {
+                            tracing::warn!(
+                                status = %r.status(),
+                                "worker logout forwarding to primary rejected"
+                            );
+                            return Ok((
+                                StatusCode::SERVICE_UNAVAILABLE,
+                                [(SET_COOKIE, session_cookie(&headers, "", 0))],
+                                Json(json!({ "error": "primary logout failed; session revoked locally only" })),
+                            )
+                                .into_response());
+                        }
+                        Err(e) => {
+                            tracing::warn!("worker logout forwarding to primary failed: {e}");
+                            return Ok((
+                                StatusCode::SERVICE_UNAVAILABLE,
+                                [(SET_COOKIE, session_cookie(&headers, "", 0))],
+                                Json(json!({ "error": "primary unreachable for durable logout" })),
+                            )
+                                .into_response());
+                        }
+                    }
+                }
+            } else {
+                s.store.delete_session(&sid_hash).await?;
+                crate::notify_auth_changed(&s).await;
+            }
         } else if s.cluster.role() != ClusterRole::Worker {
             s.store.delete_session(&sha256_hex(&cookie)).await?;
         }
@@ -809,7 +1210,7 @@ pub async fn change_password(
         .ok_or_else(|| ApiError::BadRequest("password change requires a signed-in user".into()))?;
     validate_password(&body.new_password)?;
     if let Some(hash) = s.store.get_user_password_hash(user.id).await?
-        && !verify_password(body.current_password, hash).await
+        && !verify_password(&s.auth, body.current_password, hash).await
     {
         return Err(ApiError::BadRequest("current password is incorrect".into()));
     }
@@ -1156,8 +1557,13 @@ mod tests {
         assert!(a.login_blocked_at("1.2.3.4", epoch));
         a.apply_peer_login_failures_at("node-b", exp_epoch, &exp_counts, epoch);
 
-        // Reducing node-b's count replaces its previous snapshot and unblocks node-a.
-        a.apply_peer_login_failures_at("node-b", epoch, &[("1.2.3.4".into(), 3)], epoch);
+        // Truncated peer update omitting 1.2.3.4 within the same epoch MUST NOT erase
+        // 1.2.3.4's recorded failures (R2-20 monotonic merge).
+        a.apply_peer_login_failures_at("node-b", epoch, &[("9.9.9.9".into(), 2)], epoch);
+        assert!(a.login_blocked_at("1.2.3.4", epoch));
+
+        // Explicit empty snapshot (vanished `lf:<epoch>` key) clears peer entries and unblocks.
+        a.apply_peer_login_failures_at("node-b", epoch, &[], epoch);
         assert!(!a.login_blocked_at("1.2.3.4", epoch));
 
         // Applying a stale epoch is ignored.
@@ -1179,5 +1585,38 @@ mod tests {
         a.record_login_failure_at("5.6.7.8", epoch + 1);
         a.clear_login_failures_at("5.6.7.8", epoch + 1);
         assert!(a.export_login_failures_at(epoch + 1).1.is_empty());
+    }
+
+    #[test]
+    fn cluster_sessions_are_isolated_by_cluster_id_and_spoofed_xff_ignored() {
+        let a = AuthState::with_cluster_secret(None, true, None, "cluster-a", Some("same-secret"));
+        let b = AuthState::with_cluster_secret(None, true, None, "cluster-b", Some("same-secret"));
+        let user = User {
+            id: 1,
+            email: "admin@example.com".into(),
+            name: "Admin".into(),
+            role: Role::Admin,
+            has_password: true,
+            created_at: chrono::Utc::now(),
+            last_login_at: None,
+        };
+        let (cookie, _, _) = a.seal_cluster_session(&user).expect("cluster session");
+        assert!(a.open_cluster_session(&cookie).is_some());
+        assert!(
+            b.open_cluster_session(&cookie).is_none(),
+            "cluster-b must reject session cookie sealed for cluster-a even with same secret"
+        );
+
+        let mut h = HeaderMap::new();
+        h.insert("x-forwarded-for", "203.0.113.5".parse().unwrap());
+        let untrusted_peer: SocketAddr = "198.51.100.9:12345".parse().unwrap();
+        assert_eq!(client_ip(&a, Some(untrusted_peer), &h), "198.51.100.9");
+
+        let trusted_state = AuthState::new(None, false, None)
+            .with_trusted_proxies(vec!["198.51.100.9".parse().unwrap()]);
+        assert_eq!(
+            client_ip(&trusted_state, Some(untrusted_peer), &h),
+            "203.0.113.5"
+        );
     }
 }

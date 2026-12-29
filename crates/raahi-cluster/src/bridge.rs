@@ -17,10 +17,20 @@ pub struct RateLimitExport {
 /// Bridge for replicating epoch-aligned rate-limit counters across cluster peers.
 pub trait RateLimitBridge: Send + Sync + 'static {
     fn export_local(&self, max_keys_per_plugin: usize) -> Vec<RateLimitExport>;
-    /// Apply peer counts for `plugin_id`. Returns `true` if the plugin was present
-    /// and accepted the update, or `false` if not yet installed (so gossip retries).
-    fn apply_peer(&self, peer_id: &str, plugin_id: i64, epoch: u64, counts: &[(String, u32)])
-        -> bool;
+    /// Current unique state instance ID for `plugin_id` (changes whenever plugin
+    /// config is edited and a fresh `RateLimitState` is constructed).
+    fn instance_id(&self, _plugin_id: i64) -> Option<u64> {
+        Some(0)
+    }
+    /// Apply peer counts for `plugin_id`. Returns `Some(instance_id)` if handled
+    /// (applied or permanently stale), or `None` if plugin is absent or epoch deferred.
+    fn apply_peer(
+        &self,
+        peer_id: &str,
+        plugin_id: i64,
+        epoch: u64,
+        counts: &[(String, u32)],
+    ) -> Option<u64>;
     fn prune_peer(&self, peer_id: &str);
 }
 
@@ -69,8 +79,8 @@ impl RateLimitBridge for NoopRateLimitBridge {
         _plugin_id: i64,
         _epoch: u64,
         _counts: &[(String, u32)],
-    ) -> bool {
-        true
+    ) -> Option<u64> {
+        Some(0)
     }
 
     fn prune_peer(&self, _peer_id: &str) {}

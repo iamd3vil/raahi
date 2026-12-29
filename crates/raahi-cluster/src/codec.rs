@@ -2,8 +2,9 @@
 
 use serde::{Deserialize, Serialize};
 
-/// Default per-key payload budget so gossip datagrams stay well under UDP MTU limits.
-pub const MAX_KV_PAYLOAD_BYTES: usize = 4096;
+/// Default per-key payload budget keeping individual gossip KV entries compact so
+/// multi-key reconciliation deltas stay well below Chitchat's encrypted UDP ceiling.
+pub const MAX_KV_PAYLOAD_BYTES: usize = 2048;
 
 /// JSON payload for `alpn:<domain>` gossip keys.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]

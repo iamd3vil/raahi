@@ -11,8 +11,8 @@ mod spec;
 mod users;
 
 pub use config::{
-    ClusterAuthSnapshot, ClusterSnapshot, JwtCred, ProxyConfig, RouteMatch, compute_cert_hash,
-    compute_config_hash,
+    ClusterActiveSession, ClusterAuthSnapshot, ClusterSnapshot, JwtCred, ProxyConfig, RouteMatch,
+    compute_cert_hash, compute_config_hash,
 };
 pub use declarative::*;
 pub use matching::{compile_path_regex, host_matches, is_regex_path, path_matches, strip_prefix};

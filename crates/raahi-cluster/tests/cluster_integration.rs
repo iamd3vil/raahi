@@ -11,9 +11,10 @@ use axum::response::{IntoResponse, Redirect};
 use axum::routing::get;
 use axum::{Json, Router};
 use raahi_cluster::{
-    AlpnBridge, AppliedSnapshot, CLUSTER_SECRET_HEADER, CachePurgeBridge, ClusterBridges,
-    ClusterConfig, ClusterHandle, ClusterRole, ClusterService, PeerClient, PrimaryVersionSignal,
-    RateLimitBridge, RateLimitExport, SnapshotApplier, SnapshotSyncService, verify_cluster_secret,
+    AlpnBridge, AppliedSnapshot, CLUSTER_SECRET_HEADER, CacheAuthConfig, CachePurgeBridge,
+    ClusterBridges, ClusterConfig, ClusterHandle, ClusterRole, ClusterService, HEADER_CERT_VERSION,
+    HEADER_CONFIG_VERSION, HEADER_INCARNATION, PeerClient, PrimaryVersionSignal, RateLimitBridge,
+    RateLimitExport, SnapshotApplier, SnapshotSyncService, derive_cache_key, verify_cluster_secret,
 };
 use serde::{Deserialize, Serialize};
 use tokio::sync::{broadcast, watch};
@@ -73,6 +74,7 @@ struct MockRateLimit {
     total_applied: Mutex<HashMap<(i64, u64, String), u32>>,
     apply_calls: AtomicUsize,
     ready: AtomicBool,
+    instance_id: AtomicU64,
 }
 
 impl Default for MockRateLimit {
@@ -83,6 +85,7 @@ impl Default for MockRateLimit {
             total_applied: Mutex::new(HashMap::new()),
             apply_calls: AtomicUsize::new(0),
             ready: AtomicBool::new(true),
+            instance_id: AtomicU64::new(1),
         }
     }
 }
@@ -94,6 +97,14 @@ impl MockRateLimit {
 
     fn set_ready(&self, ready: bool) {
         self.ready.store(ready, Ordering::Release);
+    }
+
+    /// Simulate replacing a rate-limit plugin state on config reload (clears local
+    /// accumulated counts and advances the state's monotonic instance ID).
+    fn replace_state(&self) {
+        self.peer_seen.lock().unwrap().clear();
+        self.total_applied.lock().unwrap().clear();
+        self.instance_id.fetch_add(1, Ordering::AcqRel);
     }
 
     fn total_for(&self, plugin_id: i64, epoch: u64, key: &str) -> u32 {
@@ -120,16 +131,24 @@ impl RateLimitBridge for MockRateLimit {
             .collect()
     }
 
+    fn instance_id(&self, _plugin_id: i64) -> Option<u64> {
+        if !self.ready.load(Ordering::Acquire) {
+            return None;
+        }
+        Some(self.instance_id.load(Ordering::Acquire))
+    }
+
     fn apply_peer(
         &self,
         peer_id: &str,
         plugin_id: i64,
         epoch: u64,
         counts: &[(String, u32)],
-    ) -> bool {
+    ) -> Option<u64> {
         if !self.ready.load(Ordering::Acquire) {
-            return false;
+            return None;
         }
+        let id = self.instance_id.load(Ordering::Acquire);
         self.apply_calls.fetch_add(1, Ordering::Relaxed);
         let mut seen = self.peer_seen.lock().unwrap();
         let mut total = self.total_applied.lock().unwrap();
@@ -142,7 +161,7 @@ impl RateLimitBridge for MockRateLimit {
                 seen.insert(sk, *new_count);
             }
         }
-        true
+        Some(id)
     }
 
     fn prune_peer(&self, _peer_id: &str) {
@@ -352,6 +371,15 @@ async fn gossip_discovery_ratelimit_purge_alpn_ack_and_deferred_bridge() {
     let calls_before = rl_b.apply_calls.load(Ordering::Relaxed);
     tokio::time::sleep(Duration::from_millis(250)).await;
     assert_eq!(rl_b.apply_calls.load(Ordering::Relaxed), calls_before);
+
+    // R2-14: Replacing Node B's rate-limit state (new instance_id) must replay
+    // Node A's unchanged gossip KV into the new state without waiting for Node A to change.
+    rl_b.replace_state();
+    assert_eq!(rl_b.total_for(7, 100, "10.0.0.1"), 0);
+    wait_until(Duration::from_secs(5), || async {
+        rl_b.total_for(7, 100, "10.0.0.1") == 9
+    })
+    .await;
 
     // 4. Cache purge broadcast.
     assert_eq!(purge_b.purges.load(Ordering::SeqCst), 0);
@@ -702,4 +730,190 @@ async fn scatter_fetch_fans_out_skips_bad_peers_and_blocks_redirects() {
         0,
         "PeerClient must never follow redirects or leak X-Raahi-Cluster-Secret"
     );
+}
+
+struct VersionTrackingApplier {
+    applied: Mutex<Vec<(String, u64, u64)>>,
+    not_modified_versions: Mutex<Vec<(String, u64, u64)>>,
+}
+
+impl SnapshotApplier for VersionTrackingApplier {
+    fn apply_snapshot_json(&self, bytes: &[u8]) -> Result<AppliedSnapshot, String> {
+        let snap: FakeSnapshot = serde_json::from_slice(bytes).map_err(|e| e.to_string())?;
+        let tuple = (snap.incarnation.clone(), snap.config_version, snap.cert_version);
+        let mut applied = self.applied.lock().unwrap();
+        let changed = applied.last() != Some(&tuple);
+        if changed {
+            applied.push(tuple);
+        }
+        Ok(AppliedSnapshot {
+            incarnation: snap.incarnation,
+            config_version: snap.config_version,
+            cert_version: snap.cert_version,
+            changed,
+        })
+    }
+
+    fn apply_not_modified_versions(&self, incarnation: &str, config_version: u64, cert_version: u64) {
+        self.not_modified_versions
+            .lock()
+            .unwrap()
+            .push((incarnation.to_string(), config_version, cert_version));
+    }
+}
+
+#[tokio::test]
+async fn snapshot_sync_304_updates_versions_without_reapplying_and_blocks_cache_rollback() {
+    let dir = tempfile::tempdir().unwrap();
+    let cache_path = dir.path().join("cache.bin");
+
+    // 1. Pre-populate a valid encrypted cache for version 1.
+    let cache_auth = CacheAuthConfig {
+        cluster_id: "c1".into(),
+        primary_url: "http://127.0.0.1:1".into(),
+        cache_key: derive_cache_key("c1", "s1"),
+        max_age: Duration::from_secs(3600),
+    };
+    let old_bytes = serde_json::to_vec(&FakeSnapshot {
+        incarnation: "inc-1".into(),
+        config_version: 1,
+        cert_version: 1,
+    })
+    .unwrap();
+    let sealed_old = raahi_cluster::seal_cache_envelope(&cache_auth, &old_bytes).unwrap();
+    std::fs::write(&cache_path, sealed_old).unwrap();
+
+    // 2. Verify CacheAuthConfig rejects wrong cluster_id, primary_url, and secret (R2-5).
+    let wrong_cluster = CacheAuthConfig {
+        cluster_id: "c2".into(),
+        ..cache_auth.clone()
+    };
+    let applier_reject = Arc::new(VersionTrackingApplier {
+        applied: Mutex::new(Vec::new()),
+        not_modified_versions: Mutex::new(Vec::new()),
+    });
+    let svc_reject = SnapshotSyncService::new(
+        "http://127.0.0.1:1".into(),
+        Some("tok".into()),
+        Some(cache_path.clone()),
+        ClusterHandle::standalone("w"),
+        applier_reject.clone(),
+    )
+    .with_cache_auth(wrong_cluster);
+    assert!(svc_reject.load_cached_snapshot().is_err());
+    assert!(applier_reject.applied.lock().unwrap().is_empty());
+
+    // 3. Verify with_initial_state prevents SnapshotSyncService::run from rolling back
+    //    to the older disk cache when primary is unreachable (R2-6).
+    let applier_no_rollback = Arc::new(VersionTrackingApplier {
+        applied: Mutex::new(vec![("inc-1".into(), 5, 2)]),
+        not_modified_versions: Mutex::new(Vec::new()),
+    });
+    let svc_no_rollback = SnapshotSyncService::new(
+        "http://127.0.0.1:1".into(),
+        Some("tok".into()),
+        Some(cache_path.clone()),
+        ClusterHandle::standalone("w"),
+        applier_no_rollback.clone(),
+    )
+    .with_cache_auth(cache_auth)
+    .with_initial_state(
+        AppliedSnapshot {
+            incarnation: "inc-1".into(),
+            config_version: 5,
+            cert_version: 2,
+            changed: true,
+        },
+        Some("\"etag-5\"".into()),
+    )
+    .with_fallback_poll_interval(Duration::from_secs(60));
+    let (tx, rx) = watch::channel(false);
+    let task = tokio::spawn(async move { svc_no_rollback.run(rx).await });
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    let _ = tx.send(true);
+    let _ = task.await;
+    assert_eq!(
+        *applier_no_rollback.applied.lock().unwrap(),
+        vec![("inc-1".to_string(), 5, 2)],
+        "background sync must never roll back an already-applied bootstrap snapshot"
+    );
+
+    // 4. Verify 304 Not Modified with newer revision headers updates versions without re-applying (R2-13).
+    let app = Router::new().route(
+        "/internal/cluster/snapshot",
+        get(|headers: HeaderMap| async move {
+            if headers
+                .get(header::IF_NONE_MATCH)
+                .and_then(|v| v.to_str().ok())
+                == Some("\"same-content\"")
+            {
+                return (
+                    StatusCode::NOT_MODIFIED,
+                    [
+                        (header::ETAG, "\"same-content\""),
+                        (
+                            header::HeaderName::from_static(HEADER_INCARNATION),
+                            "inc-1",
+                        ),
+                        (
+                            header::HeaderName::from_static(HEADER_CONFIG_VERSION),
+                            "9",
+                        ),
+                        (
+                            header::HeaderName::from_static(HEADER_CERT_VERSION),
+                            "4",
+                        ),
+                    ],
+                )
+                    .into_response();
+            }
+            (
+                StatusCode::OK,
+                [(header::ETAG, "\"same-content\"")],
+                Json(FakeSnapshot {
+                    incarnation: "inc-1".into(),
+                    config_version: 5,
+                    cert_version: 2,
+                }),
+            )
+                .into_response()
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let applier_304 = Arc::new(VersionTrackingApplier {
+        applied: Mutex::new(Vec::new()),
+        not_modified_versions: Mutex::new(Vec::new()),
+    });
+    let svc_304 = SnapshotSyncService::new(
+        format!("http://{addr}"),
+        None,
+        None,
+        ClusterHandle::standalone("w"),
+        applier_304.clone(),
+    );
+    let (_applied, etag) = svc_304.pull_and_apply().await.unwrap();
+    assert_eq!(etag.as_deref(), Some("\"same-content\""));
+    assert_eq!(applier_304.applied.lock().unwrap().len(), 1);
+
+    let outcome = svc_304.pull_if_modified(etag.as_deref()).await.unwrap();
+    assert_eq!(
+        outcome,
+        raahi_cluster::PullOutcome::NotModified {
+            incarnation: Some("inc-1".into()),
+            config_version: Some(9),
+            cert_version: Some(4),
+        }
+    );
+    assert_eq!(applier_304.applied.lock().unwrap().len(), 1);
+    assert_eq!(
+        *applier_304.not_modified_versions.lock().unwrap(),
+        vec![("inc-1".to_string(), 9, 4)]
+    );
+
+    server.abort();
 }

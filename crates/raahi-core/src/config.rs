@@ -12,6 +12,16 @@ use crate::matching::{compile_path_regex, host_matches, is_regex_path, path_matc
 use crate::model::*;
 use crate::users::{SsoConfig, User};
 
+/// Active durable session entry replicated inside [`ClusterAuthSnapshot`] from
+/// Primary's SQLite `sessions` table so Workers validate cluster cookies against
+/// authoritative durable state (surviving restarts, password resets, and no-gossip).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ClusterActiveSession {
+    pub sid_hash: String,
+    pub user_id: Id,
+    pub expires_at_unix: u64,
+}
+
 /// Replicated admin authentication state carried inside [`ClusterSnapshot`] so
 /// workers enforce the primary's auth policy and can verify/resolve users and SSO.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -21,6 +31,9 @@ pub struct ClusterAuthSnapshot {
     pub sso: Option<SsoConfig>,
     #[serde(default)]
     pub users: Vec<User>,
+    /// Authoritative active session hashes from Primary's SQLite `sessions` table.
+    #[serde(default)]
+    pub active_sessions: Vec<ClusterActiveSession>,
 }
 
 /// Full cluster configuration and TLS certificate snapshot replicated from
@@ -136,6 +149,10 @@ pub fn compute_cert_hash(certificates: &[Certificate], active_certificate_id: Op
         h.update(c.cert_pem.as_bytes());
         h.update(b"\0");
         h.update(c.key_pem.as_bytes());
+        h.update(b"\0");
+        if let Ok(meta) = serde_json::to_vec(&(&c.acme_config, &c.acme_status)) {
+            h.update(&meta);
+        }
         h.update(b"\0");
     }
     h.finalize().iter().map(|b| format!("{b:02x}")).collect()
@@ -761,6 +778,7 @@ mod tests {
                 has_users: true,
                 sso: None,
                 users: vec![],
+                active_sessions: vec![],
             }),
         };
         snap.compute_hashes();

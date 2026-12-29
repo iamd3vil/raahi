@@ -16,7 +16,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use raahi_core::{
-    CredentialType, ImportDoc, JwtCred, ProxyConfig, RouteSplit, ServiceSpec, Target,
+    ClusterActiveSession, ClusterAuthSnapshot, ClusterSnapshot, CredentialType, ImportDoc, JwtCred,
+    ProxyConfig, RouteSplit, ServiceSpec, SsoConfig, Target,
 };
 use serde::Serialize;
 use sqlx::SqlitePool;
@@ -682,5 +683,193 @@ impl Store {
         };
         cfg.compile_path_regexes();
         Ok(cfg)
+    }
+
+    /// Build a complete, transactionally coherent [`ClusterSnapshot`] (routing config,
+    /// certificates, settings, admin token hash, users, SSO config, and active sessions)
+    /// from a single SQLite read transaction.
+    pub async fn build_cluster_snapshot(
+        &self,
+        primary_incarnation: &str,
+        config_version: u64,
+        cert_version: u64,
+    ) -> Result<ClusterSnapshot, StoreError> {
+        use sqlx::Row;
+
+        let mut tx = self.pool.begin().await?;
+        let services: Vec<_> = sqlx::query("SELECT * FROM services ORDER BY id")
+            .fetch_all(&mut *tx)
+            .await?
+            .iter()
+            .map(crate::rows::map_service)
+            .collect();
+        let targets: Vec<_> = sqlx::query("SELECT * FROM targets ORDER BY id")
+            .fetch_all(&mut *tx)
+            .await?
+            .iter()
+            .map(crate::rows::map_target)
+            .collect();
+        let routes: Vec<_> = sqlx::query("SELECT * FROM routes ORDER BY id")
+            .fetch_all(&mut *tx)
+            .await?
+            .iter()
+            .map(crate::rows::map_route)
+            .collect();
+        let stream_routes: Vec<_> = sqlx::query("SELECT * FROM stream_routes ORDER BY id")
+            .fetch_all(&mut *tx)
+            .await?
+            .iter()
+            .map(crate::rows::map_stream_route)
+            .collect();
+        let plugins: Vec<_> = sqlx::query("SELECT * FROM plugins ORDER BY ordering, id")
+            .fetch_all(&mut *tx)
+            .await?
+            .iter()
+            .map(crate::rows::map_plugin)
+            .collect();
+        let consumers: Vec<_> = sqlx::query("SELECT * FROM consumers ORDER BY id")
+            .fetch_all(&mut *tx)
+            .await?
+            .iter()
+            .map(crate::rows::map_consumer)
+            .collect();
+        let creds: Vec<_> = sqlx::query("SELECT * FROM consumer_credentials ORDER BY id")
+            .fetch_all(&mut *tx)
+            .await?
+            .iter()
+            .map(crate::rows::map_credential)
+            .collect();
+        let settings_row = sqlx::query("SELECT * FROM settings WHERE id = 1")
+            .fetch_one(&mut *tx)
+            .await?;
+        let settings = crate::rows::map_settings(&settings_row);
+        let admin_token_hash: Option<String> = settings_row.get("admin_token_hash");
+        let sso: Option<SsoConfig> = settings_row
+            .get::<Option<String>, _>("sso_config")
+            .and_then(|s| serde_json::from_str(&s).ok());
+        let wasm_modules = sqlx::query("SELECT * FROM wasm_modules ORDER BY id")
+            .fetch_all(&mut *tx)
+            .await?
+            .iter()
+            .map(crate::rows::map_wasm_module)
+            .map(|m| (m.name, std::sync::Arc::new(m.wasm)))
+            .collect();
+        let certificates: Vec<_> = sqlx::query("SELECT * FROM certificates ORDER BY id")
+            .fetch_all(&mut *tx)
+            .await?
+            .iter()
+            .map(crate::rows::map_certificate)
+            .collect();
+        let users: Vec<_> = sqlx::query("SELECT * FROM users ORDER BY id")
+            .fetch_all(&mut *tx)
+            .await?
+            .iter()
+            .map(crate::users::map_user)
+            .collect();
+        let now_rfc3339 = chrono::Utc::now().to_rfc3339();
+        let active_sessions: Vec<ClusterActiveSession> = sqlx::query(
+            "SELECT token_hash, user_id, expires_at FROM sessions \
+             WHERE expires_at > ? ORDER BY token_hash",
+        )
+        .bind(&now_rfc3339)
+        .fetch_all(&mut *tx)
+        .await?
+        .into_iter()
+        .map(|r| {
+            let exp_str: String = r.get("expires_at");
+            let exp_unix = crate::rows::parse_dt(&exp_str).timestamp().max(0) as u64;
+            ClusterActiveSession {
+                sid_hash: r.get("token_hash"),
+                user_id: r.get("user_id"),
+                expires_at_unix: exp_unix,
+            }
+        })
+        .collect();
+        tx.commit().await?;
+
+        let services = services.into_iter().map(|s| (s.id, s)).collect();
+        let mut targets_map: HashMap<i64, Vec<Target>> = HashMap::new();
+        for t in targets
+            .into_iter()
+            .filter(|t| t.enabled && t.state != raahi_core::TargetState::Draining)
+        {
+            targets_map.entry(t.service_id).or_default().push(t);
+        }
+        let routes = routes.into_iter().filter(|r| r.enabled).collect();
+        let stream_routes = stream_routes.into_iter().filter(|r| r.enabled).collect();
+        let plugins = plugins.into_iter().filter(|p| p.enabled).collect();
+        let consumers = consumers.into_iter().map(|c| (c.id, c)).collect();
+
+        let mut key_index = HashMap::new();
+        let mut basic_index = HashMap::new();
+        let mut jwt_index = HashMap::new();
+        for cr in creds {
+            match cr.credential_type {
+                CredentialType::KeyAuth => {
+                    key_index.insert(cr.identifier, cr.consumer_id);
+                }
+                CredentialType::BasicAuth => {
+                    if let Some(secret) = cr.secret {
+                        basic_index.insert(cr.identifier, (cr.consumer_id, secret));
+                    }
+                }
+                CredentialType::Jwt => {
+                    let Some(blob) = cr.secret else { continue };
+                    let Ok(v) = serde_json::from_str::<serde_json::Value>(&blob) else {
+                        continue;
+                    };
+                    let algorithm = v["algorithm"].as_str().unwrap_or("HS256").to_string();
+                    let Some(secret) = v["secret"].as_str() else {
+                        continue;
+                    };
+                    jwt_index.insert(
+                        cr.identifier,
+                        JwtCred {
+                            consumer_id: cr.consumer_id,
+                            algorithm,
+                            secret: secret.to_string(),
+                        },
+                    );
+                }
+            }
+        }
+
+        let active_certificate_id = settings.active_certificate_id;
+        let mut config = ProxyConfig {
+            version: config_version,
+            routes,
+            stream_routes,
+            services,
+            targets: targets_map,
+            plugins,
+            consumers,
+            key_index,
+            basic_index,
+            jwt_index,
+            wasm_modules,
+            path_regexes: Default::default(),
+            settings,
+        };
+        config.compile_path_regexes();
+
+        let mut snap = ClusterSnapshot {
+            primary_incarnation: primary_incarnation.to_string(),
+            version: config_version,
+            cert_version,
+            config_hash: String::new(),
+            cert_hash: String::new(),
+            config,
+            certificates,
+            active_certificate_id,
+            auth: Some(ClusterAuthSnapshot {
+                admin_token_hash,
+                has_users: !users.is_empty(),
+                sso,
+                users,
+                active_sessions,
+            }),
+        };
+        snap.compute_hashes();
+        Ok(snap)
     }
 }

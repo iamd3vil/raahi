@@ -73,6 +73,10 @@ impl AcmeHandle {
         self.notify.notify_one();
     }
 
+    /// Set whether this node acts as ACME leader.
+    ///
+    /// Note: Cluster roles are currently startup-configured (Primary vs Worker); dynamic
+    /// mid-process leadership failover would additionally require write-fencing tokens.
     pub fn set_leader(&self, leader: bool) {
         let was_leader = self.is_leader.swap(leader, Ordering::AcqRel);
         if leader && !was_leader {
@@ -310,14 +314,9 @@ async fn issue_certificate(
                 AcmeChallenge::TlsAlpn01 => {
                     let challenge_certificate =
                         tls_alpn_certificate(&domain, key_authorization.digest().as_ref())?;
-                    challenges.insert(&domain, challenge_certificate);
                     alpn_domains.push(domain.clone());
-                    if !challenges.wait_propagated(&domain).await {
-                        warn!(
-                            domain = %domain,
-                            "ACME TLS-ALPN-01 challenge propagation barrier timed out before all peers acknowledged"
-                        );
-                    }
+                    install_and_wait_alpn_challenge(challenges, &domain, challenge_certificate)
+                        .await?;
                 }
             }
             challenge.set_ready().await?;
@@ -403,6 +402,21 @@ async fn load_account_with_client(
         .upsert_acme_account(directory_url, email, &serde_json::to_string(&credentials)?)
         .await?;
     Ok(account)
+}
+
+async fn install_and_wait_alpn_challenge(
+    challenges: &AlpnChallengeRegistry,
+    domain: &str,
+    cert: AlpnChallengeCertificate,
+) -> Result<(), AcmeError> {
+    challenges.insert(domain, cert);
+    if !challenges.wait_propagated(domain).await {
+        challenges.remove(domain);
+        return Err(AcmeError::Config(format!(
+            "ACME TLS-ALPN-01 challenge for {domain} did not propagate to all live cluster peers before timeout"
+        )));
+    }
+    Ok(())
 }
 
 fn tls_alpn_certificate(
@@ -652,6 +666,24 @@ mod tests {
         assert_eq!(handle.cert_version(), 1);
         rx.changed().await.unwrap();
         assert_eq!(*rx.borrow(), 1);
+    }
+
+    #[tokio::test]
+    async fn alpn_challenge_barrier_fails_closed_on_timeout_and_cleans_up() {
+        let challenges = AlpnChallengeRegistry::default();
+        challenges.set_propagation_barrier(Arc::new(|_| Box::pin(async { false })));
+        let cert = AlpnChallengeCertificate {
+            cert_pem: "CERT".into(),
+            key_pem: "KEY".into(),
+        };
+        let err = install_and_wait_alpn_challenge(&challenges, "example.com", cert)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("did not propagate"));
+        assert!(
+            challenges.get("example.com").is_none(),
+            "failed barrier must remove local challenge before returning"
+        );
     }
 }
 

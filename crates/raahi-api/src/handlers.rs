@@ -28,12 +28,15 @@ pub async fn healthz() -> &'static str {
 }
 
 /// Readiness probe: returns `200 OK` when initial authoritative state has been
-/// loaded (always true on Standalone/Primary; true on Worker once cache or
-/// Primary snapshot has been applied) and configured gossip is running.
+/// loaded, configured gossip is running, startup listeners match the replicated
+/// snapshot (R2-8), and snapshot sync is not repeatedly failing (R2-19).
 pub async fn readyz(State(s): State<AppState>) -> impl IntoResponse {
     let snapshot_ready = s.ready.load(Ordering::Acquire);
     let gossip_healthy = s.cluster.is_healthy();
-    let ok = snapshot_ready && gossip_healthy;
+    let listener_restart_required = s.listener_restart_required.load(Ordering::Acquire);
+    let consecutive_sync_failures = s.sync_status.consecutive_failures.load(Ordering::Acquire);
+    let sync_healthy = consecutive_sync_failures < 5;
+    let ok = snapshot_ready && gossip_healthy && !listener_restart_required && sync_healthy;
     let status = if ok {
         StatusCode::OK
     } else {
@@ -45,6 +48,8 @@ pub async fn readyz(State(s): State<AppState>) -> impl IntoResponse {
             "ready": ok,
             "snapshot_ready": snapshot_ready,
             "gossip_healthy": gossip_healthy,
+            "listener_restart_required": listener_restart_required,
+            "consecutive_sync_failures": consecutive_sync_failures,
         })),
     )
 }
@@ -1132,25 +1137,37 @@ pub struct LocalQuery {
     pub local: bool,
 }
 
-pub async fn metrics(State(s): State<AppState>, Query(q): Query<LocalQuery>) -> Json<Value> {
+pub async fn metrics(
+    State(s): State<AppState>,
+    Query(q): Query<LocalQuery>,
+) -> impl IntoResponse {
     let local_internal = s.metrics.internal_snapshot();
     if !q.local && s.cluster.is_enabled() {
         let urls = s.cluster.peer_admin_urls().await;
         if !urls.is_empty() {
             let mut all = Vec::with_capacity(urls.len() + 1);
             all.push(local_internal);
-            let peers = s
+            let res = s
                 .peer_client
-                .fetch_peer_json::<raahi_proxy::InternalMetricsSnapshot>(
+                .fetch_peer_json_detailed::<raahi_proxy::InternalMetricsSnapshot>(
                     &urls,
                     "/internal/cluster/metrics",
                 )
                 .await;
-            all.extend(peers);
-            return Json(json!(raahi_proxy::MetricsSnapshot::merge_internal(&all)));
+            let failed = res.failed;
+            all.extend(res.items);
+            let mut resp = Json(json!(raahi_proxy::MetricsSnapshot::merge_internal(&all)))
+                .into_response();
+            if failed > 0
+                && let Ok(hv) = axum::http::HeaderValue::from_str(&failed.to_string())
+            {
+                resp.headers_mut()
+                    .insert("x-raahi-cluster-peers-failed", hv);
+            }
+            return resp;
         }
     }
-    Json(json!(local_internal.snapshot))
+    Json(json!(local_internal.snapshot)).into_response()
 }
 
 #[derive(Deserialize)]
@@ -1164,7 +1181,10 @@ fn default_limit() -> usize {
     100
 }
 
-pub async fn requests(State(s): State<AppState>, Query(q): Query<RequestsQuery>) -> Json<Value> {
+pub async fn requests(
+    State(s): State<AppState>,
+    Query(q): Query<RequestsQuery>,
+) -> impl IntoResponse {
     let limit = q.limit.min(500);
     let local = s.metrics.recent(limit);
     if !q.local && s.cluster.is_enabled() {
@@ -1173,15 +1193,23 @@ pub async fn requests(State(s): State<AppState>, Query(q): Query<RequestsQuery>)
             let mut all = Vec::with_capacity(urls.len() + 1);
             all.push(local);
             let path = format!("/internal/cluster/requests?limit={limit}");
-            let peers = s
+            let res = s
                 .peer_client
-                .fetch_peer_json::<Vec<raahi_proxy::RequestRecord>>(&urls, &path)
+                .fetch_peer_json_detailed::<Vec<raahi_proxy::RequestRecord>>(&urls, &path)
                 .await;
-            all.extend(peers);
-            return Json(json!(raahi_proxy::merge_recent(&all, limit)));
+            let failed = res.failed;
+            all.extend(res.items);
+            let mut resp = Json(json!(raahi_proxy::merge_recent(&all, limit))).into_response();
+            if failed > 0
+                && let Ok(hv) = axum::http::HeaderValue::from_str(&failed.to_string())
+            {
+                resp.headers_mut()
+                    .insert("x-raahi-cluster-peers-failed", hv);
+            }
+            return resp;
         }
     }
-    Json(json!(local))
+    Json(json!(local)).into_response()
 }
 
 /// SSE stream of completed requests for the live tail / dashboard.
@@ -1684,13 +1712,21 @@ mod settings_tests {
             .as_deref()
             .filter(|s| !s.is_empty())
             .map(|s| raahi_cluster::derive_rpc_token("test-cluster", s));
+        let telemetry_token = cluster_secret
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .map(|s| raahi_cluster::derive_telemetry_token("test-cluster", s));
         let auth = if cluster.role() == ClusterRole::Worker {
-            Arc::new(crate::AuthState::new_worker(cluster_secret.as_deref()))
+            Arc::new(crate::AuthState::new_worker(
+                "test-cluster",
+                cluster_secret.as_deref(),
+            ))
         } else {
             Arc::new(crate::AuthState::with_cluster_secret(
                 None,
                 false,
                 None,
+                "test-cluster",
                 cluster_secret.as_deref(),
             ))
         };
@@ -1707,13 +1743,18 @@ mod settings_tests {
             ui_dir: None,
             auth,
             cluster,
-            peer_client: raahi_cluster::PeerClient::default_with_secret(rpc_token.clone()),
+            peer_client: raahi_cluster::PeerClient::default_with_secret(telemetry_token.clone()),
             cluster_rpc_token: rpc_token,
+            cluster_telemetry_token: telemetry_token,
             primary_incarnation: "test-inc-1".to_string(),
             primary_url,
             cert_version: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             cluster_events_tx,
             cluster_snapshot: Arc::new(arc_swap::ArcSwap::from_pointee(None)),
+            snapshot_build_lock: Arc::new(tokio::sync::Mutex::new(())),
+            snapshot_dirty: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            sync_status: Arc::new(raahi_cluster::SnapshotSyncStatus::default()),
+            listener_restart_required: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             ready: Arc::new(std::sync::atomic::AtomicBool::new(!is_worker)),
             shutdown_rx,
         };
@@ -1944,7 +1985,23 @@ mod settings_tests {
             .unwrap();
         assert_eq!(res.status(), StatusCode::UNAUTHORIZED);
 
-        // Correct derived RPC token -> 200 with Cache-Control: no-store and ETag.
+        // Telemetry token (lower privilege) MUST be rejected on /internal/cluster/snapshot (R2-7).
+        let telemetry_token = state.cluster_telemetry_token.clone().unwrap();
+        let res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::GET)
+                    .uri("/internal/cluster/snapshot")
+                    .header(raahi_cluster::CLUSTER_SECRET_HEADER, &telemetry_token)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::UNAUTHORIZED);
+
+        // Correct derived RPC token -> 200 with Cache-Control: no-store, ETag, and version headers.
         let res = app
             .clone()
             .oneshot(
@@ -1964,6 +2021,11 @@ mod settings_tests {
                 .and_then(|v| v.to_str().ok()),
             Some("no-store")
         );
+        assert!(
+            res.headers()
+                .get(raahi_cluster::HEADER_CONFIG_VERSION)
+                .is_some()
+        );
         let etag = res
             .headers()
             .get(axum::http::header::ETAG)
@@ -1978,7 +2040,7 @@ mod settings_tests {
         assert_eq!(snap.config.services.len(), 1);
         assert!(!snap.config_hash.is_empty());
 
-        // Matching If-None-Match -> 304 Not Modified.
+        // Matching If-None-Match -> 304 Not Modified with revision headers (R2-13).
         let res304 = app
             .oneshot(
                 Request::builder()
@@ -1992,6 +2054,13 @@ mod settings_tests {
             .await
             .unwrap();
         assert_eq!(res304.status(), StatusCode::NOT_MODIFIED);
+        assert_eq!(
+            res304
+                .headers()
+                .get(raahi_cluster::HEADER_CONFIG_VERSION)
+                .and_then(|v| v.to_str().ok()),
+            Some(snap.version.to_string().as_str())
+        );
     }
 
     #[tokio::test]
@@ -2051,10 +2120,8 @@ mod settings_tests {
             advertise_addr: Some(addr_a),
             seeds: vec![addr_b.to_string()],
             secret: Some("s3cr3t".into()),
-            primary_url: None,
-            peer_admin_url: None,
             gossip_interval: std::time::Duration::from_millis(50),
-            snapshot_cache_path: None,
+            ..ClusterConfig::default()
         };
         let cfg_b = ClusterConfig {
             role: ClusterRole::Standalone,
@@ -2064,10 +2131,9 @@ mod settings_tests {
             advertise_addr: Some(addr_b),
             seeds: vec![addr_a.to_string()],
             secret: Some("s3cr3t".into()),
-            primary_url: None,
             peer_admin_url: Some(peer_admin_url),
             gossip_interval: std::time::Duration::from_millis(50),
-            snapshot_cache_path: None,
+            ..ClusterConfig::default()
         };
 
         let (svc_a, handle_a) = ClusterService::new(cfg_a, ClusterBridges::default());
@@ -2090,17 +2156,17 @@ mod settings_tests {
         .expect("node-a should discover node-b");
 
         let (app, state) = test_app_with_cluster(handle_a, Some("s3cr3t".into()), None).await;
-        let rpc_token = state.cluster_rpc_token.clone().unwrap();
+        let telemetry_token = state.cluster_telemetry_token.clone().unwrap();
         state.metrics.record(make_rec(100, 200));
 
-        // Internal metrics returns local-only (1 request).
+        // Internal metrics returns local-only (1 request) with derived telemetry token.
         let res = app
             .clone()
             .oneshot(
                 Request::builder()
                     .method(Method::GET)
                     .uri("/internal/cluster/metrics")
-                    .header(raahi_cluster::CLUSTER_SECRET_HEADER, &rpc_token)
+                    .header(raahi_cluster::CLUSTER_SECRET_HEADER, &telemetry_token)
                     .body(Body::empty())
                     .unwrap(),
             )
@@ -2245,12 +2311,17 @@ mod settings_tests {
 
         // Apply Primary's authoritative auth snapshot (admin token enabled).
         let admin_token = "primary-admin-tok";
-        state.auth.apply_cluster_auth(&ClusterAuthSnapshot {
-            admin_token_hash: Some(crate::sha256_hex(admin_token)),
-            has_users: false,
-            sso: None,
-            users: vec![],
-        });
+        state.auth.apply_cluster_auth(
+            &ClusterAuthSnapshot {
+                admin_token_hash: Some(crate::sha256_hex(admin_token)),
+                has_users: false,
+                sso: None,
+                users: vec![],
+                active_sessions: vec![],
+            },
+            "inc-1",
+            1,
+        );
         state.ready.store(true, Ordering::Release);
 
         let ready_ok = app

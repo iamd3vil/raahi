@@ -314,19 +314,28 @@ impl PluginSet {
     }
 
     /// Apply a peer's exported rate-limit counts idempotently for one plugin.
-    /// Returns `true` if the plugin existed and accepted the update, `false` if absent.
+    /// Returns `Some(instance_id)` if the plugin existed and handled the epoch,
+    /// or `None` if the plugin is absent or the epoch is deferred.
     pub fn apply_peer_rate_limits(
         &self,
         peer_id: &str,
         plugin_id: Id,
         epoch: u64,
         counts: &[(String, u32)],
-    ) -> bool {
+    ) -> Option<u64> {
         if let Some(PluginInstance::RateLimit(state)) = self.instances.get(&plugin_id) {
-            state.apply_peer_counts(peer_id, epoch, counts);
-            true
+            state.apply_peer_counts(peer_id, epoch, counts)
         } else {
-            false
+            None
+        }
+    }
+
+    /// Current unique state instance ID for a rate-limit plugin (changes whenever
+    /// plugin config is modified and a fresh `RateLimitState` is constructed).
+    pub fn rate_limit_instance_id(&self, plugin_id: Id) -> Option<u64> {
+        match self.instances.get(&plugin_id) {
+            Some(PluginInstance::RateLimit(state)) => Some(state.instance_id()),
+            _ => None,
         }
     }
 

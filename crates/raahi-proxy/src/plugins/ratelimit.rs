@@ -23,8 +23,8 @@
 use std::collections::HashMap;
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
-use std::sync::atomic::{AtomicU32, Ordering};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use arc_swap::ArcSwap;
@@ -34,10 +34,15 @@ use serde::{Deserialize, Serialize};
 
 use super::{Action, Effects, ReqInput, ShortResp};
 
-/// Default count-min sketch dimensions: 4 hashes x 32,768 slots (<0.5% false
-/// positive probability even at 10,000 overflow keys).
+/// Monotonic ID assigned to every newly created [`RateLimitState`] instance so
+/// gossip deduplication detects plugin config replacement and replays active
+/// peer counts into the replacement state.
+static NEXT_INSTANCE_ID: AtomicU64 = AtomicU64::new(1);
+
+/// Default count-min sketch dimensions for lazily-allocated overflow/peer sketches.
 const ESTIMATOR_HASHES: usize = 4;
 const DEFAULT_ESTIMATOR_SLOTS: usize = 32_768;
+const ROUTE_ESTIMATOR_SLOTS: usize = 1024;
 const MIN_ESTIMATOR_SLOTS: usize = 256;
 const MAX_ESTIMATOR_SLOTS: usize = 262_144;
 
@@ -97,12 +102,16 @@ pub struct RateLimitBucketExport {
 
 struct EpochSlot {
     epoch: u64,
+    hashes: usize,
+    slots: usize,
     /// Exact sharded local counters (also the heavy-hitter set for gossip export).
     exact_shards: Box<[RwLock<HashMap<String, AtomicU32>>]>,
-    /// Lock-free count-min sketch tracking every local key (including evicted/overflow keys).
-    local_est: Estimator,
-    /// Lock-free count-min sketch holding idempotently merged peer counts.
-    peer_est: Estimator,
+    /// Lazily-allocated count-min sketch used ONLY when a shard exceeds
+    /// `SHARD_MAX_EXACT_KEYS` (zero memory cost for standalone/low-cardinality plugins).
+    local_est: OnceLock<Estimator>,
+    /// Lazily-allocated count-min sketch holding idempotently merged peer counts
+    /// (zero memory cost for standalone or idle plugins).
+    peer_est: OnceLock<Estimator>,
 }
 
 impl EpochSlot {
@@ -113,9 +122,31 @@ impl EpochSlot {
             .into_boxed_slice();
         EpochSlot {
             epoch,
+            hashes,
+            slots,
             exact_shards,
-            local_est: Estimator::new(hashes, slots),
-            peer_est: Estimator::new(hashes, slots),
+            local_est: OnceLock::new(),
+            peer_est: OnceLock::new(),
+        }
+    }
+
+    #[inline]
+    fn local_est_or_init(&self) -> &Estimator {
+        self.local_est
+            .get_or_init(|| Estimator::new(self.hashes, self.slots))
+    }
+
+    #[inline]
+    fn peer_est_or_init(&self) -> &Estimator {
+        self.peer_est
+            .get_or_init(|| Estimator::new(self.hashes, self.slots))
+    }
+
+    #[inline]
+    fn get_peer(&self, key: &str) -> u32 {
+        match self.peer_est.get() {
+            Some(est) => est_to_u32(est.get(key)),
+            None => 0,
         }
     }
 
@@ -128,11 +159,15 @@ impl EpochSlot {
 
     /// Atomically increment local count for `key` and return the new local count.
     ///
-    /// Existing keys take only a shared read lock + `AtomicU32::fetch_add`, making
-    /// hot-key updates concurrent and exact/linearizable (critical for low limits
-    /// like `limit = 1`). Newly seen keys also update `local_est` and promote into
-    /// a full shard via Space-Saving replacement once their frequency beats the
-    /// shard's coldest entry.
+    /// - Existing resident keys take only a shared read lock + `AtomicU32::fetch_add`
+    ///   (linearizable exact admission, zero write-lock contention).
+    /// - First observation serializes under the shard write lock before touching any
+    ///   counter or sketch, eliminating the concurrent first-insertion double-count
+    ///   race and keeping resident keys 100% free of sketch collision contamination.
+    /// - Overflow keys beyond `SHARD_MAX_EXACT_KEYS` use the lazily-allocated
+    ///   `pingora_limits::estimator::Estimator` (serialized under the shard write
+    ///   lock so overflow admission is also atomic) and promote into the shard via
+    ///   Space-Saving replacement once their frequency beats the shard's coldest entry.
     fn incr_local(&self, key: &str) -> u32 {
         let idx = Self::shard_idx(key);
 
@@ -140,24 +175,28 @@ impl EpochSlot {
         if let Ok(shard) = self.exact_shards[idx].read()
             && let Some(counter) = shard.get(key)
         {
-            let next = counter.fetch_add(1, Ordering::Relaxed).saturating_add(1);
-            // Keep local_est synchronized so evicted keys retain their count if seen again.
-            self.local_est.incr(key, 1);
-            return next;
+            return counter.fetch_add(1, Ordering::Relaxed).saturating_add(1);
         }
 
-        // Slow path: first observation in this epoch (or previously overflowed key).
-        let est_val = est_to_u32(self.local_est.incr(key, 1));
+        // Slow path: serialize first insertion and overflow updates under shard write lock.
         if let Ok(mut shard) = self.exact_shards[idx].write() {
             if let Some(counter) = shard.get(key) {
                 return counter.fetch_add(1, Ordering::Relaxed).saturating_add(1);
             }
             if shard.len() < SHARD_MAX_EXACT_KEYS {
-                shard.insert(key.to_string(), AtomicU32::new(est_val));
-                return est_val;
+                // If an overflow sketch already exists (this key may have been evicted
+                // earlier in the same epoch), carry its prior sketch estimate forward.
+                let initial = match self.local_est.get() {
+                    Some(est) => est_to_u32(est.incr(key, 1)),
+                    None => 1,
+                };
+                shard.insert(key.to_string(), AtomicU32::new(initial));
+                return initial;
             }
-            // Count-Min-guided Space-Saving: displace the coldest key if `est_val`
-            // is strictly hotter so newly active clients are always exported.
+            // Shard is full: track overflow key in lazy Count-Min Sketch and displace
+            // the coldest resident key once `est_val > cold_val`.
+            let est = self.local_est_or_init();
+            let est_val = est_to_u32(est.incr(key, 1));
             if let Some((cold_key, cold_val)) = shard
                 .iter()
                 .map(|(k, v)| (k, v.load(Ordering::Relaxed)))
@@ -166,10 +205,17 @@ impl EpochSlot {
             {
                 let cold_key = cold_key.clone();
                 shard.remove(&cold_key);
+                // Preserve the evicted key's exact count in the sketch if it returns.
+                let prior = est_to_u32(est.get(cold_key.as_str()));
+                if cold_val > prior {
+                    est.incr(cold_key.as_str(), (cold_val - prior) as isize);
+                }
                 shard.insert(key.to_string(), AtomicU32::new(est_val));
             }
+            return est_val;
         }
-        est_val
+
+        est_to_u32(self.local_est_or_init().incr(key, 1))
     }
 
     /// Read the local count for `key` (exact shard first, falling back to `local_est`).
@@ -180,7 +226,10 @@ impl EpochSlot {
         {
             return counter.load(Ordering::Relaxed);
         }
-        est_to_u32(self.local_est.get(key))
+        match self.local_est.get() {
+            Some(est) => est_to_u32(est.get(key)),
+            None => 0,
+        }
     }
 
     /// Export all non-zero local counts currently tracked in exact shards.
@@ -229,6 +278,7 @@ impl EpochPair {
 type PeerEpochMap = HashMap<String, HashMap<u64, HashMap<String, u32>>>;
 
 pub struct RateLimitState {
+    instance_id: u64,
     cfg: RateLimitCfg,
     hashes: usize,
     slots: usize,
@@ -243,17 +293,27 @@ pub struct RateLimitState {
 
 impl RateLimitState {
     pub fn new(cfg: RateLimitCfg) -> Self {
+        let default_slots = if cfg.key == RateKey::Route {
+            ROUTE_ESTIMATOR_SLOTS
+        } else {
+            DEFAULT_ESTIMATOR_SLOTS
+        };
         let slots = cfg
             .estimator_slots
-            .unwrap_or(DEFAULT_ESTIMATOR_SLOTS)
+            .unwrap_or(default_slots)
             .clamp(MIN_ESTIMATOR_SLOTS, MAX_ESTIMATOR_SLOTS);
         Self::with_dims(cfg, ESTIMATOR_HASHES, slots)
+    }
+
+    pub fn instance_id(&self) -> u64 {
+        self.instance_id
     }
 
     fn with_dims(cfg: RateLimitCfg, hashes: usize, slots: usize) -> Self {
         let window_secs = cfg.window_secs.max(1);
         let epoch = now_unix_duration().as_secs() / window_secs;
         RateLimitState {
+            instance_id: NEXT_INSTANCE_ID.fetch_add(1, Ordering::Relaxed),
             cfg,
             hashes,
             slots,
@@ -265,11 +325,17 @@ impl RateLimitState {
 
     #[cfg(test)]
     fn with_initial_epoch(cfg: RateLimitCfg, epoch: u64) -> Self {
+        let default_slots = if cfg.key == RateKey::Route {
+            ROUTE_ESTIMATOR_SLOTS
+        } else {
+            DEFAULT_ESTIMATOR_SLOTS
+        };
         let slots = cfg
             .estimator_slots
-            .unwrap_or(DEFAULT_ESTIMATOR_SLOTS)
+            .unwrap_or(default_slots)
             .clamp(MIN_ESTIMATOR_SLOTS, MAX_ESTIMATOR_SLOTS);
         RateLimitState {
+            instance_id: NEXT_INSTANCE_ID.fetch_add(1, Ordering::Relaxed),
             cfg,
             hashes: ESTIMATOR_HASHES,
             slots,
@@ -315,13 +381,13 @@ impl RateLimitState {
 
         let active_epoch = pair.cur.epoch;
         let local_cur = pair.cur.incr_local(key.as_str());
-        let peer_cur = est_to_u32(pair.cur.peer_est.get(key.as_str()));
+        let peer_cur = pair.cur.get_peer(key.as_str());
         let cur_count = local_cur.saturating_add(peer_cur);
 
         let prev_count = match &pair.prev {
             Some(p) if p.epoch + 1 == active_epoch => {
                 let lp = p.get_local(key.as_str());
-                let pp = est_to_u32(p.peer_est.get(key.as_str()));
+                let pp = p.get_peer(key.as_str());
                 lp.saturating_add(pp)
             }
             _ => 0,
@@ -408,14 +474,17 @@ impl RateLimitState {
 
     /// Idempotently merge a peer's cumulative counts for `epoch`.
     ///
-    /// Computes `delta = new_count.saturating_sub(prev_seen)` per
-    /// `(peer_incarnation, epoch, key)` and increments the matching epoch's
-    /// `peer_est` (current, previous, or `cur_epoch + 1`). Epochs older than
-    /// `cur_epoch - 1` or further ahead than `cur_epoch + 1` are ignored, and
-    /// expired epochs are pruned from peer tracking.
-    pub fn apply_peer_counts(&self, peer_id: &str, epoch: u64, counts: &[(String, u32)]) {
+    /// Returns `Some(instance_id)` if the update was applied or permanently stale
+    /// (`epoch < cur - 1`), or `None` if `epoch > cur + 1` (deferred until local
+    /// clock advances).
+    pub fn apply_peer_counts(
+        &self,
+        peer_id: &str,
+        epoch: u64,
+        counts: &[(String, u32)],
+    ) -> Option<u64> {
         let now_epoch = now_unix_duration().as_secs() / self.cfg.window_secs.max(1);
-        self.apply_peer_counts_at(peer_id, epoch, counts, now_epoch);
+        self.apply_peer_counts_at(peer_id, epoch, counts, now_epoch)
     }
 
     fn apply_peer_counts_at(
@@ -424,20 +493,24 @@ impl RateLimitState {
         epoch: u64,
         counts: &[(String, u32)],
         now_epoch: u64,
-    ) {
+    ) -> Option<u64> {
         let pair = self.load_or_rotate(now_epoch);
         let cur_epoch = pair.cur.epoch;
         let min_epoch = cur_epoch.saturating_sub(1);
         let max_epoch = cur_epoch.saturating_add(1);
 
-        let slot = if epoch < min_epoch || epoch > max_epoch {
+        if epoch > max_epoch {
+            return None;
+        }
+
+        let slot = if epoch < min_epoch {
             None
         } else {
             self.slot_for_epoch(epoch, cur_epoch)
         };
 
         let Ok(mut seen) = self.peer_seen.lock() else {
-            return;
+            return None;
         };
 
         // Prune stale epochs from every tracked peer and drop empty peer maps.
@@ -447,11 +520,12 @@ impl RateLimitState {
         });
 
         let Some(slot) = slot else {
-            return;
+            // Permanently expired epoch: acknowledge so gossip does not retry forever.
+            return Some(self.instance_id);
         };
 
         if counts.is_empty() {
-            return;
+            return Some(self.instance_id);
         }
 
         let epoch_map = seen
@@ -460,14 +534,16 @@ impl RateLimitState {
             .entry(epoch)
             .or_default();
 
+        let peer_est = slot.peer_est_or_init();
         for (key, new_count) in counts {
             let entry = epoch_map.entry(key.clone()).or_insert(0);
             let delta = new_count.saturating_sub(*entry);
             if delta > 0 {
                 *entry = *new_count;
-                slot.peer_est.incr(key.as_str(), delta as isize);
+                peer_est.incr(key.as_str(), delta as isize);
             }
         }
+        Some(self.instance_id)
     }
 
     /// Prune expired epoch watermarks while retaining active-epoch watermarks for
@@ -954,5 +1030,51 @@ mod tests {
             exported[0].counts,
             vec![("10.0.0.2".to_string(), 10), ("10.0.0.3".to_string(), 5)]
         );
+    }
+
+    #[test]
+    fn concurrent_first_insertion_exact_count_and_lazy_sketch_allocation() {
+        // Regression test for R2-12 & R2-17:
+        // 1. 32 threads hitting a brand-new key simultaneously at limit=32 must ALL
+        //    succeed with final exact count == 32 (zero double-counting!).
+        // 2. Neither local_est nor peer_est is allocated for low-cardinality standalone plugins.
+        let epoch = 70_000u64;
+        let st = Arc::new(RateLimitState::with_initial_epoch(
+            RateLimitCfg {
+                limit: 32,
+                window_secs: 60,
+                key: RateKey::Ip,
+                headers: false,
+                estimator_slots: None,
+            },
+            epoch,
+        ));
+        let threads = 32usize;
+        let barrier = Arc::new(Barrier::new(threads));
+        let admitted = Arc::new(AtomicUsize::new(0));
+        let t = Duration::from_secs(epoch * 60 + 5);
+
+        std::thread::scope(|s| {
+            for _ in 0..threads {
+                let st = st.clone();
+                let barrier = barrier.clone();
+                let admitted = admitted.clone();
+                s.spawn(move || {
+                    let headers = HeaderMap::new();
+                    let inp = input(&headers, "198.51.100.42");
+                    let mut fx = Effects::default();
+                    barrier.wait();
+                    if matches!(st.check_at(&inp, &mut fx, t), Action::Continue) {
+                        admitted.fetch_add(1, Ordering::Relaxed);
+                    }
+                });
+            }
+        });
+
+        assert_eq!(admitted.load(Ordering::Relaxed), 32);
+        let pair = st.windows.load();
+        assert_eq!(pair.cur.get_local("198.51.100.42"), 32);
+        assert!(pair.cur.local_est.get().is_none(), "local_est must remain lazy");
+        assert!(pair.cur.peer_est.get().is_none(), "peer_est must remain lazy");
     }
 }

@@ -1,6 +1,6 @@
 //! Concrete bridges connecting `raahi-cluster` traits to `raahi-proxy`, `raahi-core`, and `raahi-api`.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 
@@ -33,13 +33,17 @@ impl RateLimitBridge for ProxyRateLimitBridge {
             .collect()
     }
 
+    fn instance_id(&self, plugin_id: i64) -> Option<u64> {
+        self.0.rate_limit_instance_id(plugin_id)
+    }
+
     fn apply_peer(
         &self,
         peer_id: &str,
         plugin_id: i64,
         epoch: u64,
         counts: &[(String, u32)],
-    ) -> bool {
+    ) -> Option<u64> {
         self.0
             .apply_peer_rate_limits(peer_id, plugin_id, epoch, counts)
     }
@@ -143,12 +147,17 @@ struct LastAppliedHashes {
     config_hash: Option<String>,
     cert_hash: Option<String>,
     auth_etag: Option<String>,
-    stream_listeners: Option<Vec<(String, i64)>>,
+}
+
+#[derive(Debug, Clone)]
+struct BoundListeners {
+    stream_addrs: HashSet<String>,
+    has_https: bool,
 }
 
 /// Applies Primary→Worker [`ClusterSnapshot`] JSON payloads into the live config,
-/// TLS, auth, readiness, and cluster metadata handles without causing unnecessary
-/// runtime rebuilds or cache purges when content is unchanged.
+/// TLS, auth, readiness, listener-drift, and cluster metadata handles without causing
+/// unnecessary runtime rebuilds or cache purges when content is unchanged.
 pub struct WorkerSnapshotApplier {
     pub config: ConfigHandle,
     pub cert_handle: CertHandle,
@@ -157,10 +166,13 @@ pub struct WorkerSnapshotApplier {
     pub auth_slot: Arc<RwLock<Option<Arc<AuthState>>>>,
     pub cluster_snapshot: Arc<ArcSwap<Option<Arc<ClusterSnapshot>>>>,
     pub ready: Arc<AtomicBool>,
+    pub listener_restart_required: Arc<AtomicBool>,
     hashes: Mutex<LastAppliedHashes>,
+    bound_listeners: Mutex<Option<BoundListeners>>,
 }
 
 impl WorkerSnapshotApplier {
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         config: ConfigHandle,
         cert_handle: CertHandle,
@@ -169,6 +181,7 @@ impl WorkerSnapshotApplier {
         auth_slot: Arc<RwLock<Option<Arc<AuthState>>>>,
         cluster_snapshot: Arc<ArcSwap<Option<Arc<ClusterSnapshot>>>>,
         ready: Arc<AtomicBool>,
+        listener_restart_required: Arc<AtomicBool>,
     ) -> Self {
         Self {
             config,
@@ -178,8 +191,56 @@ impl WorkerSnapshotApplier {
             auth_slot,
             cluster_snapshot,
             ready,
+            listener_restart_required,
             hashes: Mutex::new(LastAppliedHashes::default()),
+            bound_listeners: Mutex::new(None),
         }
+    }
+
+    /// Record the actual L4 stream addresses and HTTPS listener status bound at startup
+    /// so every applied snapshot (including late post-startup snapshots) is checked
+    /// for missing startup-only listeners (R2-8).
+    #[allow(dead_code)]
+    pub fn set_bound_listeners(&self, stream_addrs: HashSet<String>, has_https: bool) {
+        *self.bound_listeners.lock().unwrap() = Some(BoundListeners {
+            stream_addrs,
+            has_https,
+        });
+        if let Some(snap) = self.cluster_snapshot.load().as_ref() {
+            self.check_listener_drift(snap);
+        }
+    }
+
+    fn check_listener_drift(&self, snapshot: &ClusterSnapshot) {
+        let Some(bound) = self.bound_listeners.lock().unwrap().clone() else {
+            return;
+        };
+        let desired_streams: HashSet<String> = snapshot
+            .config
+            .stream_routes
+            .iter()
+            .map(|sr| sr.listen_addr.clone())
+            .collect();
+        let wants_https = snapshot
+            .config
+            .settings
+            .proxy_https_addr
+            .as_ref()
+            .is_some_and(|a| !a.trim().is_empty());
+        let stream_mismatch = desired_streams != bound.stream_addrs;
+        let https_mismatch = wants_https && !bound.has_https;
+        let mismatch = stream_mismatch || https_mismatch;
+        if mismatch {
+            tracing::warn!(
+                bound_streams = ?bound.stream_addrs,
+                desired_streams = ?desired_streams,
+                bound_https = bound.has_https,
+                wants_https,
+                "replicated snapshot requires startup-only listeners not bound on this worker; /readyz marked 503 until restart"
+            );
+        }
+        self.listener_restart_required
+            .store(mismatch, Ordering::Release);
     }
 
     /// Applies a JSON-encoded [`ClusterSnapshot`] and returns `(AppliedSnapshot, cert_count)`.
@@ -189,20 +250,15 @@ impl WorkerSnapshotApplier {
     ) -> Result<(AppliedSnapshot, usize), String> {
         let mut snapshot: ClusterSnapshot =
             serde_json::from_slice(bytes).map_err(|e| format!("decode cluster snapshot: {e}"))?;
-        let config_hash = if snapshot.config_hash.is_empty() {
-            compute_config_hash(&snapshot.config)
-        } else {
-            snapshot.config_hash.clone()
+        // Workers MUST require authoritative auth state in every snapshot (R2-5).
+        let Some(auth_snap) = snapshot.auth.clone() else {
+            return Err("cluster snapshot is missing authoritative auth state".into());
         };
-        let cert_hash = if snapshot.cert_hash.is_empty() {
-            compute_cert_hash(&snapshot.certificates, snapshot.active_certificate_id)
-        } else {
-            snapshot.cert_hash.clone()
-        };
-        let auth_etag = snapshot
-            .auth
-            .as_ref()
-            .and_then(|a| serde_json::to_string(a).ok());
+        // Always recompute content hashes locally from parsed payloads; never trust
+        // untrusted hash fields in JSON (R2-5).
+        let config_hash = compute_config_hash(&snapshot.config);
+        let cert_hash = compute_cert_hash(&snapshot.certificates, snapshot.active_certificate_id);
+        let auth_etag = serde_json::to_string(&auth_snap).ok();
 
         let (config_changed, cert_changed, auth_changed) = {
             let last = self.hashes.lock().unwrap();
@@ -217,23 +273,6 @@ impl WorkerSnapshotApplier {
 
         if config_changed {
             snapshot.config.compile_path_regexes();
-            let new_streams: Vec<(String, i64)> = snapshot
-                .config
-                .stream_routes
-                .iter()
-                .map(|sr| (sr.listen_addr.clone(), sr.service_id))
-                .collect();
-            {
-                let mut last = self.hashes.lock().unwrap();
-                if let Some(prev_streams) = &last.stream_listeners
-                    && prev_streams != &new_streams
-                {
-                    tracing::warn!(
-                        "stream (L4) listeners changed in replicated snapshot; restart worker to bind/unbind L4 listeners"
-                    );
-                }
-                last.stream_listeners = Some(new_streams);
-            }
             self.config.store(snapshot.config.clone());
         }
 
@@ -246,12 +285,19 @@ impl WorkerSnapshotApplier {
             self.cert_handle.store(cert_store);
         }
 
-        if auth_changed
-            && let Some(auth_snap) = &snapshot.auth
-            && let Some(auth) = self.auth_slot.read().ok().and_then(|g| g.clone())
-        {
-            auth.apply_cluster_auth(auth_snap);
+        if let Some(auth) = self.auth_slot.read().ok().and_then(|g| g.clone()) {
+            if auth_changed {
+                auth.apply_cluster_auth(
+                    &auth_snap,
+                    &snapshot.primary_incarnation,
+                    snapshot.cert_version,
+                );
+            } else {
+                auth.advance_auth_watermark(&snapshot.primary_incarnation, snapshot.cert_version);
+            }
         }
+
+        self.check_listener_drift(&snapshot);
 
         let changed = config_changed || cert_changed || auth_changed;
         if changed {
@@ -285,5 +331,21 @@ impl SnapshotApplier for WorkerSnapshotApplier {
     fn apply_snapshot_json(&self, bytes: &[u8]) -> Result<AppliedSnapshot, String> {
         let (applied, _) = self.apply_snapshot_with_count(bytes)?;
         Ok(applied)
+    }
+
+    fn apply_not_modified_versions(
+        &self,
+        incarnation: &str,
+        config_version: u64,
+        cert_version: u64,
+    ) {
+        self.cert_version.store(cert_version, Ordering::Release);
+        self.cluster.set_config_version(config_version);
+        self.cluster.set_cert_version(cert_version);
+        if !incarnation.is_empty()
+            && let Some(auth) = self.auth_slot.read().ok().and_then(|g| g.clone())
+        {
+            auth.advance_auth_watermark(incarnation, cert_version);
+        }
     }
 }

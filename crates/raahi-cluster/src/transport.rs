@@ -5,17 +5,19 @@
 //! authenticated before reaching the Chitchat state machine. Packets failing
 //! AEAD verification are dropped immediately.
 //!
-//! Because `chitchat 0.14` keeps `ChitchatEnvelope::serialize`/`deserialize`
-//! crate-private while exposing `chitchat::transport::UdpSocket`, this transport
-//! uses an ephemeral loopback codec pair strictly bound to `127.0.0.1:0` (with
-//! strict peer-port verification) to convert between `ChitchatEnvelope` and raw
-//! plaintext bytes in-process. Only AEAD ciphertext ever touches `bind_addr`.
+//! Cancellation safety (R2-15): a dedicated background task owns the receive
+//! network socket and loopback decoder end-to-end, pushing completed
+//! [`RecvOutcome`] values (with their authentic network sender address) into a
+//! bounded channel. `EncryptedUdpSocket::recv()` simply awaits `mpsc::Receiver::recv`,
+//! which is 100% cancellation-safe inside Chitchat's `tokio::select!` loop.
 //!
 //! Wire format: `[version: 1 byte (0x01)][nonce: 12 bytes][ciphertext + 16-byte tag]`
 //! Additional authenticated data (AAD): `cluster_id.as_bytes()`.
 
 use std::io;
 use std::net::{Ipv4Addr, SocketAddr};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use anyhow::Context;
@@ -27,6 +29,8 @@ use chitchat::transport::{
     RecvOutcome, SendOutcome, Socket, Transport, UdpSocket as ChitchatUdpSocket,
 };
 use rand::RngCore;
+use tokio::sync::mpsc;
+use tokio::task::JoinHandle;
 use tracing::{debug, warn};
 
 const WIRE_VERSION: u8 = 1;
@@ -35,11 +39,13 @@ const TAG_LEN: usize = 16;
 const OVERHEAD: usize = 1 + NONCE_LEN + TAG_LEN;
 const MAX_UDP_PACKET: usize = 65_507;
 const CODEC_TIMEOUT: Duration = Duration::from_millis(250);
+const RECV_CHANNEL_CAPACITY: usize = 256;
 
 /// AEAD-encrypted UDP transport implementing `chitchat::transport::Transport`.
 pub struct EncryptedUdpTransport {
     key: [u8; 32],
     aad: Vec<u8>,
+    dropped_oversized: Arc<AtomicU64>,
 }
 
 impl EncryptedUdpTransport {
@@ -47,16 +53,26 @@ impl EncryptedUdpTransport {
         Self {
             key,
             aad: cluster_id.into().into_bytes(),
+            dropped_oversized: Arc::new(AtomicU64::new(0)),
         }
+    }
+
+    pub fn dropped_oversized_count(&self) -> u64 {
+        self.dropped_oversized.load(Ordering::Relaxed)
     }
 }
 
 #[async_trait]
 impl Transport for EncryptedUdpTransport {
     async fn open(&self, bind_addr: SocketAddr) -> anyhow::Result<Box<dyn Socket>> {
-        let net_socket = tokio::net::UdpSocket::bind(bind_addr)
-            .await
-            .with_context(|| format!("failed to bind to {bind_addr}/UDP for encrypted gossip"))?;
+        let net_socket = Arc::new(
+            tokio::net::UdpSocket::bind(bind_addr)
+                .await
+                .with_context(|| format!("failed to bind to {bind_addr}/UDP for encrypted gossip"))?,
+        );
+        let local_addr = net_socket
+            .local_addr()
+            .context("failed to get encrypted UDP socket address")?;
 
         let loopback = SocketAddr::from((Ipv4Addr::LOCALHOST, 0));
         let codec_tx = ChitchatUdpSocket::open(loopback).await?;
@@ -69,7 +85,102 @@ impl Transport for EncryptedUdpTransport {
         let raw_src = tokio::net::UdpSocket::bind(loopback).await?;
         let raw_src_addr = raw_src.local_addr()?;
 
+        let (tx, rx) = mpsc::channel::<anyhow::Result<RecvOutcome>>(RECV_CHANNEL_CAPACITY);
+        let recv_net = net_socket.clone();
+        let recv_cipher = ChaCha20Poly1305::new(Key::from_slice(&self.key));
+        let recv_aad = self.aad.clone();
+
+        // Dedicated background task owns the complete receive + decrypt + decode pipeline
+        // so cancelling `Socket::recv()` can never orphan a loopback datagram or swap senders.
+        let recv_task = tokio::spawn(async move {
+            let mut buf_recv = Box::new([0u8; MAX_UDP_PACKET]);
+            let mut codec_rx = codec_rx;
+            loop {
+                let (num_bytes_received, from_addr) = match recv_net.recv_from(&mut buf_recv[..]).await {
+                    Ok(result) => result,
+                    Err(err) if is_transient_io_error(&err) => {
+                        warn!(error = %err, "transient encrypted UDP recv error");
+                        continue;
+                    }
+                    Err(err) => {
+                        let _ = tx
+                            .send(Err(anyhow::Error::new(err).context("fatal encrypted UDP recv error")))
+                            .await;
+                        return;
+                    }
+                };
+
+                let raw = &buf_recv[..num_bytes_received];
+                if raw.len() < OVERHEAD || raw[0] != WIRE_VERSION {
+                    debug!(
+                        payload_len = num_bytes_received,
+                        from = %from_addr,
+                        "dropping unauthenticated or malformed gossip packet"
+                    );
+                    continue;
+                }
+
+                let nonce = Nonce::from_slice(&raw[1..1 + NONCE_LEN]);
+                let ciphertext = &raw[1 + NONCE_LEN..];
+                let plaintext = match recv_cipher.decrypt(
+                    nonce,
+                    Payload {
+                        msg: ciphertext,
+                        aad: &recv_aad,
+                    },
+                ) {
+                    Ok(pt) => pt,
+                    Err(_) => {
+                        debug!(
+                            payload_len = num_bytes_received,
+                            from = %from_addr,
+                            "dropping gossip packet failing AEAD authentication"
+                        );
+                        continue;
+                    }
+                };
+
+                if let Err(err) = raw_src.send_to(&plaintext, codec_rx_addr).await {
+                    let _ = tx
+                        .send(Err(anyhow::Error::new(err).context("loopback codec send failed")))
+                        .await;
+                    return;
+                }
+
+                let decoded = tokio::time::timeout(CODEC_TIMEOUT, async {
+                    loop {
+                        let mut outcome = codec_rx.recv().await?;
+                        if outcome.from_addr == raw_src_addr {
+                            outcome.from_addr = from_addr;
+                            outcome.num_bytes_received = num_bytes_received;
+                            return Ok::<RecvOutcome, anyhow::Error>(outcome);
+                        }
+                    }
+                })
+                .await;
+
+                match decoded {
+                    Ok(Ok(outcome)) => {
+                        if tx.send(Ok(outcome)).await.is_err() {
+                            return;
+                        }
+                    }
+                    Ok(Err(err)) => {
+                        let _ = tx.send(Err(err)).await;
+                        return;
+                    }
+                    Err(_) => {
+                        warn!(
+                            from = %from_addr,
+                            "authenticated gossip packet failed Chitchat deserialization"
+                        );
+                    }
+                }
+            }
+        });
+
         Ok(Box::new(EncryptedUdpSocket {
+            local_addr,
             cipher: ChaCha20Poly1305::new(Key::from_slice(&self.key)),
             aad: self.aad.clone(),
             net_socket,
@@ -77,30 +188,33 @@ impl Transport for EncryptedUdpTransport {
             codec_tx_addr,
             raw_sink,
             raw_sink_addr,
-            codec_rx,
-            codec_rx_addr,
-            raw_src,
-            raw_src_addr,
             buf_plain: Box::new([0u8; MAX_UDP_PACKET]),
-            buf_recv: Box::new([0u8; MAX_UDP_PACKET]),
+            rx,
+            recv_task,
+            dropped_oversized: self.dropped_oversized.clone(),
         }))
     }
 }
 
 struct EncryptedUdpSocket {
+    local_addr: SocketAddr,
     cipher: ChaCha20Poly1305,
     aad: Vec<u8>,
-    net_socket: tokio::net::UdpSocket,
+    net_socket: Arc<tokio::net::UdpSocket>,
     codec_tx: ChitchatUdpSocket,
     codec_tx_addr: SocketAddr,
     raw_sink: tokio::net::UdpSocket,
     raw_sink_addr: SocketAddr,
-    codec_rx: ChitchatUdpSocket,
-    codec_rx_addr: SocketAddr,
-    raw_src: tokio::net::UdpSocket,
-    raw_src_addr: SocketAddr,
     buf_plain: Box<[u8; MAX_UDP_PACKET]>,
-    buf_recv: Box<[u8; MAX_UDP_PACKET]>,
+    rx: mpsc::Receiver<anyhow::Result<RecvOutcome>>,
+    recv_task: JoinHandle<()>,
+    dropped_oversized: Arc<AtomicU64>,
+}
+
+impl Drop for EncryptedUdpSocket {
+    fn drop(&mut self) {
+        self.recv_task.abort();
+    }
 }
 
 fn is_transient_io_error(err: &io::Error) -> bool {
@@ -115,9 +229,7 @@ fn is_transient_io_error(err: &io::Error) -> bool {
 #[async_trait]
 impl Socket for EncryptedUdpSocket {
     fn local_addr(&self) -> anyhow::Result<SocketAddr> {
-        self.net_socket
-            .local_addr()
-            .context("failed to get encrypted UDP socket address")
+        Ok(self.local_addr)
     }
 
     async fn send(
@@ -125,7 +237,6 @@ impl Socket for EncryptedUdpSocket {
         to_addr: SocketAddr,
         envelope: ChitchatEnvelope,
     ) -> anyhow::Result<SendOutcome> {
-        // Encode via Chitchat's own serializer over loopback.
         self.codec_tx.send(self.raw_sink_addr, envelope).await?;
         let plain_len = loop {
             let (n, from) =
@@ -138,8 +249,11 @@ impl Socket for EncryptedUdpSocket {
         };
 
         if plain_len + OVERHEAD > MAX_UDP_PACKET {
+            let dropped = self.dropped_oversized.fetch_add(1, Ordering::Relaxed) + 1;
             warn!(
                 plain_len,
+                max_plain = MAX_UDP_PACKET - OVERHEAD,
+                dropped_total = dropped,
                 to = %to_addr,
                 "dropping oversized encrypted gossip datagram"
             );
@@ -172,83 +286,12 @@ impl Socket for EncryptedUdpSocket {
         Ok(SendOutcome { num_bytes_sent })
     }
 
+    /// 100% cancellation-safe receive from the dedicated decoder channel.
     async fn recv(&mut self) -> anyhow::Result<RecvOutcome> {
-        loop {
-            if let Some(outcome) = self.receive_one().await? {
-                return Ok(outcome);
-            }
-        }
-    }
-}
-
-impl EncryptedUdpSocket {
-    async fn receive_one(&mut self) -> anyhow::Result<Option<RecvOutcome>> {
-        let (num_bytes_received, from_addr) =
-            match self.net_socket.recv_from(&mut self.buf_recv[..]).await {
-                Ok(result) => result,
-                Err(err) if is_transient_io_error(&err) => {
-                    warn!(error = %err, "transient encrypted UDP recv error");
-                    return Ok(None);
-                }
-                Err(err) => {
-                    return Err(err).context("fatal encrypted UDP recv error");
-                }
-            };
-
-        let raw = &self.buf_recv[..num_bytes_received];
-        if raw.len() < OVERHEAD || raw[0] != WIRE_VERSION {
-            debug!(
-                payload_len = num_bytes_received,
-                from = %from_addr,
-                "dropping unauthenticated or malformed gossip packet"
-            );
-            return Ok(None);
-        }
-
-        let nonce = Nonce::from_slice(&raw[1..1 + NONCE_LEN]);
-        let ciphertext = &raw[1 + NONCE_LEN..];
-        let plaintext = match self.cipher.decrypt(
-            nonce,
-            Payload {
-                msg: ciphertext,
-                aad: &self.aad,
-            },
-        ) {
-            Ok(pt) => pt,
-            Err(_) => {
-                debug!(
-                    payload_len = num_bytes_received,
-                    from = %from_addr,
-                    "dropping gossip packet failing AEAD authentication"
-                );
-                return Ok(None);
-            }
-        };
-
-        // Decode authenticated plaintext bytes via Chitchat's own deserializer.
-        self.raw_src.send_to(&plaintext, self.codec_rx_addr).await?;
-        match tokio::time::timeout(CODEC_TIMEOUT, async {
-            loop {
-                let mut outcome = self.codec_rx.recv().await?;
-                if outcome.from_addr == self.raw_src_addr {
-                    outcome.from_addr = from_addr;
-                    outcome.num_bytes_received = num_bytes_received;
-                    return Ok::<RecvOutcome, anyhow::Error>(outcome);
-                }
-            }
-        })
-        .await
-        {
-            Ok(Ok(outcome)) => Ok(Some(outcome)),
-            Ok(Err(err)) => Err(err),
-            Err(_) => {
-                warn!(
-                    from = %from_addr,
-                    "authenticated gossip packet failed Chitchat deserialization"
-                );
-                Ok(None)
-            }
-        }
+        self.rx
+            .recv()
+            .await
+            .ok_or_else(|| anyhow::anyhow!("encrypted gossip receiver task terminated"))?
     }
 }
 
@@ -278,21 +321,16 @@ mod tests {
         let mut s_wrong = t_wrong.open(bind).await.unwrap();
         let addr2 = s2.local_addr().unwrap();
 
-        // Raw plaintext Chitchat packet (e.g. forged SynAck/Ack) must be dropped.
         let mut plain_sender = ChitchatUdpSocket::open(bind).await.unwrap();
         plain_sender.send(addr2, sample_envelope()).await.unwrap();
-
-        // Wrong-key encrypted packet must also be dropped.
         s_wrong.send(addr2, sample_envelope()).await.unwrap();
 
-        // Wait briefly: neither packet should be delivered.
         assert!(
             tokio::time::timeout(Duration::from_millis(150), s2.recv())
                 .await
                 .is_err()
         );
 
-        // Properly encrypted packet is delivered intact.
         s1.send(addr2, sample_envelope()).await.unwrap();
         let got = tokio::time::timeout(Duration::from_secs(1), s2.recv())
             .await
@@ -300,5 +338,41 @@ mod tests {
             .unwrap();
         assert_eq!(got.envelope, sample_envelope());
         assert_eq!(got.from_addr, s1.local_addr().unwrap());
+    }
+
+    #[tokio::test]
+    async fn recv_is_cancellation_safe_and_preserves_distinct_senders() {
+        // Regression test for R2-15: cancelling recv() repeatedly between packets from
+        // multiple senders must NEVER misattribute sender addresses or desync the stream.
+        let key = [0x77u8; 32];
+        let t = EncryptedUdpTransport::new(key, "cancel-test");
+        let bind: SocketAddr = ([127, 0, 0, 1], 0).into();
+        let mut receiver = t.open(bind).await.unwrap();
+        let mut sender_a = t.open(bind).await.unwrap();
+        let mut sender_b = t.open(bind).await.unwrap();
+        let recv_addr = receiver.local_addr().unwrap();
+        let addr_a = sender_a.local_addr().unwrap();
+        let addr_b = sender_b.local_addr().unwrap();
+
+        // Repeatedly cancel recv() before packets arrive.
+        for _ in 0..5 {
+            let _ = tokio::time::timeout(Duration::from_millis(5), receiver.recv()).await;
+        }
+
+        sender_a.send(recv_addr, sample_envelope()).await.unwrap();
+        sender_b.send(recv_addr, sample_envelope()).await.unwrap();
+
+        let mut seen = Vec::new();
+        for _ in 0..2 {
+            let got = tokio::time::timeout(Duration::from_secs(1), receiver.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            seen.push(got.from_addr);
+        }
+        seen.sort();
+        let mut expected = vec![addr_a, addr_b];
+        expected.sort();
+        assert_eq!(seen, expected);
     }
 }

@@ -7,24 +7,29 @@ use std::time::Duration;
 use axum::Json;
 use axum::extract::{Query, Request, State};
 use axum::http::header::{CACHE_CONTROL, ETAG, IF_NONE_MATCH};
-use axum::http::{HeaderMap, HeaderValue, Method, StatusCode};
+use axum::http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode};
 use axum::middleware::Next;
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
-use raahi_cluster::{CLUSTER_SECRET_HEADER, ClusterRole, verify_cluster_secret};
-use raahi_core::{Role, User};
+use futures::StreamExt as _;
+use raahi_cluster::{
+    CLUSTER_SECRET_HEADER, ClusterRole, HEADER_CERT_VERSION, HEADER_CONFIG_VERSION,
+    HEADER_INCARNATION, verify_cluster_secret,
+};
+use raahi_core::Role;
 use serde::Deserialize;
 use serde_json::{Value, json};
-use futures::StreamExt as _;
-use tokio_stream::wrappers::BroadcastStream;
 use tokio_stream::Stream;
+use tokio_stream::wrappers::BroadcastStream;
 
 use crate::AppState;
+use crate::auth::{MintedClusterSession, mint_authoritative_session, verify_credentials_and_mint};
 use crate::error::{ApiError, ApiResult};
 
-/// Middleware protecting `/internal/cluster/*` with the derived RPC token in
-/// `X-Raahi-Cluster-Secret` (fail-closed) and attaching `Cache-Control: no-store`.
-pub async fn secret_guard(State(s): State<AppState>, req: Request, next: Next) -> Response {
+/// Middleware protecting privileged Primary replication & auth RPC endpoints
+/// (`/snapshot`, `/events`, `/sso/resolve`, `/auth/login`, `/auth/logout`) with
+/// the derived RPC token in `X-Raahi-Cluster-Secret` (fail-closed, `no-store`).
+pub async fn rpc_secret_guard(State(s): State<AppState>, req: Request, next: Next) -> Response {
     let got = req
         .headers()
         .get(CLUSTER_SECRET_HEADER)
@@ -33,7 +38,32 @@ pub async fn secret_guard(State(s): State<AppState>, req: Request, next: Next) -
         return (
             StatusCode::UNAUTHORIZED,
             [(CACHE_CONTROL, "no-store")],
-            Json(json!({ "error": "invalid cluster secret" })),
+            Json(json!({ "error": "invalid cluster rpc token" })),
+        )
+            .into_response();
+    }
+    let mut resp = next.run(req).await;
+    resp.headers_mut()
+        .insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    resp
+}
+
+/// Middleware protecting peer telemetry scatter-gather endpoints (`/metrics`, `/requests`)
+/// with the lower-privilege derived telemetry token (separate from `cluster_rpc_token`, R2-7).
+pub async fn telemetry_secret_guard(
+    State(s): State<AppState>,
+    req: Request,
+    next: Next,
+) -> Response {
+    let got = req
+        .headers()
+        .get(CLUSTER_SECRET_HEADER)
+        .and_then(|v| v.to_str().ok());
+    if !verify_cluster_secret(s.cluster_telemetry_token.as_deref(), got) {
+        return (
+            StatusCode::UNAUTHORIZED,
+            [(CACHE_CONTROL, "no-store")],
+            Json(json!({ "error": "invalid cluster telemetry token" })),
         )
             .into_response();
     }
@@ -94,30 +124,37 @@ pub async fn worker_read_only_guard(
 }
 
 /// `GET /internal/cluster/snapshot`: coherent config + TLS cert + auth snapshot for Workers.
-/// Supports `If-None-Match` / `ETag` returning `304 Not Modified` when unchanged.
+/// Supports `If-None-Match` / `ETag` returning `304 Not Modified` with live version headers (R2-13).
 pub async fn snapshot(State(s): State<AppState>, headers: HeaderMap) -> ApiResult<Response> {
     let snap = match s.cluster_snapshot.load_full().as_ref().clone() {
         Some(cached) => cached,
         None => crate::refresh_cluster_snapshot(&s).await?,
     };
     let etag = snap.etag();
+    let version_headers = [
+        (ETAG, etag.clone()),
+        (CACHE_CONTROL, "no-store".to_string()),
+        (
+            HeaderName::from_static(HEADER_INCARNATION),
+            snap.primary_incarnation.clone(),
+        ),
+        (
+            HeaderName::from_static(HEADER_CONFIG_VERSION),
+            snap.version.to_string(),
+        ),
+        (
+            HeaderName::from_static(HEADER_CERT_VERSION),
+            snap.cert_version.to_string(),
+        ),
+    ];
     if headers
         .get(IF_NONE_MATCH)
         .and_then(|v| v.to_str().ok())
         .is_some_and(|v| v.trim() == etag)
     {
-        return Ok((
-            StatusCode::NOT_MODIFIED,
-            [(ETAG, etag), (CACHE_CONTROL, "no-store".to_string())],
-        )
-            .into_response());
+        return Ok((StatusCode::NOT_MODIFIED, version_headers).into_response());
     }
-    Ok((
-        StatusCode::OK,
-        [(ETAG, etag), (CACHE_CONTROL, "no-store".to_string())],
-        Json((*snap).clone()),
-    )
-        .into_response())
+    Ok((StatusCode::OK, version_headers, Json((*snap).clone())).into_response())
 }
 
 /// `GET /internal/cluster/events`: SSE stream of `(incarnation, config_version, cert_version)`
@@ -189,54 +226,125 @@ pub struct SsoResolveBody {
 }
 
 /// `POST /internal/cluster/sso/resolve`: Primary-only endpoint allowing a Worker
-/// handling an OIDC callback to auto-provision or fetch a user in Primary's SQLite.
+/// handling an OIDC callback to resolve/auto-provision a user in Primary's SQLite
+/// AND mint an authoritative durable session.
 pub async fn sso_resolve(
     State(s): State<AppState>,
     Json(body): Json<SsoResolveBody>,
-) -> ApiResult<Json<User>> {
+) -> ApiResult<Json<MintedClusterSession>> {
     let email = body.email.trim();
     if email.is_empty() {
         return Err(ApiError::BadRequest("email is required".into()));
     }
-    if let Some(existing) = s.store.get_user_by_email(email).await? {
-        return Ok(Json(existing));
-    }
-    let Some(cfg) = s.auth.sso.load().as_ref().clone() else {
-        return Err(ApiError::BadRequest("SSO is not configured".into()));
+    let user = if let Some(existing) = s.store.get_user_by_email(email).await? {
+        existing
+    } else {
+        let Some(cfg) = s.auth.sso.load().as_ref().clone() else {
+            return Err(ApiError::BadRequest("SSO is not configured".into()));
+        };
+        let Some(allowed_role) = cfg.auto_provision_role else {
+            return Err(ApiError::BadRequest(
+                "SSO auto-provisioning is disabled".into(),
+            ));
+        };
+        if !cfg.domain_allowed(email) {
+            return Err(ApiError::BadRequest(format!(
+                "{email} is not in an allowed domain"
+            )));
+        }
+        let effective_role = allowed_role.min(body.role);
+        let user = s
+            .store
+            .create_user(email, body.name.trim(), effective_role, None)
+            .await?;
+        s.auth.has_users.store(true, Ordering::Relaxed);
+        user
     };
-    let Some(allowed_role) = cfg.auto_provision_role else {
-        return Err(ApiError::BadRequest(
-            "SSO auto-provisioning is disabled".into(),
-        ));
+    let minted = mint_authoritative_session(&s, &user).await?;
+    Ok(Json(minted))
+}
+
+#[derive(Deserialize)]
+pub struct InternalLoginBody {
+    email: String,
+    password: String,
+    #[serde(default)]
+    client_ip: String,
+}
+
+/// `POST /internal/cluster/auth/login`: Primary-only password verification & durable
+/// session minting for Worker login forwarding (R2-1).
+pub async fn auth_login(
+    State(s): State<AppState>,
+    Json(body): Json<InternalLoginBody>,
+) -> ApiResult<Response> {
+    let ip = if body.client_ip.trim().is_empty() {
+        "direct"
+    } else {
+        body.client_ip.trim()
     };
-    if !cfg.domain_allowed(email) {
-        return Err(ApiError::BadRequest(format!(
-            "{email} is not in an allowed domain"
-        )));
+    match verify_credentials_and_mint(&s, &body.email, body.password, ip).await? {
+        Ok(minted) => Ok((StatusCode::OK, Json(minted)).into_response()),
+        Err(StatusCode::TOO_MANY_REQUESTS) => Ok((
+            StatusCode::TOO_MANY_REQUESTS,
+            Json(json!({ "error": "too many failed sign-in attempts; try again later" })),
+        )
+            .into_response()),
+        Err(_) => Ok((
+            StatusCode::UNAUTHORIZED,
+            Json(json!({ "error": "invalid email or password" })),
+        )
+            .into_response()),
     }
-    let effective_role = allowed_role.min(body.role);
-    let user = s
-        .store
-        .create_user(email, body.name.trim(), effective_role, None)
-        .await?;
-    s.auth.has_users.store(true, Ordering::Relaxed);
+}
+
+#[derive(Deserialize)]
+pub struct InternalLogoutBody {
+    #[serde(default)]
+    sid: String,
+    sid_hash: String,
+    #[serde(default)]
+    exp_unix: u64,
+}
+
+/// `POST /internal/cluster/auth/logout`: Primary-only durable session deletion +
+/// revocation broadcast for Worker logout forwarding (R2-3).
+pub async fn auth_logout(
+    State(s): State<AppState>,
+    Json(body): Json<InternalLogoutBody>,
+) -> ApiResult<Json<Value>> {
+    if !body.sid.is_empty() && body.exp_unix > 0 {
+        s.auth.revoke_session(&body.sid, body.exp_unix);
+    }
+    if !body.sid_hash.is_empty() {
+        s.store.delete_session(&body.sid_hash).await?;
+    }
     crate::notify_auth_changed(&s).await;
-    Ok(Json(user))
+    Ok(Json(json!({ "signed_out": true })))
 }
 
 /// `GET /api/v1/cluster/status`: public admin status endpoint for the cluster.
 pub async fn status(State(s): State<AppState>) -> Json<Value> {
     let peers = s.cluster.peers().await;
+    let last_error = s.sync_status.last_error.read().ok().and_then(|g| g.clone());
     Json(json!({
         "node_id": s.cluster.node_id(),
         "role": s.cluster.role(),
         "enabled": s.cluster.is_enabled(),
         "gossip_healthy": s.cluster.is_healthy(),
         "ready": s.ready.load(Ordering::Acquire),
+        "listener_restart_required": s.listener_restart_required.load(Ordering::Acquire),
+        "snapshot_dirty": s.snapshot_dirty.load(Ordering::Acquire),
         "incarnation": s.primary_incarnation,
         "primary_url": s.primary_url,
         "config_version": s.config.load().data.version,
         "cert_version": s.cert_version.load(Ordering::Acquire),
+        "snapshot_sync": {
+            "consecutive_failures": s.sync_status.consecutive_failures.load(Ordering::Acquire),
+            "last_sync_unix": s.sync_status.last_sync_unix.load(Ordering::Acquire),
+            "last_snapshot_bytes": s.sync_status.last_snapshot_bytes.load(Ordering::Acquire),
+            "last_error": last_error,
+        },
         "peers": peers,
     }))
 }

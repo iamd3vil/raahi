@@ -1,4 +1,4 @@
-//! Concurrent HTTP scatter-gather client for querying peer admin/internal endpoints.
+//! Concurrent HTTP scatter-gather client for querying peer admin/internal telemetry endpoints.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -8,7 +8,7 @@ use tokio::sync::Semaphore;
 use tokio::task::JoinSet;
 use tracing::debug;
 
-use crate::config::{CLUSTER_SECRET_HEADER, validate_peer_url};
+use crate::config::{CLUSTER_SECRET_HEADER, validate_peer_url_with_policy};
 
 /// Default per-peer HTTP timeout for scatter-gather queries.
 pub const DEFAULT_PEER_TIMEOUT: Duration = Duration::from_millis(500);
@@ -19,42 +19,67 @@ pub const MAX_PEER_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
 /// Upper bound on concurrent peer fan-out requests.
 const MAX_SCATTER_CONCURRENCY: usize = 16;
 
-/// HTTP client that fans out requests to peer admin URLs concurrently and skips failures.
+/// Result of a scatter-gather query including partial-failure coverage metadata.
+#[derive(Debug, Clone)]
+pub struct ScatterResult<T> {
+    pub items: Vec<T>,
+    pub attempted: usize,
+    pub succeeded: usize,
+    pub failed: usize,
+}
+
+/// HTTP client that fans out telemetry requests to peer admin URLs concurrently.
 #[derive(Clone)]
 pub struct PeerClient {
     http: reqwest::Client,
-    rpc_token: Option<String>,
+    telemetry_token: Option<String>,
     timeout: Duration,
+    allow_insecure_http: bool,
 }
 
 impl PeerClient {
-    pub fn new(rpc_token: Option<String>, timeout: Duration) -> Self {
+    pub fn new(telemetry_token: Option<String>, timeout: Duration) -> Self {
+        Self::with_policy(telemetry_token, timeout, false)
+    }
+
+    pub fn with_policy(
+        telemetry_token: Option<String>,
+        timeout: Duration,
+        allow_insecure_http: bool,
+    ) -> Self {
         let http = reqwest::Client::builder()
             .timeout(timeout)
             .redirect(reqwest::redirect::Policy::none())
             .build()
-            .unwrap_or_else(|_| reqwest::Client::new());
+            .expect("peer scatter reqwest client with no-redirect policy");
         Self {
             http,
-            rpc_token: rpc_token.filter(|s| !s.is_empty()),
+            telemetry_token: telemetry_token.filter(|s| !s.is_empty()),
             timeout,
+            allow_insecure_http,
         }
     }
 
-    pub fn default_with_secret(rpc_token: Option<String>) -> Self {
-        Self::new(rpc_token, DEFAULT_PEER_TIMEOUT)
+    pub fn default_with_secret(telemetry_token: Option<String>) -> Self {
+        Self::new(telemetry_token, DEFAULT_PEER_TIMEOUT)
     }
 
-    /// Concurrently GETs `{url}{path}` from every valid peer URL, authenticating with
-    /// the derived RPC token in `X-Raahi-Cluster-Secret`, enforcing no-redirect and
-    /// bounded body size, and returning all successfully decoded responses.
-    pub async fn fetch_peer_json<T: DeserializeOwned + Send + 'static>(
+    /// Concurrently GETs `{url}{path}` from every policy-valid peer URL, authenticating
+    /// with the least-privileged telemetry token, enforcing no-redirect and bounded body size,
+    /// and returning decoded results plus attempted/succeeded/failed counts.
+    pub async fn fetch_peer_json_detailed<T: DeserializeOwned + Send + 'static>(
         &self,
         peer_admin_urls: &[String],
         path: &str,
-    ) -> Vec<T> {
-        if peer_admin_urls.is_empty() {
-            return Vec::new();
+    ) -> ScatterResult<T> {
+        let attempted = peer_admin_urls.len();
+        if attempted == 0 {
+            return ScatterResult {
+                items: Vec::new(),
+                attempted: 0,
+                succeeded: 0,
+                failed: 0,
+            };
         }
 
         let norm_path = if path.starts_with('/') {
@@ -65,20 +90,23 @@ impl PeerClient {
 
         let sem = Arc::new(Semaphore::new(MAX_SCATTER_CONCURRENCY));
         let mut set = JoinSet::new();
+        let mut skipped_invalid = 0usize;
         for base in peer_admin_urls {
-            let Ok(valid_base) = validate_peer_url(base) else {
-                debug!(url = %base, "skipping invalid peer URL in scatter-gather");
+            let Ok(valid_base) = validate_peer_url_with_policy(base, self.allow_insecure_http)
+            else {
+                debug!(url = %base, "skipping peer URL failing transport policy in scatter-gather");
+                skipped_invalid += 1;
                 continue;
             };
             let url = format!("{valid_base}{norm_path}");
             let http = self.http.clone();
-            let rpc_token = self.rpc_token.clone();
+            let token = self.telemetry_token.clone();
             let timeout = self.timeout;
             let sem = sem.clone();
             set.spawn(async move {
                 let _permit = sem.acquire_owned().await.ok()?;
                 let mut req = http.get(&url).timeout(timeout);
-                if let Some(token) = rpc_token.as_deref() {
+                if let Some(token) = token.as_deref() {
                     req = req.header(CLUSTER_SECRET_HEADER, token);
                 }
                 let mut resp = match req.send().await {
@@ -116,12 +144,30 @@ impl PeerClient {
             });
         }
 
-        let mut results = Vec::new();
+        let mut items = Vec::new();
+        let mut failed = skipped_invalid;
         while let Some(joined) = set.join_next().await {
-            if let Ok(Some(val)) = joined {
-                results.push(val);
+            match joined {
+                Ok(Some(val)) => items.push(val),
+                _ => failed += 1,
             }
         }
-        results
+        let succeeded = items.len();
+        ScatterResult {
+            items,
+            attempted,
+            succeeded,
+            failed,
+        }
+    }
+
+    pub async fn fetch_peer_json<T: DeserializeOwned + Send + 'static>(
+        &self,
+        peer_admin_urls: &[String],
+        path: &str,
+    ) -> Vec<T> {
+        self.fetch_peer_json_detailed(peer_admin_urls, path)
+            .await
+            .items
     }
 }

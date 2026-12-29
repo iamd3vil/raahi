@@ -6,7 +6,8 @@
 #[path = "../src/cluster_bridges.rs"]
 mod cluster_bridges;
 
-use std::net::{SocketAddr, UdpSocket};
+use std::collections::HashSet;
+use std::net::{IpAddr, SocketAddr, UdpSocket};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -21,8 +22,9 @@ use pingora::tls::{CertificateDer, ClientConfig, RootCertStore, ServerName, TlsC
 use raahi_acme::AcmeHandle;
 use raahi_api::{AppState, AuthState, build_router};
 use raahi_cluster::{
-    CLUSTER_SECRET_HEADER, CachePurgeBridge, ClusterBridges, ClusterConfig, ClusterHandle,
-    ClusterRole, ClusterService, PeerClient, SnapshotSyncService, derive_rpc_token,
+    CLUSTER_SECRET_HEADER, CacheAuthConfig, CachePurgeBridge, ClusterBridges, ClusterConfig,
+    ClusterHandle, ClusterRole, ClusterService, PeerClient, SnapshotSyncService, SnapshotSyncStatus,
+    derive_cache_key, derive_rpc_token, derive_telemetry_token, open_cache_envelope,
     random_incarnation,
 };
 use raahi_core::{
@@ -114,6 +116,42 @@ async fn spawn_api(
     ready: Arc<AtomicBool>,
     cluster_snapshot: Arc<ArcSwap<Option<Arc<ClusterSnapshot>>>>,
 ) -> RunningApi {
+    spawn_api_ext(
+        db_url,
+        cluster,
+        cluster_id,
+        cluster_secret,
+        primary_url,
+        config,
+        cert_handle,
+        metrics,
+        auth_slot,
+        cert_version,
+        ready,
+        Arc::new(AtomicBool::new(false)),
+        cluster_snapshot,
+        vec![],
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn spawn_api_ext(
+    db_url: String,
+    cluster: ClusterHandle,
+    cluster_id: &str,
+    cluster_secret: Option<String>,
+    primary_url: Option<String>,
+    config: ConfigHandle,
+    cert_handle: CertHandle,
+    metrics: Arc<Metrics>,
+    auth_slot: Arc<RwLock<Option<Arc<AuthState>>>>,
+    cert_version: Arc<AtomicU64>,
+    ready: Arc<AtomicBool>,
+    listener_restart_required: Arc<AtomicBool>,
+    cluster_snapshot: Arc<ArcSwap<Option<Arc<ClusterSnapshot>>>>,
+    trusted_proxies: Vec<IpAddr>,
+) -> RunningApi {
     let store = Store::connect(&db_url).await.expect("connect sqlite");
     if cluster.role() != ClusterRole::Worker {
         let snap = store.build_snapshot().await.expect("initial snapshot");
@@ -130,25 +168,32 @@ async fn spawn_api(
         Some(a) => a,
         None => {
             let a = if cluster.role() == ClusterRole::Worker {
-                Arc::new(AuthState::new_worker(cluster_secret.as_deref()))
+                AuthState::new_worker(cluster_id, cluster_secret.as_deref())
             } else {
-                Arc::new(AuthState::with_cluster_secret(
+                AuthState::with_cluster_secret(
                     store.get_admin_token_hash().await.ok().flatten(),
                     store.count_users().await.unwrap_or(0) > 0,
                     store.get_sso_config().await.ok().flatten(),
+                    cluster_id,
                     cluster_secret.as_deref(),
-                ))
-            };
-            if let Ok(mut slot) = auth_slot.write() {
-                *slot = Some(a.clone());
+                )
             }
-            a
+            .with_trusted_proxies(trusted_proxies);
+            let arc = Arc::new(a);
+            if let Ok(mut slot) = auth_slot.write() {
+                *slot = Some(arc.clone());
+            }
+            arc
         }
     };
     let rpc_token = cluster_secret
         .as_deref()
         .filter(|s| !s.is_empty())
         .map(|s| derive_rpc_token(cluster_id, s));
+    let telemetry_token = cluster_secret
+        .as_deref()
+        .filter(|s| !s.is_empty())
+        .map(|s| derive_telemetry_token(cluster_id, s));
     let inc = if cluster.role() == ClusterRole::Primary {
         let i = random_incarnation();
         cluster.set_incarnation(&i);
@@ -170,13 +215,18 @@ async fn spawn_api(
         ui_dir: None,
         auth,
         cluster,
-        peer_client: PeerClient::default_with_secret(rpc_token.clone()),
+        peer_client: PeerClient::default_with_secret(telemetry_token.clone()),
         cluster_rpc_token: rpc_token,
+        cluster_telemetry_token: telemetry_token,
         primary_incarnation: inc,
         primary_url,
         cert_version,
         cluster_events_tx,
         cluster_snapshot,
+        snapshot_build_lock: Arc::new(tokio::sync::Mutex::new(())),
+        snapshot_dirty: Arc::new(AtomicBool::new(false)),
+        sync_status: Arc::new(SnapshotSyncStatus::default()),
+        listener_restart_required,
         ready,
         shutdown_rx: rx.clone(),
     };
@@ -187,11 +237,14 @@ async fn spawn_api(
     let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind api");
     let addr = listener.local_addr().expect("api addr");
     let task = tokio::spawn(async move {
-        let _ = axum::serve(listener, app)
-            .with_graceful_shutdown(async move {
-                let _ = rx.changed().await;
-            })
-            .await;
+        let _ = axum::serve(
+            listener,
+            app.into_make_service_with_connect_info::<SocketAddr>(),
+        )
+        .with_graceful_shutdown(async move {
+            let _ = rx.changed().await;
+        })
+        .await;
     });
     RunningApi {
         url: format!("http://{addr}"),
@@ -441,15 +494,17 @@ async fn test_primary_worker_snapshot_sync_cert_replication_and_readonly_guard()
     )
     .await;
 
-    let worker_auth_slot = Arc::new(RwLock::new(Some(Arc::new(AuthState::new_worker(Some(
-        secret.as_str(),
-    ))))));
+    let worker_auth_slot = Arc::new(RwLock::new(Some(Arc::new(AuthState::new_worker(
+        "e2e-sync",
+        Some(secret.as_str()),
+    )))));
     let worker_cert_ver = Arc::new(AtomicU64::new(0));
     let worker_ready = Arc::new(AtomicBool::new(false));
+    let worker_listener_mismatch = Arc::new(AtomicBool::new(false));
     let worker_snap_store: Arc<ArcSwap<Option<Arc<ClusterSnapshot>>>> =
         Arc::new(ArcSwap::from_pointee(None));
 
-    let worker_api = spawn_api(
+    let worker_api = spawn_api_ext(
         worker_db,
         worker_cluster.handle.clone(),
         "e2e-sync",
@@ -461,7 +516,9 @@ async fn test_primary_worker_snapshot_sync_cert_replication_and_readonly_guard()
         worker_auth_slot.clone(),
         worker_cert_ver.clone(),
         worker_ready.clone(),
+        worker_listener_mismatch.clone(),
         worker_snap_store.clone(),
+        vec![],
     )
     .await;
 
@@ -495,7 +552,14 @@ async fn test_primary_worker_snapshot_sync_cert_replication_and_readonly_guard()
         worker_auth_slot.clone(),
         worker_snap_store.clone(),
         worker_ready.clone(),
+        worker_listener_mismatch.clone(),
     ));
+    let cache_auth = CacheAuthConfig {
+        cluster_id: "e2e-sync".into(),
+        primary_url: primary_api.url.clone(),
+        cache_key: derive_cache_key("e2e-sync", &secret),
+        max_age: Duration::from_secs(3600),
+    };
     let rpc_token = derive_rpc_token("e2e-sync", &secret);
     let sync_svc = SnapshotSyncService::new(
         primary_api.url.clone(),
@@ -504,6 +568,7 @@ async fn test_primary_worker_snapshot_sync_cert_replication_and_readonly_guard()
         worker_cluster.handle.clone(),
         applier,
     )
+    .with_cache_auth(cache_auth.clone())
     .with_fallback_poll_interval(Duration::from_millis(200));
     let (sync_shutdown, sync_rx) = watch::channel(false);
     let sync_task = tokio::spawn(async move {
@@ -596,7 +661,7 @@ async fn test_primary_worker_snapshot_sync_cert_replication_and_readonly_guard()
         .error_for_status()
         .unwrap();
 
-    // Wait for Worker's ConfigHandle and disk cache to reflect both the regex route and the cert.
+    // Wait for Worker's ConfigHandle and AEAD-encrypted disk cache to reflect both the regex route and the cert.
     wait_until(Duration::from_secs(10), "worker config + cert sync", || async {
         let rt = worker_cfg.load();
         let route_ok = rt
@@ -605,6 +670,7 @@ async fn test_primary_worker_snapshot_sync_cert_replication_and_readonly_guard()
             .is_some();
         let cache_ok = std::fs::read(&cache_path)
             .ok()
+            .and_then(|raw| open_cache_envelope(&cache_auth, &raw).ok())
             .and_then(|b| serde_json::from_slice::<ClusterSnapshot>(&b).ok())
             .is_some_and(|s| s.certificates.len() == 1 && !s.certificates[0].key_pem.is_empty());
         route_ok && cache_ok
@@ -690,8 +756,14 @@ async fn test_primary_worker_snapshot_sync_cert_replication_and_readonly_guard()
         .expect("client verified replicated cert on worker");
     server_task.await.unwrap();
 
-    // Verify Worker disk cache contains the service, route, and certificate private key.
-    let cached_bytes = std::fs::read(&cache_path).expect("read disk cache");
+    // Verify Worker disk cache is AEAD-encrypted (RHC1 envelope, NOT plaintext) and
+    // decrypts to the service, route, and certificate private key (R2-5).
+    let raw_cached = std::fs::read(&cache_path).expect("read disk cache");
+    assert!(
+        raw_cached.starts_with(b"RHC1"),
+        "disk cache must be sealed in an authenticated RHC1 envelope"
+    );
+    let cached_bytes = open_cache_envelope(&cache_auth, &raw_cached).expect("decrypt cache");
     let cached: ClusterSnapshot = serde_json::from_slice(&cached_bytes).expect("decode cache");
     assert_eq!(cached.config.services.len(), 1);
     assert_eq!(cached.config.routes.len(), 1);
@@ -723,8 +795,8 @@ async fn test_primary_worker_snapshot_sync_cert_replication_and_readonly_guard()
     );
     assert!(!no_gossip_worker_handle.is_enabled());
     assert_eq!(no_gossip_worker_handle.role(), ClusterRole::Worker);
-    let ng_auth = Arc::new(AuthState::new_worker(Some(secret.as_str())));
-    ng_auth.apply_cluster_auth(&raahi_core::ClusterAuthSnapshot::default());
+    let ng_auth = Arc::new(AuthState::new_worker("e2e-sync", Some(secret.as_str())));
+    ng_auth.apply_cluster_auth(&raahi_core::ClusterAuthSnapshot::default(), "inc-1", 1);
     let no_gossip_api = spawn_api(
         format!("sqlite://{}", dir.path().join("worker2.db").display()),
         no_gossip_worker_handle,
@@ -965,6 +1037,7 @@ async fn test_cluster_metrics_and_requests_scatter_gather() {
         let (tx, _) = broadcast::channel(16);
         let (shutdown, mut rx) = watch::channel(false);
         let rpc_token = derive_rpc_token("e2e-metrics", &secret);
+        let telemetry_token = derive_telemetry_token("e2e-metrics", &secret);
         let state = AppState {
             store,
             config,
@@ -979,16 +1052,22 @@ async fn test_cluster_metrics_and_requests_scatter_gather() {
                 None,
                 false,
                 None,
+                "e2e-metrics",
                 Some(secret.as_str()),
             )),
             cluster,
-            peer_client: PeerClient::new(Some(rpc_token.clone()), Duration::from_secs(2)),
+            peer_client: PeerClient::new(Some(telemetry_token.clone()), Duration::from_secs(2)),
             cluster_rpc_token: Some(rpc_token),
+            cluster_telemetry_token: Some(telemetry_token),
             primary_incarnation: "metrics-inc-1".into(),
             primary_url,
             cert_version: Arc::new(AtomicU64::new(0)),
             cluster_events_tx: tx,
             cluster_snapshot: Arc::new(ArcSwap::from_pointee(None)),
+            snapshot_build_lock: Arc::new(tokio::sync::Mutex::new(())),
+            snapshot_dirty: Arc::new(AtomicBool::new(false)),
+            sync_status: Arc::new(SnapshotSyncStatus::default()),
+            listener_restart_required: Arc::new(AtomicBool::new(false)),
             ready: Arc::new(AtomicBool::new(true)),
             shutdown_rx: rx.clone(),
         };
@@ -1107,7 +1186,8 @@ async fn test_cluster_metrics_and_requests_scatter_gather() {
     let ts: Vec<u64> = recent.iter().map(|r| r.ts_ms).collect();
     assert_eq!(ts, vec![2502, 2501, 2500, 2001, 2000]);
 
-    // Internal endpoint enforces derived RPC token auth (raw cluster secret rejected!).
+    // Internal metrics endpoint enforces derived telemetry token (raw secret & rpc token rejected;
+    // telemetry token also rejected on Primary's privileged /internal/cluster/snapshot, R2-7).
     let unauth = client
         .get(format!("{worker_admin_url}/internal/cluster/metrics"))
         .send()
@@ -1121,14 +1201,21 @@ async fn test_cluster_metrics_and_requests_scatter_gather() {
         .await
         .unwrap();
     assert_eq!(raw_secret_rejected.status(), reqwest::StatusCode::UNAUTHORIZED);
-    let rpc_token = derive_rpc_token("e2e-metrics", &secret);
+    let telemetry_token = derive_telemetry_token("e2e-metrics", &secret);
     let auth_ok = client
         .get(format!("{worker_admin_url}/internal/cluster/metrics"))
-        .header(CLUSTER_SECRET_HEADER, &rpc_token)
+        .header(CLUSTER_SECRET_HEADER, &telemetry_token)
         .send()
         .await
         .unwrap();
     assert_eq!(auth_ok.status(), reqwest::StatusCode::OK);
+    let telemetry_on_snapshot = client
+        .get(format!("{primary_admin_url}/internal/cluster/snapshot"))
+        .header(CLUSTER_SECRET_HEADER, &telemetry_token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(telemetry_on_snapshot.status(), reqwest::StatusCode::UNAUTHORIZED);
 
     // Cluster status shows both live peers.
     let status: Value = client
@@ -1214,7 +1301,9 @@ async fn test_cross_node_login_failure_throttling_and_clear_via_chitchat() {
         ))),
     );
 
-    let api_a = spawn_api(
+    // Configure loopback as a trusted proxy so X-Forwarded-For is honored in this test (R2-10).
+    let trusted = vec!["127.0.0.1".parse::<IpAddr>().unwrap()];
+    let api_a = spawn_api_ext(
         db_a,
         node_a.handle.clone(),
         "e2e-lf",
@@ -1226,10 +1315,12 @@ async fn test_cross_node_login_failure_throttling_and_clear_via_chitchat() {
         auth_slot_a,
         Arc::new(AtomicU64::new(0)),
         Arc::new(AtomicBool::new(true)),
+        Arc::new(AtomicBool::new(false)),
         Arc::new(ArcSwap::from_pointee(None)),
+        trusted.clone(),
     )
     .await;
-    let api_b = spawn_api(
+    let api_b = spawn_api_ext(
         db_b,
         node_b.handle.clone(),
         "e2e-lf",
@@ -1241,7 +1332,9 @@ async fn test_cross_node_login_failure_throttling_and_clear_via_chitchat() {
         auth_slot_b,
         Arc::new(AtomicU64::new(0)),
         Arc::new(AtomicBool::new(true)),
+        Arc::new(AtomicBool::new(false)),
         Arc::new(ArcSwap::from_pointee(None)),
+        trusted,
     )
     .await;
 
@@ -1371,10 +1464,9 @@ async fn test_cross_node_cluster_session_and_logout_revocation() {
     let worker_gossip = free_udp_addr();
 
     let primary_auth_slot: Arc<RwLock<Option<Arc<AuthState>>>> = Arc::new(RwLock::new(None));
-    let worker_auth_slot: Arc<RwLock<Option<Arc<AuthState>>>> =
-        Arc::new(RwLock::new(Some(Arc::new(AuthState::new_worker(Some(
-            secret.as_str(),
-        ))))));
+    let worker_auth_slot: Arc<RwLock<Option<Arc<AuthState>>>> = Arc::new(RwLock::new(Some(
+        Arc::new(AuthState::new_worker(cluster_id, Some(secret.as_str()))),
+    )));
 
     let primary_cfg = config_handle(ProxyConfig::default());
     let worker_cfg = config_handle(ProxyConfig::default());
@@ -1455,6 +1547,7 @@ async fn test_cross_node_cluster_session_and_logout_revocation() {
         worker_auth_slot.clone(),
         worker_snap_store,
         worker_ready,
+        Arc::new(AtomicBool::new(false)),
     ));
     let rpc_token = derive_rpc_token(cluster_id, &secret);
     let sync_svc = SnapshotSyncService::new(
@@ -1526,6 +1619,21 @@ async fn test_cross_node_cluster_session_and_logout_revocation() {
         session_pair.starts_with("raahi_session=cs1."),
         "expected stateless cluster session cookie, got {session_pair}"
     );
+
+    // Wait for Worker to replicate Bob's active session from Primary before using cookie on Worker.
+    wait_until(
+        Duration::from_secs(8),
+        "worker accepts Primary-issued durable session cookie",
+        || async {
+            client
+                .get(format!("{}/api/v1/auth/me", worker_api.url))
+                .header(reqwest::header::COOKIE, &session_pair)
+                .send()
+                .await
+                .is_ok_and(|r| r.status() == reqwest::StatusCode::OK)
+        },
+    )
+    .await;
 
     // 3. Use Primary-issued session cookie directly on WORKER -> 200 OK!
     let me_worker = client
@@ -1624,10 +1732,17 @@ async fn test_cross_node_cluster_session_and_logout_revocation() {
         .await
         .unwrap();
     assert_eq!(provisioned.status(), reqwest::StatusCode::OK);
-    let carol: Value = provisioned.json().await.unwrap();
-    assert_eq!(carol["email"], "carol@example.com");
+    let minted: Value = provisioned.json().await.unwrap();
+    assert_eq!(minted["user"]["email"], "carol@example.com");
     // Must clamp role to Primary's configured `auto_provision_role` ("viewer"), never escalate!
-    assert_eq!(carol["role"], "viewer");
+    assert_eq!(minted["user"]["role"], "viewer");
+    assert!(
+        minted["session_token"]
+            .as_str()
+            .unwrap()
+            .starts_with("cs1."),
+        "sso/resolve must mint an authoritative cluster session"
+    );
 
     let _ = sync_shutdown.send(true);
     let _ = sync_task.await;
@@ -1635,4 +1750,432 @@ async fn test_cross_node_cluster_session_and_logout_revocation() {
     primary_api.stop().await;
     worker_cluster.stop().await;
     primary_cluster.stop().await;
+}
+
+// ============================================================================
+// Test 7: Round 2 Security & Reliability Regressions (R2-1, R2-2, R2-3, R2-8, R2-10)
+// ============================================================================
+#[tokio::test]
+async fn test_r2_auth_escalation_password_reset_durable_logout_and_listener_drift() {
+    let dir = tempfile::tempdir().unwrap();
+    let primary_db = format!("sqlite://{}", dir.path().join("r2-primary.db").display());
+    let worker_db = format!("sqlite://{}", dir.path().join("r2-worker.db").display());
+    let secret = "r2-regression-secret".to_string();
+    let cluster_id = "r2-sec";
+    let rpc_token = derive_rpc_token(cluster_id, &secret);
+
+    // R2-1 Setup: Pre-populate Worker's local SQLite with user id=1 (viewer) having a known
+    // local password by spinning up a temporary standalone API against `worker_db` (simulating
+    // a former standalone node promoted to Worker with stale local SQLite).
+    {
+        let tmp_api = spawn_api(
+            worker_db.clone(),
+            ClusterHandle::standalone("former-standalone"),
+            "former",
+            None,
+            None,
+            config_handle(ProxyConfig::default()),
+            CertHandle::new(CertStore::from_certs(vec![], None)),
+            Arc::new(Metrics::new()),
+            Arc::new(RwLock::new(None)),
+            Arc::new(AtomicU64::new(0)),
+            Arc::new(AtomicBool::new(true)),
+            Arc::new(ArcSwap::from_pointee(None)),
+        )
+        .await;
+        let created: Value = reqwest::Client::new()
+            .post(format!("{}/api/v1/users", tmp_api.url))
+            .json(&json!({
+                "email": "former@example.com",
+                "name": "Former",
+                "role": "viewer",
+                "password": "worker-local-password"
+            }))
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(created["id"], json!(1));
+        tmp_api.stop().await;
+    }
+
+    // Deliberately run WITHOUT gossip (`gossip_addr: None`) to ALSO prove R2-3 durable logout
+    // works with zero gossip dependency!
+    let (_, primary_handle) = ClusterService::new(
+        ClusterConfig {
+            role: ClusterRole::Primary,
+            node_id: "r2-primary".into(),
+            cluster_id: cluster_id.into(),
+            secret: Some(secret.clone()),
+            ..Default::default()
+        },
+        ClusterBridges::default(),
+    );
+    let (_, worker_handle) = ClusterService::new(
+        ClusterConfig {
+            role: ClusterRole::Worker,
+            node_id: "r2-worker".into(),
+            cluster_id: cluster_id.into(),
+            secret: Some(secret.clone()),
+            ..Default::default()
+        },
+        ClusterBridges::default(),
+    );
+
+    let primary_api = spawn_api(
+        primary_db.clone(),
+        primary_handle.clone(),
+        cluster_id,
+        Some(secret.clone()),
+        None,
+        config_handle(ProxyConfig::default()),
+        CertHandle::new(CertStore::from_certs(vec![], None)),
+        Arc::new(Metrics::new()),
+        Arc::new(RwLock::new(None)),
+        Arc::new(AtomicU64::new(0)),
+        Arc::new(AtomicBool::new(true)),
+        Arc::new(ArcSwap::from_pointee(None)),
+    )
+    .await;
+
+    // Create Primary's user id=1 (Admin) with a DIFFERENT password.
+    let created_admin: Value = reqwest::Client::new()
+        .post(format!("{}/api/v1/users", primary_api.url))
+        .json(&json!({
+            "email": "admin@example.com",
+            "name": "Admin",
+            "role": "admin",
+            "password": "primary-admin-password"
+        }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(created_admin["id"], json!(1));
+
+    let worker_cfg = config_handle(ProxyConfig::default());
+    let worker_certs = CertHandle::new(CertStore::from_certs(vec![], None));
+    let worker_cert_ver = Arc::new(AtomicU64::new(0));
+    let worker_ready = Arc::new(AtomicBool::new(false));
+    let worker_listener_mismatch = Arc::new(AtomicBool::new(false));
+    let worker_snap_store: Arc<ArcSwap<Option<Arc<ClusterSnapshot>>>> =
+        Arc::new(ArcSwap::from_pointee(None));
+    let worker_auth_slot = Arc::new(RwLock::new(Some(Arc::new(AuthState::new_worker(
+        cluster_id,
+        Some(secret.as_str()),
+    )))));
+
+    let worker_api = spawn_api_ext(
+        worker_db,
+        worker_handle.clone(),
+        cluster_id,
+        Some(secret.clone()),
+        Some(primary_api.url.clone()),
+        worker_cfg.clone(),
+        worker_certs.clone(),
+        Arc::new(Metrics::new()),
+        worker_auth_slot.clone(),
+        worker_cert_ver.clone(),
+        worker_ready.clone(),
+        worker_listener_mismatch.clone(),
+        worker_snap_store.clone(),
+        vec![],
+    )
+    .await;
+
+    let applier = Arc::new(WorkerSnapshotApplier::new(
+        worker_cfg.clone(),
+        worker_certs.clone(),
+        worker_handle.clone(),
+        worker_cert_ver.clone(),
+        worker_auth_slot.clone(),
+        worker_snap_store.clone(),
+        worker_ready.clone(),
+        worker_listener_mismatch.clone(),
+    ));
+    // Record that this worker started with NO bound L4 stream listeners and NO HTTPS listener.
+    applier.set_bound_listeners(HashSet::new(), false);
+
+    let sync_svc = SnapshotSyncService::new(
+        primary_api.url.clone(),
+        Some(rpc_token.clone()),
+        None,
+        worker_handle.clone(),
+        applier.clone(),
+    )
+    .with_fallback_poll_interval(Duration::from_millis(150));
+    let (sync_shutdown, sync_rx) = watch::channel(false);
+    let sync_task = tokio::spawn(async move {
+        sync_svc.run(sync_rx).await;
+    });
+
+    wait_until(Duration::from_secs(5), "worker initial sync", || async {
+        worker_ready.load(Ordering::Acquire)
+    })
+    .await;
+
+    let client = reqwest::Client::new();
+
+    // --- R2-1: Worker MUST NOT authenticate against its local SQLite DB! ---
+    let evil_login = client
+        .post(format!("{}/api/v1/auth/login", worker_api.url))
+        .json(&json!({
+            "email": "former@example.com",
+            "password": "worker-local-password"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        evil_login.status(),
+        reqwest::StatusCode::UNAUTHORIZED,
+        "R2-1: worker must never authenticate against its local SQLite DB"
+    );
+
+    // --- R2-1: Worker forwards valid Primary login -> works IMMEDIATELY on Worker & Primary ---
+    let good_login = client
+        .post(format!("{}/api/v1/auth/login", worker_api.url))
+        .json(&json!({
+            "email": "admin@example.com",
+            "password": "primary-admin-password"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(good_login.status(), reqwest::StatusCode::OK);
+    let cookie1 = good_login
+        .headers()
+        .get(reqwest::header::SET_COOKIE)
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .split(';')
+        .next()
+        .unwrap()
+        .to_string();
+    assert!(cookie1.starts_with("raahi_session=cs1."));
+
+    for url in [&worker_api.url, &primary_api.url] {
+        let me = client
+            .get(format!("{url}/api/v1/auth/me"))
+            .header(reqwest::header::COOKIE, &cookie1)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(me.status(), reqwest::StatusCode::OK);
+        let body: Value = me.json().await.unwrap();
+        assert_eq!(body["user"]["email"], "admin@example.com");
+        assert_eq!(body["role"], "admin");
+    }
+
+    // --- R2-3: Worker logout WITHOUT gossip durably revokes on Primary AND across restart ---
+    let logout = client
+        .post(format!("{}/api/v1/auth/logout", worker_api.url))
+        .header(reqwest::header::COOKIE, &cookie1)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(logout.status(), reqwest::StatusCode::OK);
+
+    // Immediately rejected on Primary (without gossip!) and Worker.
+    assert_eq!(
+        client
+            .get(format!("{}/api/v1/auth/me", primary_api.url))
+            .header(reqwest::header::COOKIE, &cookie1)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        reqwest::StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(
+        client
+            .get(format!("{}/api/v1/auth/me", worker_api.url))
+            .header(reqwest::header::COOKIE, &cookie1)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        reqwest::StatusCode::UNAUTHORIZED
+    );
+
+    // Simulate Primary restart (brand-new AuthState with empty in-memory revoked_sessions)
+    // on the same SQLite DB: logged-out cookie1 MUST STILL be rejected!
+    let restarted_primary = spawn_api(
+        primary_db.clone(),
+        primary_handle.clone(),
+        cluster_id,
+        Some(secret.clone()),
+        None,
+        config_handle(ProxyConfig::default()),
+        CertHandle::new(CertStore::from_certs(vec![], None)),
+        Arc::new(Metrics::new()),
+        Arc::new(RwLock::new(None)),
+        Arc::new(AtomicU64::new(0)),
+        Arc::new(AtomicBool::new(true)),
+        Arc::new(ArcSwap::from_pointee(None)),
+    )
+    .await;
+    assert_eq!(
+        client
+            .get(format!("{}/api/v1/auth/me", restarted_primary.url))
+            .header(reqwest::header::COOKIE, &cookie1)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        reqwest::StatusCode::UNAUTHORIZED,
+        "R2-3: logged-out session must remain revoked after Primary restart"
+    );
+    restarted_primary.stop().await;
+
+    // --- R2-2: Admin password reset invalidates existing cs1.* cookies on Primary & Worker ---
+    let login2 = client
+        .post(format!("{}/api/v1/auth/login", primary_api.url))
+        .json(&json!({
+            "email": "admin@example.com",
+            "password": "primary-admin-password"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(login2.status(), reqwest::StatusCode::OK);
+    let cookie2 = login2
+        .headers()
+        .get(reqwest::header::SET_COOKIE)
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .split(';')
+        .next()
+        .unwrap()
+        .to_string();
+
+    // Wait for Worker to see cookie2 in replicated active_sessions.
+    wait_until(Duration::from_secs(5), "worker accepts cookie2", || async {
+        client
+            .get(format!("{}/api/v1/auth/me", worker_api.url))
+            .header(reqwest::header::COOKIE, &cookie2)
+            .send()
+            .await
+            .is_ok_and(|r| r.status() == reqwest::StatusCode::OK)
+    })
+    .await;
+
+    // Reset admin's password on Primary.
+    let reset = client
+        .put(format!("{}/api/v1/users/1", primary_api.url))
+        .header(reqwest::header::COOKIE, &cookie2)
+        .json(&json!({
+            "email": "admin@example.com",
+            "name": "Admin",
+            "role": "admin",
+            "password": "brand-new-password-456"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(reset.status(), reqwest::StatusCode::OK);
+
+    // Primary immediately rejects cookie2; Worker rejects cookie2 once snapshot syncs.
+    assert_eq!(
+        client
+            .get(format!("{}/api/v1/auth/me", primary_api.url))
+            .header(reqwest::header::COOKIE, &cookie2)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        reqwest::StatusCode::UNAUTHORIZED
+    );
+    wait_until(
+        Duration::from_secs(5),
+        "R2-2: worker rejects cookie2 after password reset",
+        || async {
+            client
+                .get(format!("{}/api/v1/auth/me", worker_api.url))
+                .header(reqwest::header::COOKIE, &cookie2)
+                .send()
+                .await
+                .is_ok_and(|r| r.status() == reqwest::StatusCode::UNAUTHORIZED)
+        },
+    )
+    .await;
+
+    // --- R2-8: Late stream route on Primary makes Worker /readyz return 503 with listener_restart_required ---
+    let login3 = client
+        .post(format!("{}/api/v1/auth/login", primary_api.url))
+        .json(&json!({
+            "email": "admin@example.com",
+            "password": "brand-new-password-456"
+        }))
+        .send()
+        .await
+        .unwrap();
+    let cookie3 = login3
+        .headers()
+        .get(reqwest::header::SET_COOKIE)
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .split(';')
+        .next()
+        .unwrap()
+        .to_string();
+
+    let svc: Value = client
+        .post(format!("{}/api/v1/services", primary_api.url))
+        .header(reqwest::header::COOKIE, &cookie3)
+        .json(&json!({ "name": "tcp-backend" }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let svc_id = svc["id"].as_i64().unwrap();
+    client
+        .post(format!("{}/api/v1/stream-routes", primary_api.url))
+        .header(reqwest::header::COOKIE, &cookie3)
+        .json(&json!({
+            "name": "pg-stream",
+            "listen_addr": "127.0.0.1:19432",
+            "service_id": svc_id,
+            "enabled": true
+        }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+
+    wait_until(
+        Duration::from_secs(5),
+        "R2-8: worker marks /readyz=503 when unbound L4 stream route arrives",
+        || async { worker_listener_mismatch.load(Ordering::Acquire) },
+    )
+    .await;
+    let ready_resp = client
+        .get(format!("{}/readyz", worker_api.url))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(ready_resp.status(), reqwest::StatusCode::SERVICE_UNAVAILABLE);
+    let ready_json: Value = ready_resp.json().await.unwrap();
+    assert_eq!(ready_json["listener_restart_required"], json!(true));
+
+    let _ = sync_shutdown.send(true);
+    let _ = sync_task.await;
+    worker_api.stop().await;
+    primary_api.stop().await;
 }

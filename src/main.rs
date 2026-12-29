@@ -6,8 +6,9 @@
 mod cli;
 mod cluster_bridges;
 
+use std::collections::HashSet;
 use std::fmt;
-use std::net::{SocketAddr, ToSocketAddrs};
+use std::net::{IpAddr, SocketAddr, ToSocketAddrs};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize};
 use std::sync::{Arc, RwLock};
@@ -26,9 +27,9 @@ use pingora::services::background::background_service;
 use raahi_acme::{AcmeHandle, AcmeService};
 use raahi_api::{ApiService, AuthState};
 use raahi_cluster::{
-    ClusterBridges, ClusterConfig, ClusterHandle, ClusterRole, ClusterService,
-    SnapshotSyncService, default_node_id, derive_rpc_token, is_loopback_url, random_incarnation,
-    validate_peer_url,
+    AppliedSnapshot, CacheAuthConfig, ClusterBridges, ClusterConfig, ClusterHandle, ClusterRole,
+    ClusterService, SnapshotSyncService, SnapshotSyncStatus, default_node_id, derive_cache_key,
+    derive_rpc_token, is_loopback_url, random_incarnation, validate_peer_url_with_policy,
 };
 use raahi_core::{
     AlpnChallengeRegistry, ClusterSnapshot, ProxyConfig, RouteSpec, ServiceSpec, Settings,
@@ -130,9 +131,21 @@ struct Cli {
     #[arg(long, env = "RAAHI_PEER_ADMIN_URL")]
     peer_admin_url: Option<String>,
 
-    /// Disk cache path for Worker snapshots received from Primary (stored with 0600 perms).
+    /// Disk cache path for Worker snapshots received from Primary (encrypted with AEAD + 0600 perms).
     #[arg(long, env = "RAAHI_SNAPSHOT_CACHE")]
     snapshot_cache: Option<PathBuf>,
+
+    /// Maximum age in seconds accepted for a cached Worker snapshot on disk (default: 24h).
+    #[arg(long, env = "RAAHI_SNAPSHOT_CACHE_MAX_AGE_SECS", default_value_t = 86_400)]
+    snapshot_cache_max_age_secs: u64,
+
+    /// Allow plaintext http:// for non-loopback cluster URLs (unsafe outside private encrypted networks).
+    #[arg(long, env = "RAAHI_ALLOW_INSECURE_CLUSTER_HTTP", default_value_t = false)]
+    allow_insecure_cluster_http: bool,
+
+    /// Comma-separated or repeated trusted reverse-proxy IPs permitted to supply X-Forwarded-For on admin auth.
+    #[arg(long, env = "RAAHI_TRUSTED_PROXIES", value_delimiter = ',')]
+    trusted_proxies: Vec<IpAddr>,
 
     /// Chitchat gossip sync interval in milliseconds.
     #[arg(long, env = "RAAHI_GOSSIP_INTERVAL_MS", default_value_t = 200)]
@@ -201,6 +214,7 @@ fn validate_cluster_settings(
     cluster_secret: Option<&str>,
     primary_url: Option<&str>,
     peer_admin_url: Option<&str>,
+    allow_insecure_http: bool,
 ) -> anyhow::Result<(Option<String>, Option<String>)> {
     let clustered = gossip_addr.is_some() || role != ClusterRole::Standalone;
     if clustered && cluster_secret.is_none_or(|s| s.trim().is_empty()) {
@@ -211,11 +225,12 @@ fn validate_cluster_settings(
 
     let valid_primary = match primary_url.map(str::trim).filter(|u| !u.is_empty()) {
         Some(u) => {
-            let v = validate_peer_url(u).map_err(|e| anyhow::anyhow!("--primary-url: {e}"))?;
+            let v = validate_peer_url_with_policy(u, allow_insecure_http)
+                .map_err(|e| anyhow::anyhow!("--primary-url: {e}"))?;
             if v.starts_with("http://") && !is_loopback_url(&v) {
                 tracing::warn!(
                     primary_url = %v,
-                    "using plaintext HTTP for non-loopback --primary-url; prefer HTTPS or an encrypted private network"
+                    "using plaintext HTTP for non-loopback --primary-url (--allow-insecure-cluster-http enabled)"
                 );
             }
             Some(v)
@@ -225,11 +240,12 @@ fn validate_cluster_settings(
 
     let valid_peer_admin = match peer_admin_url.map(str::trim).filter(|u| !u.is_empty()) {
         Some(u) => {
-            let v = validate_peer_url(u).map_err(|e| anyhow::anyhow!("--peer-admin-url: {e}"))?;
+            let v = validate_peer_url_with_policy(u, allow_insecure_http)
+                .map_err(|e| anyhow::anyhow!("--peer-admin-url: {e}"))?;
             if v.starts_with("http://") && !is_loopback_url(&v) {
                 tracing::warn!(
                     peer_admin_url = %v,
-                    "using plaintext HTTP for non-loopback --peer-admin-url; prefer HTTPS or an encrypted private network"
+                    "using plaintext HTTP for non-loopback --peer-admin-url (--allow-insecure-cluster-http enabled)"
                 );
             }
             Some(v)
@@ -360,6 +376,7 @@ fn main() -> anyhow::Result<()> {
         cluster_secret.as_deref(),
         cli.primary_url.as_deref(),
         cli.peer_admin_url.as_deref(),
+        cli.allow_insecure_cluster_http,
     )?;
     let cluster_node_id = cli
         .cluster_node_id
@@ -411,15 +428,18 @@ fn main() -> anyhow::Result<()> {
         DiscoveryService::new(cli.db.clone(), store, config.clone());
     let cert_version = Arc::new(AtomicU64::new(0));
     let ready = Arc::new(AtomicBool::new(cluster_role != ClusterRole::Worker));
+    let listener_restart_required = Arc::new(AtomicBool::new(false));
+    let sync_status = Arc::new(SnapshotSyncStatus::default());
     let cluster_snapshot: Arc<ArcSwap<Option<Arc<ClusterSnapshot>>>> =
         Arc::new(ArcSwap::from_pointee(None));
 
     // Pre-populate Worker AuthState in fail-closed mode so auth NEVER defaults to open
     // even before the first snapshot arrives or if local SQLite is empty.
     let auth_slot: Arc<RwLock<Option<Arc<AuthState>>>> = if cluster_role == ClusterRole::Worker {
-        Arc::new(RwLock::new(Some(Arc::new(AuthState::new_worker(
-            cluster_secret.as_deref(),
-        )))))
+        Arc::new(RwLock::new(Some(Arc::new(
+            AuthState::new_worker(&cli.cluster_id, cluster_secret.as_deref())
+                .with_trusted_proxies(cli.trusted_proxies.clone()),
+        ))))
     } else {
         Arc::new(RwLock::new(None))
     };
@@ -436,6 +456,7 @@ fn main() -> anyhow::Result<()> {
         peer_admin_url,
         gossip_interval: Duration::from_millis(cli.gossip_interval_ms.max(50)),
         snapshot_cache_path: cli.snapshot_cache.clone(),
+        allow_insecure_http: cli.allow_insecure_cluster_http,
     };
     let bridges = ClusterBridges::default()
         .with_rate_limit(Arc::new(ProxyRateLimitBridge(config.clone())))
@@ -479,24 +500,40 @@ fn main() -> anyhow::Result<()> {
         auth_slot.clone(),
         cluster_snapshot.clone(),
         ready.clone(),
+        listener_restart_required.clone(),
     ));
 
-    // Bootstrap Worker from Primary (with short timeout) or validated snapshot cache
-    // BEFORE calculating startup-only L4 stream listeners and listener settings (R1-6, R1-7).
+    let cache_auth = match (&cluster_secret, &primary_url) {
+        (Some(sec), Some(p_url)) => Some(CacheAuthConfig {
+            cluster_id: cli.cluster_id.clone(),
+            primary_url: p_url.clone(),
+            cache_key: derive_cache_key(&cli.cluster_id, sec),
+            max_age: Duration::from_secs(cli.snapshot_cache_max_age_secs),
+        }),
+        _ => None,
+    };
+
+    // Bootstrap Worker from Primary (with short timeout) or authenticated snapshot cache
+    // BEFORE calculating startup-only L4 stream listeners and listener settings (R1-6, R1-7, R2-5, R2-6).
+    let mut initial_sync_state: Option<(AppliedSnapshot, Option<String>)> = None;
     if cluster_role == ClusterRole::Worker
         && let Some(p_url) = primary_url.clone()
     {
-        let bootstrap_sync = SnapshotSyncService::new(
+        let mut bootstrap_sync = SnapshotSyncService::new(
             p_url,
             rpc_token.clone(),
             cli.snapshot_cache.clone(),
             cluster_handle.clone(),
             snapshot_applier.clone(),
-        );
+        )
+        .with_status(sync_status.clone());
+        if let Some(ca) = cache_auth.clone() {
+            bootstrap_sync = bootstrap_sync.with_cache_auth(ca);
+        }
         setup_rt.block_on(async {
             match tokio::time::timeout(Duration::from_secs(5), bootstrap_sync.pull_and_apply()).await
             {
-                Ok(Ok(applied)) => {
+                Ok(Ok((applied, etag))) => {
                     cert_count = cert_handle.load().len();
                     info!(
                         config_version = applied.config_version,
@@ -504,33 +541,48 @@ fn main() -> anyhow::Result<()> {
                         certs = cert_count,
                         "bootstrapped worker from primary snapshot"
                     );
+                    initial_sync_state = Some((applied, etag));
                 }
                 Ok(Err(err)) => {
-                    tracing::warn!("worker initial snapshot pull from primary failed ({err}); checking cache");
-                    if let Ok(Some(applied)) = bootstrap_sync.load_cached_snapshot() {
-                        cert_count = cert_handle.load().len();
-                        info!(
-                            config_version = applied.config_version,
-                            cert_version = applied.cert_version,
-                            certs = cert_count,
-                            "bootstrapped worker from cached snapshot"
-                        );
-                    } else {
-                        tracing::warn!("worker starting unready (/readyz=503) until primary snapshot arrives");
+                    tracing::warn!("worker initial snapshot pull from primary failed ({err}); checking authenticated cache");
+                    match bootstrap_sync.load_cached_snapshot() {
+                        Ok(Some(applied)) => {
+                            cert_count = cert_handle.load().len();
+                            info!(
+                                config_version = applied.config_version,
+                                cert_version = applied.cert_version,
+                                certs = cert_count,
+                                "bootstrapped worker from authenticated cached snapshot"
+                            );
+                            initial_sync_state = Some((applied, None));
+                        }
+                        Ok(None) => {
+                            tracing::warn!("worker starting unready (/readyz=503) until primary snapshot arrives");
+                        }
+                        Err(cache_err) => {
+                            tracing::warn!("worker rejected cached snapshot ({cache_err}); starting unready (/readyz=503)");
+                        }
                     }
                 }
                 Err(_) => {
-                    tracing::warn!("worker initial snapshot pull timed out after 5s; checking cache");
-                    if let Ok(Some(applied)) = bootstrap_sync.load_cached_snapshot() {
-                        cert_count = cert_handle.load().len();
-                        info!(
-                            config_version = applied.config_version,
-                            cert_version = applied.cert_version,
-                            certs = cert_count,
-                            "bootstrapped worker from cached snapshot"
-                        );
-                    } else {
-                        tracing::warn!("worker starting unready (/readyz=503) until primary snapshot arrives");
+                    tracing::warn!("worker initial snapshot pull timed out after 5s; checking authenticated cache");
+                    match bootstrap_sync.load_cached_snapshot() {
+                        Ok(Some(applied)) => {
+                            cert_count = cert_handle.load().len();
+                            info!(
+                                config_version = applied.config_version,
+                                cert_version = applied.cert_version,
+                                certs = cert_count,
+                                "bootstrapped worker from authenticated cached snapshot"
+                            );
+                            initial_sync_state = Some((applied, None));
+                        }
+                        Ok(None) => {
+                            tracing::warn!("worker starting unready (/readyz=503) until primary snapshot arrives");
+                        }
+                        Err(cache_err) => {
+                            tracing::warn!("worker rejected cached snapshot ({cache_err}); starting unready (/readyz=503)");
+                        }
                     }
                 }
             }
@@ -632,6 +684,7 @@ fn main() -> anyhow::Result<()> {
 
     // L4 stream listeners, one raw TCP service per enabled stream route. Adding or
     // removing a stream route requires a restart; retargeting applies live.
+    let mut bound_stream_addrs = HashSet::new();
     for sr in &stream_routes {
         let app = StreamProxyApp::new(config.clone(), sr.listen_addr.clone());
         let mut stream_svc =
@@ -639,11 +692,13 @@ fn main() -> anyhow::Result<()> {
         stream_svc.threads = Some(threads);
         stream_svc.add_tcp(&sr.listen_addr);
         server.add_service(stream_svc);
+        bound_stream_addrs.insert(sr.listen_addr.clone());
         info!(
             "stream (L4) listener on {} -> service #{} ({})",
             sr.listen_addr, sr.service_id, sr.name
         );
     }
+    snapshot_applier.set_bound_listeners(bound_stream_addrs, https_addr.is_some());
 
     // Admin API (REST + UI) as a background service sharing the live config + metrics.
     let admin_addr = cli
@@ -663,10 +718,14 @@ fn main() -> anyhow::Result<()> {
         cluster: cluster_handle.clone(),
         cluster_id: cli.cluster_id.clone(),
         cluster_secret: cluster_secret.clone(),
+        allow_insecure_cluster_http: cli.allow_insecure_cluster_http,
+        trusted_proxies: cli.trusted_proxies.clone(),
         primary_incarnation,
         primary_url: primary_url.clone(),
         cert_version,
         ready,
+        listener_restart_required,
+        sync_status: sync_status.clone(),
         auth_slot,
         cluster_snapshot,
     };
@@ -680,16 +739,21 @@ fn main() -> anyhow::Result<()> {
     if cluster_role == ClusterRole::Worker
         && let Some(primary_url) = primary_url.clone()
     {
-        server.add_service(background_service(
-            "snapshot-sync",
-            SnapshotSyncService::new(
-                primary_url,
-                rpc_token,
-                cli.snapshot_cache.clone(),
-                cluster_handle,
-                snapshot_applier,
-            ),
-        ));
+        let mut bg_sync = SnapshotSyncService::new(
+            primary_url,
+            rpc_token,
+            cli.snapshot_cache.clone(),
+            cluster_handle,
+            snapshot_applier,
+        )
+        .with_status(sync_status);
+        if let Some(ca) = cache_auth {
+            bg_sync = bg_sync.with_cache_auth(ca);
+        }
+        if let Some((applied, etag)) = initial_sync_state {
+            bg_sync = bg_sync.with_initial_state(applied, etag);
+        }
+        server.add_service(background_service("snapshot-sync", bg_sync));
     }
 
     server.add_service(background_service("http-log", HttpLogService::new(log_rx)));
@@ -775,16 +839,19 @@ mod tests {
             ClusterRole::Standalone
         );
         // Standalone without gossip succeeds without a cluster secret.
-        assert!(validate_cluster_settings(ClusterRole::Standalone, None, None, None, None).is_ok());
+        assert!(
+            validate_cluster_settings(ClusterRole::Standalone, None, None, None, None, false)
+                .is_ok()
+        );
 
         // Clustering/gossip MUST require a secret.
         let addr: SocketAddr = "127.0.0.1:7946".parse().unwrap();
         assert!(
-            validate_cluster_settings(ClusterRole::Standalone, Some(addr), None, None, None)
+            validate_cluster_settings(ClusterRole::Standalone, Some(addr), None, None, None, false)
                 .is_err()
         );
         assert!(
-            validate_cluster_settings(ClusterRole::Primary, None, None, None, None).is_err()
+            validate_cluster_settings(ClusterRole::Primary, None, None, None, None, false).is_err()
         );
         assert!(
             validate_cluster_settings(
@@ -792,9 +859,45 @@ mod tests {
                 None,
                 None,
                 Some("http://127.0.0.1:9080"),
-                None
+                None,
+                false,
             )
             .is_err()
+        );
+
+        // Non-loopback plaintext HTTP rejected unless --allow-insecure-cluster-http is set (R2-7).
+        assert!(
+            validate_cluster_settings(
+                ClusterRole::Worker,
+                None,
+                Some("secret"),
+                Some("http://10.0.0.5:9080"),
+                None,
+                false,
+            )
+            .is_err()
+        );
+        assert!(
+            validate_cluster_settings(
+                ClusterRole::Worker,
+                None,
+                Some("secret"),
+                Some("http://10.0.0.5:9080"),
+                None,
+                true,
+            )
+            .is_ok()
+        );
+        assert!(
+            validate_cluster_settings(
+                ClusterRole::Worker,
+                None,
+                Some("secret"),
+                Some("https://10.0.0.5:9080"),
+                None,
+                false,
+            )
+            .is_ok()
         );
 
         let peer = Cli::try_parse_from([
