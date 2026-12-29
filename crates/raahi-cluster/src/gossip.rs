@@ -19,7 +19,10 @@ use tokio::sync::{Mutex, Notify, RwLock, watch};
 use tracing::{debug, error, info, warn};
 
 use crate::bridge::ClusterBridges;
-use crate::codec::{MAX_KV_PAYLOAD_BYTES, decode_alpn, decode_counts, encode_alpn, encode_counts};
+use crate::codec::{
+    MAX_KV_PAYLOAD_BYTES, decode_alpn, decode_counts, encode_alpn, encode_counts,
+    encode_login_counts,
+};
 use crate::config::{ClusterConfig, ClusterRole, validate_peer_url_with_policy};
 use crate::transport::EncryptedUdpTransport;
 
@@ -70,6 +73,7 @@ struct ClusterHandleInner {
     role: ClusterRole,
     enabled: bool,
     allow_insecure_http: bool,
+    min_alpn_peers: usize,
     admin_url: Option<String>,
     gossip_addr: Option<SocketAddr>,
     incarnation: RwLock<String>,
@@ -100,6 +104,7 @@ impl ClusterHandle {
                 role: config.role,
                 enabled,
                 allow_insecure_http: config.allow_insecure_http,
+                min_alpn_peers: config.min_alpn_peers,
                 admin_url: config.peer_admin_url.clone().filter(|s| !s.is_empty()),
                 gossip_addr: config.effective_advertise_addr(),
                 incarnation: RwLock::new(String::new()),
@@ -125,6 +130,7 @@ impl ClusterHandle {
                 role: ClusterRole::Standalone,
                 enabled: false,
                 allow_insecure_http: false,
+                min_alpn_peers: 0,
                 admin_url: None,
                 gossip_addr: None,
                 incarnation: RwLock::new(String::new()),
@@ -215,7 +221,7 @@ impl ClusterHandle {
         timeout: Duration,
     ) -> bool {
         if !self.inner.enabled {
-            return true;
+            return self.inner.min_alpn_peers == 0;
         }
         if !self.is_healthy() || expected_digest.is_empty() {
             return false;
@@ -236,16 +242,18 @@ impl ClusterHandle {
                 let cc = cc_arc.lock().await;
                 let self_id = cc.self_chitchat_id().clone();
                 let newest_live = select_newest_live_peers(&cc, &self_id);
-                if newest_live.is_empty() {
-                    return true;
-                }
-                let all_acked = newest_live.values().all(|cid| {
-                    cc.node_state(cid)
-                        .and_then(|ns| ns.get(&ack_key))
-                        .is_some_and(|ack| ack == expected_digest)
-                });
-                if all_acked {
-                    return true;
+                if newest_live.len() >= self.inner.min_alpn_peers {
+                    if newest_live.is_empty() {
+                        return true;
+                    }
+                    let all_acked = newest_live.values().all(|cid| {
+                        cc.node_state(cid)
+                            .and_then(|ns| ns.get(&ack_key))
+                            .is_some_and(|ack| ack == expected_digest)
+                    });
+                    if all_acked {
+                        return true;
+                    }
                 }
             }
 
@@ -716,7 +724,7 @@ async fn sync_once(
     let mut new_lf: HashMap<String, String> = HashMap::new();
     if !lf_counts.is_empty() {
         let key = format!("{PREFIX_LOGIN_FAILURE}{lf_epoch}");
-        new_lf.insert(key, encode_counts(&lf_counts, MAX_KV_PAYLOAD_BYTES));
+        new_lf.insert(key, encode_login_counts(&lf_counts, MAX_KV_PAYLOAD_BYTES));
     }
 
     let local_revs = bridges.session_revocations.export_local();

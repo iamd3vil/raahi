@@ -43,6 +43,7 @@ pub async fn readyz(State(s): State<AppState>) -> impl IntoResponse {
             "gossip_healthy": r.gossip_healthy,
             "listener_restart_required": r.listener_restart_required,
             "listener_drift_reasons": r.listener_drift_reasons,
+            "http3_bind_failed": r.http3_bind_failed,
             "consecutive_sync_failures": r.consecutive_sync_failures,
             "auth_stale": r.auth_stale,
         })),
@@ -1208,16 +1209,57 @@ pub async fn requests(
 }
 
 /// SSE stream of completed requests for the live tail / dashboard.
+/// Periodically re-validates authorization (and immediately on auth changes) so
+/// existing streams terminate on Worker staleness, revocation, or token rotation (R4-5).
 pub async fn events(
     State(s): State<AppState>,
+    headers: axum::http::HeaderMap,
+    uri: axum::http::Uri,
 ) -> Sse<impl Stream<Item = Result<Event, Infallible>>> {
     let rx = s.metrics.subscribe();
-    let stream = BroadcastStream::new(rx).filter_map(|res| match res {
-        Ok(rec) => Some(Ok(Event::default()
-            .json_data(rec)
-            .unwrap_or_else(|_| Event::default().data("{}")))),
-        Err(_) => None, // dropped on lag; client keeps the connection
-    });
+    let query = uri.query().map(ToOwned::to_owned);
+    let mut auth_rx = s.auth.subscribe_auth_changes();
+    let mut shutdown_rx = s.shutdown_rx.clone();
+    let check_state = s.clone();
+
+    let terminate_fut = async move {
+        let mut recheck = tokio::time::interval(std::time::Duration::from_secs(10));
+        recheck.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        recheck.tick().await;
+        loop {
+            tokio::select! {
+                _ = recheck.tick() => {
+                    if crate::auth::authenticate(&check_state, &headers, query.as_deref()).await.is_err() {
+                        break;
+                    }
+                }
+                res = auth_rx.changed() => {
+                    if res.is_err() {
+                        break;
+                    }
+                    let _ = auth_rx.borrow_and_update();
+                    if crate::auth::authenticate(&check_state, &headers, query.as_deref()).await.is_err() {
+                        break;
+                    }
+                }
+                _ = shutdown_rx.changed() => {
+                    if *shutdown_rx.borrow() {
+                        break;
+                    }
+                }
+            }
+        }
+    };
+
+    let stream = futures::StreamExt::take_until(
+        BroadcastStream::new(rx).filter_map(|res| match res {
+            Ok(rec) => Some(Ok(Event::default()
+                .json_data(rec)
+                .unwrap_or_else(|_| Event::default().data("{}")))),
+            Err(_) => None, // dropped on lag; client keeps the connection
+        }),
+        terminate_fut,
+    );
     Sse::new(stream).keep_alive(KeepAlive::default())
 }
 
@@ -1750,10 +1792,14 @@ mod settings_tests {
                 crate::AppliedClusterState::default(),
             )),
             snapshot_build_lock: Arc::new(tokio::sync::Mutex::new(())),
+            published_cfg_version: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            published_cert_version: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            snapshot_notify: Arc::new(tokio::sync::Notify::new()),
             snapshot_dirty: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             sync_status: Arc::new(raahi_cluster::SnapshotSyncStatus::default()),
             listener_restart_required: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             listener_drift_reasons: Arc::new(std::sync::RwLock::new(Vec::new())),
+            http3_bind_failed: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             ready: Arc::new(std::sync::atomic::AtomicBool::new(!is_worker)),
             shutdown_rx,
         };

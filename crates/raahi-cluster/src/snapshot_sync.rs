@@ -39,13 +39,16 @@ const MAX_SSE_LINE_BYTES: usize = 64 * 1024;
 /// Maximum accumulated SSE event payload size (256 KiB).
 const MAX_SSE_EVENT_BYTES: usize = 256 * 1024;
 
-const CACHE_MAGIC: &[u8; 4] = b"RHC1";
+const CACHE_MAGIC_V1_LEGACY: &[u8; 4] = b"RHC1";
+const CACHE_MAGIC: &[u8; 4] = b"RHC2";
 const CACHE_NONCE_LEN: usize = 12;
 const CACHE_INNER_VERSION: u8 = 1;
 const CACHE_INNER_HEADER_LEN: usize = 1 + 8; // version (1) + saved_at_unix BE (8)
 const CACHE_TAG_LEN: usize = 16;
-/// Exact byte overhead of the compact binary AEAD cache envelope (R3-4):
-/// `4 (RHC1) + 12 (nonce) + 1 (ver) + 8 (saved_at_unix) + 16 (Poly1305 tag) = 41 bytes`.
+/// Maximum allowed future wall-clock skew for persisted cache timestamps (60s, R4-14).
+const MAX_CACHE_FUTURE_SKEW_SECS: u64 = 60;
+/// Exact byte overhead of the compact binary AEAD cache envelope (R3-4, R4-9):
+/// `4 (RHC2) + 12 (nonce) + 1 (ver) + 8 (saved_at_unix) + 16 (Poly1305 tag) = 41 bytes`.
 pub const CACHE_ENVELOPE_OVERHEAD: usize =
     CACHE_MAGIC.len() + CACHE_NONCE_LEN + CACHE_INNER_HEADER_LEN + CACHE_TAG_LEN;
 /// Maximum allowed size of an on-disk authenticated cache file.
@@ -211,15 +214,30 @@ pub fn seal_cache_envelope(cfg: &CacheAuthConfig, snapshot_bytes: &[u8]) -> Resu
     seal_cache_envelope_at(cfg, snapshot_bytes, now_unix_secs())
 }
 
-/// Verify and decrypt a disk cache envelope, checking cluster/primary binding and age,
-/// returning `(snapshot_bytes, saved_at_unix)` (R2-5, R3-4, R3-10).
+#[derive(serde::Deserialize)]
+struct LegacyCacheEnvelopeInner {
+    saved_at_unix: u64,
+    snapshot_bytes: Vec<u8>,
+}
+
+/// Verify and decrypt a disk cache envelope (compact `RHC2` binary format, or
+/// legacy `RHC1` JSON format during rolling upgrades, R4-9), checking cluster/primary
+/// binding, age, and future clock skew (R4-14). Returns `(snapshot_bytes, saved_at_unix)`.
 pub fn open_cache_envelope_with_timestamp(
     cfg: &CacheAuthConfig,
     raw: &[u8],
 ) -> Result<(Vec<u8>, u64), String> {
-    if raw.len() < CACHE_ENVELOPE_OVERHEAD || &raw[..CACHE_MAGIC.len()] != CACHE_MAGIC {
-        return Err("unauthenticated or malformed cache file (missing RHC1 envelope)".into());
+    if raw.len() < CACHE_MAGIC.len() + CACHE_NONCE_LEN + CACHE_TAG_LEN {
+        return Err("unauthenticated or malformed cache file (too short)".into());
     }
+    let magic = &raw[..CACHE_MAGIC.len()];
+    let is_legacy_v1 = if magic == CACHE_MAGIC {
+        false
+    } else if magic == CACHE_MAGIC_V1_LEGACY {
+        true
+    } else {
+        return Err("unauthenticated or malformed cache file (unknown magic)".into());
+    };
     let nonce = Nonce::from_slice(&raw[CACHE_MAGIC.len()..CACHE_MAGIC.len() + CACHE_NONCE_LEN]);
     let ciphertext = &raw[CACHE_MAGIC.len() + CACHE_NONCE_LEN..];
     let cipher = ChaCha20Poly1305::new(Key::from_slice(&cfg.cache_key));
@@ -236,13 +254,28 @@ pub fn open_cache_envelope_with_timestamp(
             "cache envelope authentication failed (wrong cluster secret, cluster ID, or primary URL)"
                 .to_string()
         })?;
-    if plaintext.len() < CACHE_INNER_HEADER_LEN || plaintext[0] != CACHE_INNER_VERSION {
-        return Err("corrupt or unsupported cache envelope version".into());
-    }
-    let mut ts_bytes = [0u8; 8];
-    ts_bytes.copy_from_slice(&plaintext[1..CACHE_INNER_HEADER_LEN]);
-    let saved_at_unix = u64::from_be_bytes(ts_bytes);
+    let (snapshot_bytes, saved_at_unix) = if is_legacy_v1 {
+        let inner: LegacyCacheEnvelopeInner = serde_json::from_slice(&plaintext)
+            .map_err(|e| format!("corrupt legacy RHC1 cache payload: {e}"))?;
+        if inner.snapshot_bytes.len() > MAX_SNAPSHOT_BYTES {
+            return Err("legacy cached snapshot exceeds MAX_SNAPSHOT_BYTES".into());
+        }
+        (inner.snapshot_bytes, inner.saved_at_unix)
+    } else {
+        if plaintext.len() < CACHE_INNER_HEADER_LEN || plaintext[0] != CACHE_INNER_VERSION {
+            return Err("corrupt or unsupported cache envelope version".into());
+        }
+        let mut ts_bytes = [0u8; 8];
+        ts_bytes.copy_from_slice(&plaintext[1..CACHE_INNER_HEADER_LEN]);
+        let ts = u64::from_be_bytes(ts_bytes);
+        (plaintext[CACHE_INNER_HEADER_LEN..].to_vec(), ts)
+    };
     let now = now_unix_secs();
+    if saved_at_unix > now.saturating_add(MAX_CACHE_FUTURE_SKEW_SECS) {
+        return Err(format!(
+            "cached snapshot timestamp ({saved_at_unix}) is more than {MAX_CACHE_FUTURE_SKEW_SECS}s in the future"
+        ));
+    }
     let age_secs = now.saturating_sub(saved_at_unix);
     if age_secs > cfg.max_age.as_secs() {
         return Err(format!(
@@ -250,7 +283,7 @@ pub fn open_cache_envelope_with_timestamp(
             cfg.max_age.as_secs()
         ));
     }
-    Ok((plaintext[CACHE_INNER_HEADER_LEN..].to_vec(), saved_at_unix))
+    Ok((snapshot_bytes, saved_at_unix))
 }
 
 /// Verify and decrypt a disk cache envelope, returning the raw snapshot JSON bytes.
@@ -372,8 +405,21 @@ impl SnapshotSyncService {
             return d.as_secs();
         }
         match &self.cache_auth {
-            Some(cfg) => (cfg.max_age.as_secs() / 4).clamp(60, 3600),
+            // For short configured max_age (e.g. 45s), never let the refresh interval
+            // exceed max_age / 4 (clamped to 1..=3600s, R4-13).
+            Some(cfg) => (cfg.max_age.as_secs() / 4).clamp(1, 3600),
             None => 3600,
+        }
+    }
+
+    fn effective_fallback_poll_interval(&self) -> Duration {
+        let base = self.fallback_poll_interval;
+        match &self.cache_auth {
+            Some(cfg) if cfg.max_age.as_secs() > 0 => {
+                let cap = Duration::from_secs((cfg.max_age.as_secs() / 3).max(1));
+                base.min(cap)
+            }
+            _ => base,
         }
     }
 
@@ -446,6 +492,7 @@ impl SnapshotSyncService {
             return Err(SnapshotSyncError::Oversized(MAX_CACHE_FILE_BYTES));
         }
         let raw = std::fs::read(path)?;
+        let migrated_from_legacy = raw.starts_with(CACHE_MAGIC_V1_LEGACY);
         let (json_bytes, saved_at_unix) = match &self.cache_auth {
             Some(cfg) => open_cache_envelope_with_timestamp(cfg, &raw)
                 .map_err(SnapshotSyncError::InvalidCache)?,
@@ -461,7 +508,8 @@ impl SnapshotSyncService {
         if let Ok(mut p) = self.persist.lock() {
             p.last_snapshot_bytes = Some(json_bytes.clone());
             p.last_written_unix = saved_at_unix;
-            p.write_dirty = false;
+            // Rewrite legacy RHC1 caches into compact RHC2 on the next confirmation (R4-9).
+            p.write_dirty = migrated_from_legacy;
         }
         self.status.record_success(json_bytes.len());
         info!(
@@ -633,7 +681,7 @@ impl SnapshotSyncService {
         let sse_task = tokio::spawn(run_sse_listener(sse_url, sse_token, sse_tx, sse_shutdown));
 
         let mut gossip_versions = self.cluster.subscribe_primary_versions();
-        let mut poll_tick = tokio::time::interval(self.fallback_poll_interval);
+        let mut poll_tick = tokio::time::interval(self.effective_fallback_poll_interval());
         poll_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         poll_tick.tick().await;
 
@@ -1045,6 +1093,65 @@ mod tests {
         let old_raw =
             seal_cache_envelope_at(&cfg_a, b"{}", now_unix_secs().saturating_sub(100)).unwrap();
         assert!(open_cache_envelope(&zero_age, &old_raw).is_err());
+
+        // Future-skewed cache (> 60s ahead) rejected (R4-14).
+        let future_raw =
+            seal_cache_envelope_at(&cfg_a, b"{}", now_unix_secs().saturating_add(300)).unwrap();
+        assert!(open_cache_envelope(&cfg_a, &future_raw).is_err());
+
+        // Legacy RHC1 JSON envelope from pre-R4 upgrades still decrypts cleanly (R4-9).
+        let now = now_unix_secs();
+        let legacy_plain = serde_json::to_vec(&serde_json::json!({
+            "saved_at_unix": now,
+            "snapshot_bytes": b"{\"legacy\":true}".to_vec(),
+        }))
+        .unwrap();
+        let cipher = ChaCha20Poly1305::new(Key::from_slice(&cfg_a.cache_key));
+        let nonce = [0x99u8; CACHE_NONCE_LEN];
+        let aad = cache_aad(&cfg_a.cluster_id, &cfg_a.primary_url);
+        let ct = cipher
+            .encrypt(
+                Nonce::from_slice(&nonce),
+                Payload {
+                    msg: &legacy_plain,
+                    aad: &aad,
+                },
+            )
+            .unwrap();
+        let mut legacy_raw = Vec::new();
+        legacy_raw.extend_from_slice(CACHE_MAGIC_V1_LEGACY);
+        legacy_raw.extend_from_slice(&nonce);
+        legacy_raw.extend_from_slice(&ct);
+        let (opened_legacy, ts_legacy) =
+            open_cache_envelope_with_timestamp(&cfg_a, &legacy_raw).unwrap();
+        assert_eq!(opened_legacy, br#"{"legacy":true}"#);
+        assert_eq!(ts_legacy, now);
+    }
+
+    #[test]
+    fn short_cache_lifetime_clamps_refresh_and_poll_intervals() {
+        // R4-13: A 45-second cache lifetime must refresh (< 45s) and poll (< 45s).
+        struct NoopApplier;
+        impl SnapshotApplier for NoopApplier {
+            fn apply_snapshot_json(&self, _: &[u8]) -> Result<AppliedSnapshot, String> {
+                Ok(AppliedSnapshot::default())
+            }
+        }
+        let svc = SnapshotSyncService::new(
+            "https://primary:9080".into(),
+            None,
+            None,
+            ClusterHandle::standalone("w"),
+            Arc::new(NoopApplier),
+        )
+        .with_cache_auth(CacheAuthConfig {
+            cluster_id: "c".into(),
+            primary_url: "https://primary:9080".into(),
+            cache_key: [1u8; 32],
+            max_age: Duration::from_secs(45),
+        });
+        assert_eq!(svc.effective_cache_refresh_secs(), 11);
+        assert_eq!(svc.effective_fallback_poll_interval(), Duration::from_secs(15));
     }
 
     #[test]

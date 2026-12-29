@@ -66,15 +66,29 @@ impl CachePurgeBridge for ProxyCachePurgeBridge {
 }
 
 /// Bridges ACME TLS-ALPN-01 challenge certificates to [`AlpnChallengeRegistry`].
-pub struct CoreAlpnBridge(pub AlpnChallengeRegistry);
+/// Refuses to acknowledge peer challenges unless this node has an active HTTPS
+/// listener AND the certificate + private key parse cleanly (R3-8, R4-10).
+pub struct CoreAlpnBridge {
+    pub registry: AlpnChallengeRegistry,
+    pub https_listener_bound: Arc<AtomicBool>,
+}
+
+impl CoreAlpnBridge {
+    pub fn new(registry: AlpnChallengeRegistry, https_listener_bound: Arc<AtomicBool>) -> Self {
+        Self {
+            registry,
+            https_listener_bound,
+        }
+    }
+}
 
 impl AlpnBridge for CoreAlpnBridge {
     fn local_version(&self) -> u64 {
-        self.0.local_version()
+        self.registry.local_version()
     }
 
     fn local_entries(&self) -> HashMap<String, (String, String)> {
-        self.0
+        self.registry
             .local_snapshot()
             .into_iter()
             .map(|(domain, cert)| (domain, (cert.cert_pem, cert.key_pem)))
@@ -82,7 +96,8 @@ impl AlpnBridge for CoreAlpnBridge {
     }
 
     fn validate_challenge(&self, cert_pem: &str, key_pem: &str) -> bool {
-        raahi_proxy::validate_cert(cert_pem, key_pem).is_ok()
+        self.https_listener_bound.load(Ordering::Acquire)
+            && raahi_proxy::validate_cert(cert_pem, key_pem).is_ok()
     }
 
     fn replace_peer(&self, peer_id: &str, entries: HashMap<String, (String, String)>) {
@@ -92,11 +107,11 @@ impl AlpnBridge for CoreAlpnBridge {
                 (domain, AlpnChallengeCertificate { cert_pem, key_pem })
             })
             .collect();
-        self.0.replace_peer_challenges(peer_id, mapped);
+        self.registry.replace_peer_challenges(peer_id, mapped);
     }
 
     fn remove_peer(&self, peer_id: &str) {
-        self.0.remove_peer(peer_id);
+        self.registry.remove_peer(peer_id);
     }
 }
 
@@ -310,11 +325,12 @@ impl WorkerSnapshotApplier {
 
     /// Applies a JSON-encoded [`ClusterSnapshot`] with an explicit authoritative
     /// confirmation timestamp (`now` for live Primary pulls, `saved_at_unix` for
-    /// offline cache bootstrap, R3-10) and returns `(AppliedSnapshot, cert_count)`.
+    /// offline cache bootstrap, R3-10, R4-14) and returns `(AppliedSnapshot, cert_count)`.
     pub fn apply_snapshot_with_count_at(
         &self,
         bytes: &[u8],
         confirmed_at_unix: u64,
+        from_cache: bool,
     ) -> Result<(AppliedSnapshot, usize), String> {
         let mut snapshot: ClusterSnapshot =
             serde_json::from_slice(bytes).map_err(|e| format!("decode cluster snapshot: {e}"))?;
@@ -355,14 +371,19 @@ impl WorkerSnapshotApplier {
 
         if let Some(auth) = self.auth_slot.read().ok().and_then(|g| g.clone()) {
             if auth_changed {
-                auth.apply_cluster_auth(
+                auth.apply_cluster_auth_with_source(
                     &auth_snap,
                     &snapshot.primary_incarnation,
                     snapshot.cert_version,
                     confirmed_at_unix,
+                    from_cache,
                 );
             } else {
-                auth.confirm_auth_freshness(confirmed_at_unix);
+                if from_cache {
+                    auth.confirm_cached_auth_freshness(confirmed_at_unix);
+                } else {
+                    auth.confirm_auth_freshness(confirmed_at_unix);
+                }
                 auth.advance_auth_watermark(&snapshot.primary_incarnation, snapshot.cert_version);
             }
         }
@@ -406,13 +427,13 @@ impl WorkerSnapshotApplier {
         &self,
         bytes: &[u8],
     ) -> Result<(AppliedSnapshot, usize), String> {
-        self.apply_snapshot_with_count_at(bytes, now_unix_secs())
+        self.apply_snapshot_with_count_at(bytes, now_unix_secs(), false)
     }
 }
 
 impl SnapshotApplier for WorkerSnapshotApplier {
     fn apply_snapshot_json(&self, bytes: &[u8]) -> Result<AppliedSnapshot, String> {
-        let (applied, _) = self.apply_snapshot_with_count_at(bytes, now_unix_secs())?;
+        let (applied, _) = self.apply_snapshot_with_count_at(bytes, now_unix_secs(), false)?;
         Ok(applied)
     }
 
@@ -421,7 +442,7 @@ impl SnapshotApplier for WorkerSnapshotApplier {
         bytes: &[u8],
         saved_at_unix: u64,
     ) -> Result<AppliedSnapshot, String> {
-        let (applied, _) = self.apply_snapshot_with_count_at(bytes, saved_at_unix)?;
+        let (applied, _) = self.apply_snapshot_with_count_at(bytes, saved_at_unix, true)?;
         Ok(applied)
     }
 

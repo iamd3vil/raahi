@@ -65,6 +65,9 @@ pub(crate) struct SealedLogin {
     pkce_verifier: String,
     redirect_uri: String,
     exp_unix: i64,
+    /// Binds this OIDC flow to the exact active SSO configuration policy (R4-2).
+    #[serde(default)]
+    policy_digest: String,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -75,8 +78,14 @@ pub struct Discovery {
     pub jwks_uri: String,
 }
 
+/// Fetch or reuse the OIDC discovery document keyed strictly by `sso_policy_digest(cfg)`.
+/// Validates `doc.issuer == cfg.issuer` and refuses to populate the cache if SSO
+/// configuration changed or was disabled while the discovery HTTP request was in flight (R4-2).
 async fn discover(s: &AppState, cfg: &SsoConfig) -> ApiResult<Discovery> {
-    if let Some(d) = s.auth.discovery.lock().unwrap().clone() {
+    let digest = sso_policy_digest(cfg);
+    if let Some((cached_digest, d)) = s.auth.discovery.lock().unwrap().clone()
+        && digest_eq(&cached_digest, &digest)
+    {
         return Ok(d);
     }
     let url = format!("{}/.well-known/openid-configuration", cfg.issuer);
@@ -91,7 +100,25 @@ async fn discover(s: &AppState, cfg: &SsoConfig) -> ApiResult<Discovery> {
         .json()
         .await
         .map_err(|e| ApiError::Internal(format!("OIDC discovery {url}: invalid document: {e}")))?;
-    *s.auth.discovery.lock().unwrap() = Some(doc.clone());
+
+    if doc.issuer.trim_end_matches('/') != cfg.issuer.trim_end_matches('/') {
+        return Err(ApiError::Internal(format!(
+            "OIDC discovery issuer mismatch: expected {}, got {}",
+            cfg.issuer, doc.issuer
+        )));
+    }
+    // Re-check active SSO policy before caching so an in-flight discovery for a
+    // superseded provider can never overwrite or leak into the new provider's cache (R4-2).
+    let still_active = s
+        .auth
+        .current_sso()
+        .is_some_and(|live| digest_eq(&sso_policy_digest(&live), &digest));
+    if !still_active {
+        return Err(ApiError::Forbidden(
+            "SSO configuration changed or was disabled during sign-in".into(),
+        ));
+    }
+    *s.auth.discovery.lock().unwrap() = Some((digest, doc.clone()));
     Ok(doc)
 }
 
@@ -201,6 +228,7 @@ pub async fn start(State(s): State<AppState>, headers: HeaderMap) -> ApiResult<R
             pkce_verifier,
             redirect_uri: redirect_uri.clone(),
             exp_unix: chrono::Utc::now().timestamp() + FLOW_TTL_SECS,
+            policy_digest: sso_policy_digest(&cfg),
         },
     )
     .map_err(ApiError::Internal)?;
@@ -374,6 +402,17 @@ async fn resolve_and_start_session(
         return Ok(session_cookie(headers, &minted.session_token, SESSION_TTL_SECS));
     }
 
+    // Re-validate active SSO policy immediately before resolving/minting a Primary-local
+    // session so disabling or rotating SSO mid-callback cannot mint a session (R4-2).
+    let expected_digest = sso_policy_digest(cfg);
+    let still_active = s
+        .auth
+        .current_sso()
+        .is_some_and(|live| digest_eq(&sso_policy_digest(&live), &expected_digest));
+    if !still_active {
+        return Err("SSO configuration changed or was disabled during sign-in".into());
+    }
+
     let user = if let Some(u) = s
         .store
         .get_user_by_email(email)
@@ -395,6 +434,7 @@ async fn resolve_and_start_session(
             .clone()
             .or_else(|| claims.preferred_username.clone())
             .unwrap_or_default();
+        crate::mark_auth_mutation_pending(s);
         let user = s
             .store
             .create_user(email, name.trim(), role, None)
@@ -403,10 +443,19 @@ async fn resolve_and_start_session(
         s.auth
             .has_users
             .store(true, std::sync::atomic::Ordering::Relaxed);
+        s.auth.bump_auth_generation();
         crate::notify_auth_changed(s).await;
         tracing::info!("sso: auto-provisioned {} as {}", user.email, role.as_str());
         user
     };
+    // Final check immediately before minting the durable session (R4-2).
+    let still_active_final = s
+        .auth
+        .current_sso()
+        .is_some_and(|live| digest_eq(&sso_policy_digest(&live), &expected_digest));
+    if !still_active_final {
+        return Err("SSO configuration changed or was disabled during sign-in".into());
+    }
     start_session(s, headers, &user)
         .await
         .map_err(|e| format!("could not create a session: {e:?}"))
@@ -447,6 +496,9 @@ async fn callback_inner(s: &AppState, headers: &HeaderMap, q: CallbackQuery) -> 
     let Some(cfg) = s.auth.current_sso() else {
         return ui_error("SSO is not configured");
     };
+    if !flow.policy_digest.is_empty() && !digest_eq(&flow.policy_digest, &sso_policy_digest(&cfg)) {
+        return ui_error("SSO configuration changed; start sign-in again");
+    }
 
     match complete(s, &cfg, &flow, &code).await {
         Ok(claims) => match resolve_and_start_session(s, headers, &cfg, &claims).await {
@@ -626,6 +678,7 @@ mod tests {
             pkce_verifier: "verifier-789".into(),
             redirect_uri: "https://raahi.example.com/api/v1/auth/sso/callback".into(),
             exp_unix: now + FLOW_TTL_SECS,
+            policy_digest: "digest-1".into(),
         };
 
         let token = seal_flow(node_a.sso_cookie_key(), &flow).unwrap();
@@ -660,5 +713,161 @@ mod tests {
         assert!(set.contains("Max-Age=600"));
         assert!(set.ends_with("; Secure"));
         assert!(flow_cookie(&headers, "", 0).contains("Max-Age=0"));
+    }
+
+    #[tokio::test]
+    async fn delayed_discovery_for_superseded_provider_cannot_poison_cache() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, AtomicU64};
+        use axum::{Router, routing::get};
+        use tokio::net::TcpListener;
+        use tokio::sync::{Notify, broadcast, watch};
+
+        let entered_a = Arc::new(Notify::new());
+        let release_a = Arc::new(Notify::new());
+
+        let listener_a = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr_a = listener_a.local_addr().unwrap();
+        let issuer_a = format!("http://{addr_a}");
+        let issuer_a_resp = issuer_a.clone();
+        let entered_a_srv = entered_a.clone();
+        let release_a_srv = release_a.clone();
+        let srv_a = tokio::spawn(async move {
+            let app = Router::new().route(
+                "/.well-known/openid-configuration",
+                get(move || {
+                    let iss = issuer_a_resp.clone();
+                    let entered = entered_a_srv.clone();
+                    let release = release_a_srv.clone();
+                    async move {
+                        entered.notify_one();
+                        release.notified().await;
+                        axum::Json(json!({
+                            "issuer": iss,
+                            "authorization_endpoint": format!("{iss}/auth"),
+                            "token_endpoint": format!("{iss}/token"),
+                            "jwks_uri": format!("{iss}/jwks"),
+                        }))
+                    }
+                }),
+            );
+            let _ = axum::serve(listener_a, app).await;
+        });
+
+        let listener_b = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr_b = listener_b.local_addr().unwrap();
+        let issuer_b = format!("http://{addr_b}");
+        let issuer_b_resp = issuer_b.clone();
+        let srv_b = tokio::spawn(async move {
+            let app = Router::new().route(
+                "/.well-known/openid-configuration",
+                get(move || {
+                    let iss = issuer_b_resp.clone();
+                    async move {
+                        axum::Json(json!({
+                            "issuer": iss,
+                            "authorization_endpoint": format!("{iss}/auth"),
+                            "token_endpoint": format!("{iss}/token"),
+                            "jwks_uri": format!("{iss}/jwks"),
+                        }))
+                    }
+                }),
+            );
+            let _ = axum::serve(listener_b, app).await;
+        });
+
+        let cfg_a = SsoConfig {
+            issuer: issuer_a.clone(),
+            client_id: "client-a".into(),
+            client_secret: "secret-a".into(),
+            label: "Provider A".into(),
+            auto_provision_role: None,
+            allowed_domains: vec![],
+        };
+        let cfg_b = SsoConfig {
+            issuer: issuer_b.clone(),
+            client_id: "client-b".into(),
+            client_secret: "secret-b".into(),
+            label: "Provider B".into(),
+            auto_provision_role: None,
+            allowed_domains: vec![],
+        };
+
+        let store = raahi_store::Store::connect("sqlite::memory:").await.unwrap();
+        let config = raahi_proxy::config_handle(raahi_core::ProxyConfig::default());
+        let (_, discovery_handle, publisher, discovery_registry) =
+            raahi_discovery::DiscoveryService::new(
+                "sqlite::memory:".into(),
+                store.clone(),
+                config.clone(),
+            );
+        let (tx, _) = broadcast::channel(8);
+        let (_sd_tx, sd_rx) = watch::channel(false);
+        let state = AppState {
+            store,
+            config,
+            metrics: Arc::new(raahi_proxy::Metrics::new()),
+            cert_handle: raahi_proxy::CertHandle::new(raahi_proxy::CertStore::from_certs(
+                vec![],
+                None,
+            )),
+            acme_handle: raahi_acme::AcmeHandle::default(),
+            discovery_handle,
+            discovery_registry,
+            publisher,
+            ui_dir: None,
+            auth: Arc::new(crate::auth::AuthState::new(None, false, Some(cfg_a.clone()))),
+            cluster: raahi_cluster::ClusterHandle::standalone("test"),
+            peer_client: raahi_cluster::PeerClient::default_with_secret(None),
+            cluster_rpc_token: None,
+            cluster_telemetry_token: None,
+            primary_incarnation: String::new(),
+            primary_url: None,
+            cert_version: Arc::new(AtomicU64::new(0)),
+            cluster_events_tx: tx,
+            cluster_snapshot: Arc::new(arc_swap::ArcSwap::from_pointee(None)),
+            applied_state: Arc::new(arc_swap::ArcSwap::from_pointee(
+                crate::AppliedClusterState::default(),
+            )),
+            snapshot_build_lock: Arc::new(tokio::sync::Mutex::new(())),
+            snapshot_dirty: Arc::new(AtomicBool::new(false)),
+            published_cfg_version: Arc::new(AtomicU64::new(0)),
+            published_cert_version: Arc::new(AtomicU64::new(0)),
+            snapshot_notify: Arc::new(Notify::new()),
+            sync_status: Arc::new(raahi_cluster::SnapshotSyncStatus::default()),
+            listener_restart_required: Arc::new(AtomicBool::new(false)),
+            listener_drift_reasons: Arc::new(std::sync::RwLock::new(Vec::new())),
+            http3_bind_failed: Arc::new(AtomicBool::new(false)),
+            ready: Arc::new(AtomicBool::new(true)),
+            shutdown_rx: sd_rx,
+        };
+
+        // Start discovery for Provider A while Provider A is active.
+        let state_a = state.clone();
+        let cfg_a_task = cfg_a.clone();
+        let task_a = tokio::spawn(async move { discover(&state_a, &cfg_a_task).await });
+
+        // Wait until Provider A's HTTP handler is executing, then switch SSO to Provider B!
+        entered_a.notified().await;
+        state.auth.set_sso(Some(cfg_b.clone()));
+        release_a.notify_one();
+
+        let res_a = task_a.await.unwrap();
+        assert!(
+            matches!(res_a, Err(ApiError::Forbidden(_))),
+            "R4-2: delayed discovery for superseded Provider A must fail, got {res_a:?}"
+        );
+        assert!(
+            state.auth.discovery.lock().unwrap().is_none(),
+            "R4-2: delayed discovery for Provider A must NOT poison discovery cache"
+        );
+
+        // Discovery for Provider B succeeds and caches Provider B's endpoints.
+        let doc_b = discover(&state, &cfg_b).await.unwrap();
+        assert_eq!(doc_b.issuer, issuer_b);
+        assert_eq!(doc_b.token_endpoint, format!("{issuer_b}/token"));
+
+        srv_a.abort();
+        srv_b.abort();
     }
 }

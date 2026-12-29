@@ -231,6 +231,59 @@ impl Store {
         Ok(res.rows_affected() > 0)
     }
 
+    /// Conditionally update a user's password inside a single SQLite transaction
+    /// ONLY if `users.password_hash` still equals `expected_current_hash` AND
+    /// (when `active_session_hash` is provided) that session is still active.
+    /// Prevents a concurrent self-service password change from overwriting an
+    /// administrative password reset or revoked session (R4-3).
+    pub async fn set_user_password_if_matches(
+        &self,
+        id: Id,
+        expected_current_hash: Option<&str>,
+        new_hash: &str,
+        active_session_hash: Option<&str>,
+    ) -> Result<bool, StoreError> {
+        let mut tx = self.pool.begin().await?;
+        let row = sqlx::query("SELECT password_hash FROM users WHERE id = ?")
+            .bind(id)
+            .fetch_optional(&mut *tx)
+            .await?;
+        let Some(row) = row else {
+            tx.rollback().await?;
+            return Ok(false);
+        };
+        let current_hash: Option<String> = row.get("password_hash");
+        if current_hash.as_deref() != expected_current_hash {
+            tx.rollback().await?;
+            return Ok(false);
+        }
+        if let Some(sh) = active_session_hash {
+            let sess = sqlx::query(
+                "SELECT 1 FROM sessions WHERE token_hash = ? AND user_id = ? AND expires_at > ?",
+            )
+            .bind(sh)
+            .bind(id)
+            .bind(Utc::now().to_rfc3339())
+            .fetch_optional(&mut *tx)
+            .await?;
+            if sess.is_none() {
+                tx.rollback().await?;
+                return Ok(false);
+            }
+        }
+        let res = sqlx::query("UPDATE users SET password_hash = ? WHERE id = ?")
+            .bind(new_hash)
+            .bind(id)
+            .execute(&mut *tx)
+            .await?;
+        if res.rows_affected() == 0 {
+            tx.rollback().await?;
+            return Ok(false);
+        }
+        tx.commit().await?;
+        Ok(true)
+    }
+
     pub async fn touch_user_login(&self, id: Id) -> Result<(), StoreError> {
         sqlx::query("UPDATE users SET last_login_at=? WHERE id=?")
             .bind(Utc::now().to_rfc3339())
@@ -377,5 +430,33 @@ mod tests {
             .unwrap();
         assert!(fresh.is_some());
         assert!(store.session_user("sid-from-new-hash").await.unwrap().is_some());
+
+        // R4-3: In-flight self-service password change holding stale hash-v1 (or revoked session)
+        // cannot overwrite the admin's password reset (hash-v2).
+        let stale_pw_change = store
+            .set_user_password_if_matches(user.id, Some("hash-v1"), "user-hijack", Some("sid-from-new-hash"))
+            .await
+            .unwrap();
+        assert!(!stale_pw_change);
+        assert_eq!(
+            store.get_user_password_hash(user.id).await.unwrap().as_deref(),
+            Some("hash-v2")
+        );
+
+        let revoked_sess_change = store
+            .set_user_password_if_matches(user.id, Some("hash-v2"), "user-hijack", Some("existing-sid"))
+            .await
+            .unwrap();
+        assert!(!revoked_sess_change);
+
+        let valid_change = store
+            .set_user_password_if_matches(user.id, Some("hash-v2"), "hash-v3", Some("sid-from-new-hash"))
+            .await
+            .unwrap();
+        assert!(valid_change);
+        assert_eq!(
+            store.get_user_password_hash(user.id).await.unwrap().as_deref(),
+            Some("hash-v3")
+        );
     }
 }

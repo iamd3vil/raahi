@@ -692,6 +692,7 @@ pub struct Http3Service {
     pub cert_handle: CertHandle,
     pub server_conf: Arc<ServerConf>,
     proxy: Mutex<Option<RaahiProxy>>,
+    bind_failed: Option<Arc<std::sync::atomic::AtomicBool>>,
 }
 
 impl Http3Service {
@@ -707,13 +708,28 @@ impl Http3Service {
             cert_handle,
             server_conf,
             proxy: Mutex::new(Some(proxy)),
+            bind_failed: None,
         }
     }
+
+    /// Attach a shared health flag set to `true` if QUIC/UDP startup binding fails (R4-7).
+    pub fn with_bind_failed_flag(mut self, flag: Arc<std::sync::atomic::AtomicBool>) -> Self {
+        self.bind_failed = Some(flag);
+        self
+    }
+
+    fn mark_bind_failed(&self) {
+        if let Some(flag) = &self.bind_failed {
+            flag.store(true, std::sync::atomic::Ordering::Release);
+        }
+    }
+
     fn prepare_runtime(&self) -> Option<(quinn::Endpoint, SocketAddr, Arc<HttpProxy<RaahiProxy>>)> {
         let quic_cfg = match quic_server_config(self.cert_handle.clone()) {
             Ok(cfg) => cfg,
             Err(err) => {
                 tracing::error!(error = %err, "failed to build QUIC TLS config for HTTP/3 service");
+                self.mark_bind_failed();
                 return None;
             }
         };
@@ -721,6 +737,7 @@ impl Http3Service {
             Ok(ep) => ep,
             Err(err) => {
                 tracing::error!(addr = %self.addr, error = %err, "failed to bind HTTP/3 UDP endpoint");
+                self.mark_bind_failed();
                 return None;
             }
         };

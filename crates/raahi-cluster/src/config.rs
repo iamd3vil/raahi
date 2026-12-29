@@ -83,6 +83,10 @@ pub struct ClusterConfig {
     /// (for independently encrypted private overlays like WireGuard/mesh). Defaults to `false`.
     #[serde(default)]
     pub allow_insecure_http: bool,
+    /// Minimum number of live gossip peers that must acknowledge an ACME TLS-ALPN-01
+    /// challenge before signaling readiness to the CA (0 = all currently live peers, R4-10).
+    #[serde(default)]
+    pub min_alpn_peers: usize,
 }
 
 impl fmt::Debug for ClusterConfig {
@@ -119,6 +123,7 @@ impl Default for ClusterConfig {
             gossip_interval: Duration::from_millis(200),
             snapshot_cache_path: None,
             allow_insecure_http: false,
+            min_alpn_peers: 0,
         }
     }
 }

@@ -125,14 +125,17 @@ pub async fn worker_read_only_guard(
 
 /// `GET /internal/cluster/snapshot`: coherent config + TLS cert + auth snapshot for Workers.
 /// Supports `If-None-Match` / `ETag` returning `304 Not Modified` with live version headers (R2-13).
-/// Refuses to serve stale snapshots or `304` freshness confirmations while `snapshot_dirty`
-/// is set and rebuilding fails (R3-3).
+/// Refuses to serve stale snapshots or `304` freshness confirmations whenever authoritative
+/// config/auth revisions are ahead of the published snapshot or rebuilding fails (R3-3, R4-1).
+/// Recovery uses the unified `publish_cluster_snapshot` path so gossip & SSE also update (R4-8).
 pub async fn snapshot(State(s): State<AppState>, headers: HeaderMap) -> ApiResult<Response> {
-    let snap = if s.snapshot_dirty.load(Ordering::Acquire) {
-        match crate::refresh_cluster_snapshot(&s).await {
+    let snap = if crate::snapshot_needs_publish(&s) {
+        match crate::publish_cluster_snapshot(&s, true, true).await {
             Ok(fresh) => fresh,
             Err(err) => {
-                tracing::warn!("refusing stale snapshot while primary snapshot is dirty: {err:?}");
+                tracing::warn!(
+                    "refusing stale snapshot while primary publication is pending/dirty: {err:?}"
+                );
                 return Ok((
                     StatusCode::SERVICE_UNAVAILABLE,
                     [(CACHE_CONTROL, "no-store")],
@@ -146,7 +149,7 @@ pub async fn snapshot(State(s): State<AppState>, headers: HeaderMap) -> ApiResul
     } else {
         match s.cluster_snapshot.load_full().as_ref().clone() {
             Some(cached) => cached,
-            None => match crate::refresh_cluster_snapshot(&s).await {
+            None => match crate::publish_cluster_snapshot(&s, true, true).await {
                 Ok(fresh) => fresh,
                 Err(_) => {
                     return Ok((
@@ -189,16 +192,24 @@ pub async fn snapshot(State(s): State<AppState>, headers: HeaderMap) -> ApiResul
 }
 
 /// `GET /internal/cluster/events`: SSE stream of `(incarnation, config_version, cert_version)`
-/// changes. Terminates cleanly when the server shutdown watch fires.
+/// changes. Initial metadata comes from the published snapshot (R4-8). Terminates cleanly
+/// when the server shutdown watch fires.
 pub async fn events(
     State(s): State<AppState>,
 ) -> Sse<impl Stream<Item = Result<Event, Infallible>>> {
     let rx = s.cluster_events_tx.subscribe();
-    let incarnation = s.primary_incarnation.clone();
+    let (incarnation, init_cfg_ver, init_cert_ver) = match s.cluster_snapshot.load().as_ref() {
+        Some(snap) => (snap.primary_incarnation.clone(), snap.version, snap.cert_version),
+        None => (
+            s.primary_incarnation.clone(),
+            s.published_cfg_version.load(Ordering::Acquire),
+            s.published_cert_version.load(Ordering::Acquire),
+        ),
+    };
     let initial = json!({
         "incarnation": incarnation,
-        "config_version": s.config.load().data.version,
-        "cert_version": s.cert_version.load(Ordering::Acquire),
+        "config_version": init_cfg_ver,
+        "cert_version": init_cert_ver,
     });
     let first = tokio_stream::once(Ok(Event::default()
         .json_data(initial)
@@ -303,13 +314,25 @@ pub async fn sso_resolve(
             )));
         }
         let effective_role = allowed_role.min(body.role);
+        crate::mark_auth_mutation_pending(&s);
         let user = s
             .store
             .create_user(email, body.name.trim(), effective_role, None)
             .await?;
         s.auth.has_users.store(true, Ordering::Relaxed);
+        s.auth.bump_auth_generation();
         user
     };
+    // Final SSO policy re-validation right before minting an authoritative session (R4-2).
+    let still_active = s
+        .auth
+        .current_sso()
+        .is_some_and(|live| crate::digest_eq(&crate::sso::sso_policy_digest(&live), &expected_digest));
+    if !still_active {
+        return Err(ApiError::Forbidden(
+            "SSO configuration changed or was disabled during sign-in".into(),
+        ));
+    }
     let minted = mint_authoritative_session(&s, &user).await?;
     Ok(Json(minted))
 }
@@ -363,12 +386,14 @@ pub async fn auth_logout(
     State(s): State<AppState>,
     Json(body): Json<InternalLogoutBody>,
 ) -> ApiResult<Json<Value>> {
+    crate::mark_auth_mutation_pending(&s);
     if !body.sid.is_empty() && body.exp_unix > 0 {
         s.auth.revoke_session(&body.sid, body.exp_unix);
     }
     if !body.sid_hash.is_empty() {
         s.store.delete_session(&body.sid_hash).await?;
     }
+    s.auth.bump_auth_generation();
     crate::notify_auth_changed(&s).await;
     Ok(Json(json!({ "signed_out": true })))
 }
@@ -408,7 +433,8 @@ pub async fn status(State(s): State<AppState>) -> Json<Value> {
         "auth_confirmed_unix": s.auth.auth_confirmed_unix(),
         "listener_restart_required": readiness.listener_restart_required,
         "listener_drift_reasons": readiness.listener_drift_reasons,
-        "snapshot_dirty": s.snapshot_dirty.load(Ordering::Acquire),
+        "http3_bind_failed": readiness.http3_bind_failed,
+        "snapshot_dirty": crate::snapshot_needs_publish(&s),
         "incarnation": incarnation,
         "primary_url": s.primary_url,
         "config_version": config_version,

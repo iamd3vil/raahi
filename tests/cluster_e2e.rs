@@ -228,9 +228,13 @@ async fn spawn_api_ext(
         applied_state,
         snapshot_build_lock: Arc::new(tokio::sync::Mutex::new(())),
         snapshot_dirty: Arc::new(AtomicBool::new(false)),
+        published_cfg_version: Arc::new(AtomicU64::new(0)),
+        published_cert_version: Arc::new(AtomicU64::new(0)),
+        snapshot_notify: Arc::new(tokio::sync::Notify::new()),
         sync_status: Arc::new(SnapshotSyncStatus::default()),
         listener_restart_required,
         listener_drift_reasons: Arc::new(RwLock::new(Vec::new())),
+        http3_bind_failed: Arc::new(AtomicBool::new(false)),
         ready,
         shutdown_rx: rx.clone(),
     };
@@ -764,12 +768,12 @@ async fn test_primary_worker_snapshot_sync_cert_replication_and_readonly_guard()
         .expect("client verified replicated cert on worker");
     server_task.await.unwrap();
 
-    // Verify Worker disk cache is AEAD-encrypted (RHC1 envelope, NOT plaintext) and
-    // decrypts to the service, route, and certificate private key (R2-5).
+    // Verify Worker disk cache is AEAD-encrypted (RHC2 compact binary envelope, NOT plaintext) and
+    // decrypts to the service, route, and certificate private key (R2-5, R4-9).
     let raw_cached = std::fs::read(&cache_path).expect("read disk cache");
     assert!(
-        raw_cached.starts_with(b"RHC1"),
-        "disk cache must be sealed in an authenticated RHC1 envelope"
+        raw_cached.starts_with(b"RHC2"),
+        "disk cache must be sealed in an authenticated RHC2 envelope"
     );
     let cached_bytes = open_cache_envelope(&cache_auth, &raw_cached).expect("decrypt cache");
     let cached: ClusterSnapshot = serde_json::from_slice(&cached_bytes).expect("decode cache");
@@ -881,7 +885,10 @@ async fn test_alpn_challenge_and_cache_purge_gossip() {
             ..Default::default()
         },
         ClusterBridges::default()
-            .with_alpn(Arc::new(CoreAlpnBridge(alpn_a.clone())))
+            .with_alpn(Arc::new(CoreAlpnBridge::new(
+                alpn_a.clone(),
+                Arc::new(AtomicBool::new(true)),
+            )))
             .with_cache_purge(Arc::new(ProxyCachePurgeBridge)),
     );
     let node_b = RunningCluster::start(
@@ -896,7 +903,10 @@ async fn test_alpn_challenge_and_cache_purge_gossip() {
             ..Default::default()
         },
         ClusterBridges::default()
-            .with_alpn(Arc::new(CoreAlpnBridge(alpn_b.clone())))
+            .with_alpn(Arc::new(CoreAlpnBridge::new(
+                alpn_b.clone(),
+                Arc::new(AtomicBool::new(true)),
+            )))
             .with_cache_purge(Arc::new(CountingCachePurgeBridge {
                 calls: purge_calls_b.clone(),
                 inner: ProxyCachePurgeBridge,
@@ -1103,9 +1113,13 @@ async fn test_cluster_metrics_and_requests_scatter_gather() {
             applied_state: Arc::new(ArcSwap::from_pointee(AppliedClusterState::default())),
             snapshot_build_lock: Arc::new(tokio::sync::Mutex::new(())),
             snapshot_dirty: Arc::new(AtomicBool::new(false)),
+            published_cfg_version: Arc::new(AtomicU64::new(0)),
+            published_cert_version: Arc::new(AtomicU64::new(0)),
+            snapshot_notify: Arc::new(tokio::sync::Notify::new()),
             sync_status: Arc::new(SnapshotSyncStatus::default()),
             listener_restart_required: Arc::new(AtomicBool::new(false)),
             listener_drift_reasons: Arc::new(RwLock::new(Vec::new())),
+            http3_bind_failed: Arc::new(AtomicBool::new(false)),
             ready: Arc::new(AtomicBool::new(true)),
             shutdown_rx: rx.clone(),
         };
@@ -2381,9 +2395,13 @@ async fn test_r3_dirty_snapshot_503_listener_drift_and_auth_staleness() {
             applied_state: Arc::new(ArcSwap::from_pointee(AppliedClusterState::default())),
             snapshot_build_lock: Arc::new(tokio::sync::Mutex::new(())),
             snapshot_dirty: Arc::new(AtomicBool::new(false)),
+            published_cfg_version: Arc::new(AtomicU64::new(0)),
+            published_cert_version: Arc::new(AtomicU64::new(0)),
+            snapshot_notify: Arc::new(tokio::sync::Notify::new()),
             sync_status: Arc::new(SnapshotSyncStatus::default()),
             listener_restart_required: Arc::new(AtomicBool::new(false)),
             listener_drift_reasons: Arc::new(RwLock::new(Vec::new())),
+            http3_bind_failed: Arc::new(AtomicBool::new(false)),
             ready: Arc::new(AtomicBool::new(true)),
             shutdown_rx: sd_rx,
         };
@@ -2550,9 +2568,13 @@ async fn test_r3_dirty_snapshot_503_listener_drift_and_auth_staleness() {
             applied_state: worker_applied,
             snapshot_build_lock: Arc::new(tokio::sync::Mutex::new(())),
             snapshot_dirty: Arc::new(AtomicBool::new(false)),
+            published_cfg_version: Arc::new(AtomicU64::new(0)),
+            published_cert_version: Arc::new(AtomicU64::new(0)),
+            snapshot_notify: Arc::new(tokio::sync::Notify::new()),
             sync_status: Arc::new(SnapshotSyncStatus::default()),
             listener_restart_required: worker_mismatch,
             listener_drift_reasons: worker_reasons,
+            http3_bind_failed: Arc::new(AtomicBool::new(false)),
             ready: worker_ready,
             shutdown_rx: sd_rx,
         };
@@ -2609,5 +2631,314 @@ async fn test_r3_dirty_snapshot_503_listener_drift_and_auth_staleness() {
         assert_eq!(status["ready"], json!(false));
         assert_eq!(status["listener_restart_required"], json!(true));
         srv.abort();
+    }
+}
+
+// ============================================================================
+// Test 9: Round 4 Regressions (R4-1/R4-8 unified publication recovery & 503,
+//         R4-5 SSE auth re-validation on revocation, R4-7 HTTP/3 bind failure,
+//         R4-10 ALPN min-peers & unbound-HTTPS worker refusal)
+// ============================================================================
+#[tokio::test]
+async fn test_r4_publication_recovery_sse_revocation_http3_bind_and_alpn_gating() {
+    let secret = "r4-secret".to_string();
+    let cluster_id = "r4-checks";
+    let rpc_token = derive_rpc_token(cluster_id, &secret);
+
+    // 1. R4-1, R4-5, R4-7, R4-8: Primary snapshot recovery, SSE stream termination on
+    //    revocation, and HTTP/3 bind failure readiness reporting.
+    {
+        let store = Store::connect("sqlite::memory:").await.unwrap();
+        let config = config_handle(store.build_snapshot().await.unwrap());
+        let (_, discovery_handle, publisher, discovery_registry) =
+            DiscoveryService::new("sqlite::memory:".into(), store.clone(), config.clone());
+        let (_, primary_handle) = ClusterService::new(
+            ClusterConfig {
+                role: ClusterRole::Primary,
+                node_id: "r4-primary".into(),
+                cluster_id: cluster_id.into(),
+                secret: Some(secret.clone()),
+                ..Default::default()
+            },
+            ClusterBridges::default(),
+        );
+        let (tx, mut events_rx) = broadcast::channel(16);
+        let (_sd_tx, sd_rx) = watch::channel(false);
+        let http3_bind_failed = Arc::new(AtomicBool::new(false));
+        let auth = Arc::new(AuthState::with_cluster_secret(
+            None,
+            false,
+            None,
+            cluster_id,
+            Some(secret.as_str()),
+        ));
+        let state = AppState {
+            store: store.clone(),
+            config,
+            metrics: Arc::new(Metrics::new()),
+            cert_handle: CertHandle::new(CertStore::from_certs(vec![], None)),
+            acme_handle: AcmeHandle::default(),
+            discovery_handle,
+            discovery_registry,
+            publisher,
+            ui_dir: None,
+            auth: auth.clone(),
+            cluster: primary_handle.clone(),
+            peer_client: PeerClient::default_with_secret(Some(derive_telemetry_token(
+                cluster_id, &secret,
+            ))),
+            cluster_rpc_token: Some(rpc_token.clone()),
+            cluster_telemetry_token: Some(derive_telemetry_token(cluster_id, &secret)),
+            primary_incarnation: "inc-r4".into(),
+            primary_url: None,
+            cert_version: Arc::new(AtomicU64::new(0)),
+            cluster_events_tx: tx,
+            cluster_snapshot: Arc::new(ArcSwap::from_pointee(None)),
+            applied_state: Arc::new(ArcSwap::from_pointee(AppliedClusterState::default())),
+            snapshot_build_lock: Arc::new(tokio::sync::Mutex::new(())),
+            snapshot_dirty: Arc::new(AtomicBool::new(false)),
+            published_cfg_version: Arc::new(AtomicU64::new(0)),
+            published_cert_version: Arc::new(AtomicU64::new(0)),
+            snapshot_notify: Arc::new(tokio::sync::Notify::new()),
+            sync_status: Arc::new(SnapshotSyncStatus::default()),
+            listener_restart_required: Arc::new(AtomicBool::new(false)),
+            listener_drift_reasons: Arc::new(RwLock::new(Vec::new())),
+            http3_bind_failed: http3_bind_failed.clone(),
+            ready: Arc::new(AtomicBool::new(true)),
+            shutdown_rx: sd_rx,
+        };
+        let initial_snap = raahi_api::refresh_cluster_snapshot(&state).await.unwrap();
+        let initial_etag = initial_snap.etag();
+        // Drain any initial event.
+        while events_rx.try_recv().is_ok() {}
+
+        let state_for_test = state.clone();
+        let app = build_router(state);
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        let client = reqwest::Client::new();
+
+        // R4-1 & R4-8: Simulate a handler that marked auth mutation pending and committed
+        // a SQLite auth write, then was cancelled before notify_auth_changed could run.
+        // Pulling /internal/cluster/snapshot with the old ETag must recover via unified
+        // publish_cluster_snapshot, returning 200 with the new user (never stale 304) AND
+        // emitting a cluster SSE event so all other Workers converge!
+        raahi_api::mark_auth_mutation_pending(&state_for_test);
+        store
+            .create_user("r4-user@example.com", "R4 User", raahi_core::Role::Viewer, None)
+            .await
+            .unwrap();
+        let recovered = client
+            .get(format!("http://{addr}/internal/cluster/snapshot"))
+            .header(CLUSTER_SECRET_HEADER, &rpc_token)
+            .header(reqwest::header::IF_NONE_MATCH, &initial_etag)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(recovered.status(), reqwest::StatusCode::OK);
+        let recovered_etag = recovered
+            .headers()
+            .get(reqwest::header::ETAG)
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .to_string();
+        assert_ne!(recovered_etag, initial_etag);
+        let recovered_body = recovered.text().await.unwrap();
+        assert!(
+            recovered_body.contains("r4-user@example.com"),
+            "R4-1: recovered snapshot must contain the committed auth change"
+        );
+        assert!(
+            events_rx.try_recv().is_ok(),
+            "R4-8: snapshot handler recovery must emit cluster SSE notification for other Workers"
+        );
+
+        // R4-7: Runtime HTTP/3 bind failure marks /readyz 503 and /api/v1/cluster/status not ready.
+        http3_bind_failed.store(true, Ordering::Release);
+        let readyz = client
+            .get(format!("http://{addr}/readyz"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(readyz.status(), reqwest::StatusCode::SERVICE_UNAVAILABLE);
+        let readyz_json: Value = readyz.json().await.unwrap();
+        assert_eq!(readyz_json["ready"], json!(false));
+        assert_eq!(readyz_json["http3_bind_failed"], json!(true));
+        let status_json: Value = client
+            .get(format!("http://{addr}/api/v1/cluster/status"))
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(status_json["ready"], json!(false));
+        assert_eq!(status_json["http3_bind_failed"], json!(true));
+        http3_bind_failed.store(false, Ordering::Release);
+
+        // R4-5: Open /api/v1/events SSE stream with valid admin token, then revoke/rotate
+        // the admin token -> SSE stream MUST terminate promptly instead of staying open forever!
+        let created_tok: Value = client
+            .post(format!("http://{addr}/api/v1/admin/token"))
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let bearer = created_tok["token"].as_str().unwrap().to_string();
+
+        let mut sse_resp = client
+            .get(format!("http://{addr}/api/v1/events"))
+            .header(reqwest::header::AUTHORIZATION, format!("Bearer {bearer}"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(sse_resp.status(), reqwest::StatusCode::OK);
+
+        // Rotate the admin token while the SSE stream is open.
+        let rotated = client
+            .post(format!("http://{addr}/api/v1/admin/token"))
+            .header(reqwest::header::AUTHORIZATION, format!("Bearer {bearer}"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(rotated.status(), reqwest::StatusCode::OK);
+
+        // Drain the SSE body — it must reach EOF cleanly within 2 seconds!
+        let eof = tokio::time::timeout(Duration::from_secs(2), async {
+            while let Some(chunk) = sse_resp.chunk().await.unwrap() {
+                let _ = chunk;
+            }
+        })
+        .await;
+        assert!(
+            eof.is_ok(),
+            "R4-5: open /api/v1/events SSE stream must terminate when admin token is rotated"
+        );
+
+        // R4-1: If a pending auth mutation cannot be published (DB closed), snapshot MUST return 503.
+        store.pool().close().await;
+        raahi_api::mark_auth_mutation_pending(&state_for_test);
+        let unpublishable = client
+            .get(format!("http://{addr}/internal/cluster/snapshot"))
+            .header(CLUSTER_SECRET_HEADER, &rpc_token)
+            .header(reqwest::header::IF_NONE_MATCH, &recovered_etag)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(
+            unpublishable.status(),
+            reqwest::StatusCode::SERVICE_UNAVAILABLE,
+            "R4-1: pending auth mutation with closed DB must return 503, never stale 304"
+        );
+        srv.abort();
+    }
+
+    // 2. R4-10: ACME ALPN barrier requires `min_alpn_peers` and rejects Workers without HTTPS listener.
+    {
+        install_crypto_provider();
+        let alpn_a = AlpnChallengeRegistry::default();
+        let alpn_b = AlpnChallengeRegistry::default();
+        let addr_a = free_udp_addr();
+        let addr_b = free_udp_addr();
+        let alpn_secret = "r4-alpn-secret".to_string();
+
+        // Isolated primary with min_alpn_peers = 1 and 0 peers MUST fail the barrier.
+        let solo_primary = RunningCluster::start(
+            ClusterConfig {
+                role: ClusterRole::Primary,
+                node_id: "r4-alpn-solo".into(),
+                cluster_id: "r4-alpn-solo".into(),
+                gossip_addr: Some(free_udp_addr()),
+                seeds: vec![],
+                secret: Some(alpn_secret.clone()),
+                gossip_interval: Duration::from_millis(50),
+                min_alpn_peers: 1,
+                ..Default::default()
+            },
+            ClusterBridges::default().with_alpn(Arc::new(CoreAlpnBridge::new(
+                AlpnChallengeRegistry::default(),
+                Arc::new(AtomicBool::new(true)),
+            ))),
+        );
+        assert!(
+            !solo_primary
+                .handle
+                .wait_alpn_propagated("solo.example.com", "deadbeef", Duration::from_millis(300))
+                .await,
+            "R4-10: min_alpn_peers=1 must fail barrier when 0 live peers exist"
+        );
+        solo_primary.stop().await;
+
+        // Primary + Worker where Worker has https_listener_bound = false: Worker refuses to
+        // install or ACK even a valid TLS-ALPN-01 challenge!
+        let node_a = RunningCluster::start(
+            ClusterConfig {
+                role: ClusterRole::Primary,
+                node_id: "r4-alpn-a".into(),
+                cluster_id: "r4-alpn-pair".into(),
+                gossip_addr: Some(addr_a),
+                seeds: vec![addr_b.to_string()],
+                secret: Some(alpn_secret.clone()),
+                gossip_interval: Duration::from_millis(50),
+                min_alpn_peers: 1,
+                ..Default::default()
+            },
+            ClusterBridges::default().with_alpn(Arc::new(CoreAlpnBridge::new(
+                alpn_a.clone(),
+                Arc::new(AtomicBool::new(true)),
+            ))),
+        );
+        let worker_https_bound = Arc::new(AtomicBool::new(false));
+        let node_b = RunningCluster::start(
+            ClusterConfig {
+                role: ClusterRole::Worker,
+                node_id: "r4-alpn-b".into(),
+                cluster_id: "r4-alpn-pair".into(),
+                gossip_addr: Some(addr_b),
+                seeds: vec![addr_a.to_string()],
+                secret: Some(alpn_secret),
+                gossip_interval: Duration::from_millis(50),
+                ..Default::default()
+            },
+            ClusterBridges::default().with_alpn(Arc::new(CoreAlpnBridge::new(
+                alpn_b.clone(),
+                worker_https_bound.clone(),
+            ))),
+        );
+        wait_for_live_peers(&node_a.handle, &node_b.handle, Duration::from_secs(8)).await;
+
+        let key = KeyPair::generate().unwrap();
+        let cert = CertificateParams::new(vec!["r4-alpn.example.com".into()])
+            .unwrap()
+            .self_signed(&key)
+            .unwrap();
+        let challenge = AlpnChallengeCertificate {
+            cert_pem: cert.pem(),
+            key_pem: key.serialize_pem(),
+        };
+        let digest = alpn_cert_digest(&challenge.cert_pem, &challenge.key_pem);
+        alpn_a.insert("r4-alpn.example.com", challenge);
+
+        assert!(
+            !node_a
+                .handle
+                .wait_alpn_propagated("r4-alpn.example.com", &digest, Duration::from_millis(500))
+                .await,
+            "R4-10: Worker without bound HTTPS listener must refuse to ACK ALPN challenge"
+        );
+        assert!(alpn_b.get("r4-alpn.example.com").is_none());
+
+        node_a.stop().await;
+        node_b.stop().await;
     }
 }

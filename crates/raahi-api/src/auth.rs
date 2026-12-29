@@ -18,7 +18,7 @@ use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use arc_swap::ArcSwap;
 use axum::extract::{ConnectInfo, Path, Request, State};
@@ -34,7 +34,7 @@ use raahi_cluster::{CLUSTER_SECRET_HEADER, ClusterRole, derive_session_key, deri
 use raahi_core::{ClusterAuthSnapshot, Id, Role, SsoConfig, User, UserSpec};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use tokio::sync::Semaphore;
+use tokio::sync::{Semaphore, watch};
 
 use crate::error::{ApiError, ApiResult};
 use crate::{AppState, digest_eq, sha256_hex};
@@ -205,8 +205,11 @@ pub struct AuthState {
     /// Atomic replicated auth view on Workers (single ArcSwap swap on update).
     worker_view: ArcSwap<WorkerAuthView>,
     /// Unix timestamp of the last authoritative confirmation from Primary (or cached
-    /// snapshot's authenticated `saved_at_unix`, R3-10).
+    /// snapshot's authenticated `saved_at_unix`, for status display).
     auth_confirmed_unix: AtomicU64,
+    /// Monotonic confirmation timestamp used to evaluate live Worker auth freshness
+    /// (immune to backward wall-clock adjustments, R4-14).
+    auth_confirmed_instant: Mutex<Option<Instant>>,
     /// Maximum tolerated staleness (seconds) for Worker admin authorization (0 = disabled).
     worker_auth_max_staleness_secs: u64,
     /// Short-lived cache on Workers for sessions just minted by Primary via internal RPC
@@ -224,10 +227,13 @@ pub struct AuthState {
     trusted_proxies: Arc<Vec<IpAddr>>,
     /// Bounds concurrent bcrypt verifications (owned permits moved into blocking closures, R3-9).
     bcrypt_sem: Arc<Semaphore>,
-    /// Bounds total admitted + queued login verification requests (R3-9).
+    /// Bounds total admitted + queued login verification/forwarding requests (R3-9, R4-11).
     login_queue_sem: Arc<Semaphore>,
-    /// Cached OIDC discovery document for the configured issuer.
-    pub(crate) discovery: Mutex<Option<crate::sso::Discovery>>,
+    /// Watch channel bumped on auth policy/user/token/session revocations so long-lived
+    /// administrative SSE streams re-validate and terminate immediately (R4-5).
+    auth_changed_tx: watch::Sender<u64>,
+    /// Cached OIDC discovery document keyed by `sso_policy_digest` (R4-2).
+    pub(crate) discovery: Mutex<Option<(String, crate::sso::Discovery)>>,
     pub(crate) http: reqwest::Client,
 }
 
@@ -246,6 +252,7 @@ impl AuthState {
         let cluster_session_key = cluster_secret
             .filter(|s| !s.is_empty())
             .map(|s| derive_session_key(cluster_id, s));
+        let (auth_changed_tx, _) = watch::channel(0u64);
         AuthState {
             cluster_id: cluster_id.to_string(),
             worker_mode: false,
@@ -254,6 +261,7 @@ impl AuthState {
             sso: ArcSwap::from_pointee(sso),
             worker_view: ArcSwap::from_pointee(WorkerAuthView::default()),
             auth_confirmed_unix: AtomicU64::new(0),
+            auth_confirmed_instant: Mutex::new(None),
             worker_auth_max_staleness_secs: DEFAULT_WORKER_AUTH_MAX_STALENESS_SECS,
             local_minted_sessions: Mutex::new(LocalMintedState::default()),
             login_failures: Mutex::new(LoginFailuresState {
@@ -266,6 +274,7 @@ impl AuthState {
             trusted_proxies: Arc::new(Vec::new()),
             bcrypt_sem: Arc::new(Semaphore::new(MAX_CONCURRENT_BCRYPT)),
             login_queue_sem: Arc::new(Semaphore::new(MAX_QUEUED_LOGINS)),
+            auth_changed_tx,
             discovery: Mutex::new(None),
             http: reqwest::Client::builder()
                 .timeout(Duration::from_secs(10))
@@ -304,18 +313,45 @@ impl AuthState {
         self.trusted_proxies.contains(&ip)
     }
 
-    /// Record authoritative freshness confirmation from Primary (`200 OK` or `304`, R3-10).
+    /// Subscribe to local auth state/revocation changes (used by admin SSE streams, R4-5).
+    pub fn subscribe_auth_changes(&self) -> watch::Receiver<u64> {
+        self.auth_changed_tx.subscribe()
+    }
+
+    pub fn bump_auth_generation(&self) {
+        self.auth_changed_tx.send_modify(|v| *v = v.saturating_add(1));
+    }
+
+    /// Record live authoritative freshness confirmation from Primary (`200 OK` or `304`).
+    /// Uses monotonic `Instant::now()` so backward wall-clock corrections never extend
+    /// authorization freshness (R3-10, R4-14).
     pub fn confirm_auth_freshness(&self, confirmed_at_unix: u64) {
         self.auth_confirmed_unix
-            .fetch_max(confirmed_at_unix, Ordering::AcqRel);
+            .store(confirmed_at_unix, Ordering::Release);
+        *self.auth_confirmed_instant.lock().unwrap() = Some(Instant::now());
+    }
+
+    /// Translate a persisted cache's authenticated `saved_at_unix` timestamp into a
+    /// monotonic confirmation instant (rejecting future-skewed timestamps > 60s, R4-14).
+    pub fn confirm_cached_auth_freshness(&self, saved_at_unix: u64) {
+        let now = now_unix_secs();
+        self.auth_confirmed_unix
+            .store(saved_at_unix, Ordering::Release);
+        let mut slot = self.auth_confirmed_instant.lock().unwrap();
+        if saved_at_unix == 0 || saved_at_unix > now.saturating_add(60) {
+            *slot = None;
+            return;
+        }
+        let age_secs = now.saturating_sub(saved_at_unix);
+        *slot = Instant::now().checked_sub(Duration::from_secs(age_secs));
     }
 
     pub fn auth_confirmed_unix(&self) -> u64 {
         self.auth_confirmed_unix.load(Ordering::Acquire)
     }
 
-    /// Whether a Worker's administrative authorization state has exceeded its freshness
-    /// deadline (R3-10). Standalone/Primary nodes are always authoritative (never stale).
+    /// Whether a Worker's administrative authorization state has exceeded its monotonic
+    /// freshness deadline (R3-10, R4-14). Standalone/Primary nodes are always authoritative.
     pub fn is_auth_stale(&self) -> bool {
         if !self.worker_mode || self.worker_auth_max_staleness_secs == 0 {
             return false;
@@ -324,20 +360,22 @@ impl AuthState {
         if view.fail_closed {
             return false;
         }
-        let confirmed = self.auth_confirmed_unix.load(Ordering::Acquire);
-        if confirmed == 0 {
-            return true;
+        match *self.auth_confirmed_instant.lock().unwrap() {
+            Some(inst) => inst.elapsed().as_secs() > self.worker_auth_max_staleness_secs,
+            None => true,
         }
-        now_unix_secs().saturating_sub(confirmed) > self.worker_auth_max_staleness_secs
     }
 
-    /// Apply authoritative Primary auth state onto a Worker atomically (R3-1, R3-10, Section 5).
-    pub fn apply_cluster_auth(
+    /// Apply authoritative Primary auth state onto a Worker atomically (R3-1, R3-10, R4-14).
+    /// When `from_cache` is `true`, `confirmed_at_unix` is the cache's persisted `saved_at_unix`
+    /// translated into a monotonic elapsed age; when `false`, live `Instant::now()` is recorded.
+    pub fn apply_cluster_auth_with_source(
         &self,
         auth: &ClusterAuthSnapshot,
         snapshot_incarnation: &str,
         snapshot_cert_version: u64,
         confirmed_at_unix: u64,
+        from_cache: bool,
     ) {
         let now = now_unix_secs();
         let sess_map: HashMap<String, (Id, u64)> = auth
@@ -364,10 +402,30 @@ impl AuthState {
         if sso_changed {
             self.set_sso(auth.sso.clone());
         }
-        if confirmed_at_unix > 0 {
+        if from_cache {
+            self.confirm_cached_auth_freshness(confirmed_at_unix);
+        } else if confirmed_at_unix > 0 {
             self.confirm_auth_freshness(confirmed_at_unix);
         }
         self.advance_auth_watermark(snapshot_incarnation, snapshot_cert_version);
+        self.bump_auth_generation();
+    }
+
+    /// Apply live authoritative Primary auth state onto a Worker atomically.
+    pub fn apply_cluster_auth(
+        &self,
+        auth: &ClusterAuthSnapshot,
+        snapshot_incarnation: &str,
+        snapshot_cert_version: u64,
+        confirmed_at_unix: u64,
+    ) {
+        self.apply_cluster_auth_with_source(
+            auth,
+            snapshot_incarnation,
+            snapshot_cert_version,
+            confirmed_at_unix,
+            false,
+        );
     }
 
     /// Advance the applied `(incarnation, cert_version)` watermark on a Worker and
@@ -493,15 +551,19 @@ impl AuthState {
             && entry.user_id == claims.user_id
             && raahi_store::normalize_email(&entry.user.email) == norm_claim_email
         {
-            // Prefer live replicated user record (never return a stale elevated role)
-            // when the same incarnation's directory already contains this user (R3-1).
+            // Never allow an older replicated user record to elevate a newly minted
+            // pending session's role: always take the more restrictive role and reject
+            // if email identity disagrees (R4-4).
+            let mut resolved = entry.user.clone();
             if entry.incarnation == local.applied_incarnation
                 && let Some(live) = view.users.iter().find(|u| u.id == entry.user_id)
-                && raahi_store::normalize_email(&live.email) == norm_claim_email
             {
-                return Some(live.clone());
+                if raahi_store::normalize_email(&live.email) != norm_claim_email {
+                    return None;
+                }
+                resolved.role = resolved.role.min(live.role);
             }
-            return Some(entry.user.clone());
+            return Some(resolved);
         }
         None
     }
@@ -626,6 +688,8 @@ impl AuthState {
             map.remove(&oldest);
         }
         map.insert(sid.to_string(), exp_unix);
+        drop(map);
+        self.bump_auth_generation();
     }
 
     pub fn is_session_revoked(&self, sid: &str) -> bool {
@@ -646,6 +710,7 @@ impl AuthState {
         let now = now_unix_secs();
         let mut map = self.revoked_sessions.lock().unwrap();
         map.retain(|_, exp| *exp > now);
+        let mut changed = false;
         for (sid, exp) in revocations {
             if *exp > now {
                 if map.len() >= MAX_REVOKED_SESSIONS
@@ -654,8 +719,15 @@ impl AuthState {
                 {
                     map.remove(&oldest);
                 }
+                if map.get(sid).copied() != Some(*exp) {
+                    changed = true;
+                }
                 map.insert(sid.clone(), *exp);
             }
+        }
+        if changed {
+            drop(map);
+            self.bump_auth_generation();
         }
         true
     }
@@ -985,7 +1057,7 @@ pub fn required_role(method: &Method, path: &str, query: Option<&str>) -> Role {
 
 /// Takes headers and query (not the request) so the future stays `Send`: the body
 /// type is not `Sync`, and a `&Request` would be held across the session lookup.
-async fn authenticate(
+pub(crate) async fn authenticate(
     state: &AppState,
     headers: &HeaderMap,
     query: Option<&str>,
@@ -1192,6 +1264,7 @@ pub async fn mint_authoritative_session(
         ));
     }
     if let Some((token, sid_hash, exp_unix)) = state.auth.seal_cluster_session(user) {
+        crate::mark_auth_mutation_pending(state);
         state
             .store
             .create_session(
@@ -1248,6 +1321,7 @@ pub(crate) async fn mint_authoritative_session_if_password_matches(
         ));
     }
     if let Some((token, sid_hash, exp_unix)) = state.auth.seal_cluster_session(user) {
+        crate::mark_auth_mutation_pending(state);
         let Some(live_user) = state
             .store
             .create_session_if_password_matches(
@@ -1399,6 +1473,21 @@ pub async fn login(
     }
 
     if s.cluster.role() == ClusterRole::Worker {
+        // Bound Worker outbound login forwarding concurrency and per-IP bursts (R4-11).
+        let Ok(_queue_permit) = s.auth.login_queue_sem.try_acquire() else {
+            return Ok((
+                StatusCode::TOO_MANY_REQUESTS,
+                Json(json!({ "error": "too many concurrent sign-in attempts; try again later" })),
+            )
+                .into_response());
+        };
+        let Some(_attempt_guard) = s.auth.try_reserve_login_attempt(&ip) else {
+            return Ok((
+                StatusCode::TOO_MANY_REQUESTS,
+                Json(json!({ "error": "too many failed sign-in attempts; try again later" })),
+            )
+                .into_response());
+        };
         let Some(primary_url) = s.primary_url.as_deref() else {
             return Ok((
                 StatusCode::SERVICE_UNAVAILABLE,
@@ -1534,11 +1623,13 @@ pub async fn logout(State(s): State<AppState>, headers: HeaderMap) -> ApiResult<
                     }
                 }
             } else {
+                crate::mark_auth_mutation_pending(&s);
                 s.store.delete_session(&sid_hash).await?;
                 crate::notify_auth_changed(&s).await;
             }
         } else if s.cluster.role() != ClusterRole::Worker {
             s.store.delete_session(&sha256_hex(&cookie)).await?;
+            s.auth.bump_auth_generation();
         }
     }
     Ok((
@@ -1562,23 +1653,49 @@ pub struct ChangePasswordBody {
 
 /// Self-service password change for session users. The current password is
 /// required whenever one is set (SSO-only accounts may set their first password).
+/// Conditionally updates the hash inside a single SQLite transaction only if both
+/// the verified password hash and the initiating session remain current (R4-3).
 pub async fn change_password(
     State(s): State<AppState>,
     Extension(p): Extension<Principal>,
+    headers: HeaderMap,
     Json(body): Json<ChangePasswordBody>,
-) -> ApiResult<Json<Value>> {
+) -> ApiResult<Response> {
     let user = p
         .user
         .ok_or_else(|| ApiError::BadRequest("password change requires a signed-in user".into()))?;
     validate_password(&body.new_password)?;
-    if let Some(hash) = s.store.get_user_password_hash(user.id).await?
+    let expected_hash = s.store.get_user_password_hash(user.id).await?;
+    if let Some(hash) = expected_hash.clone()
         && !verify_password(&s.auth, body.current_password, hash).await
     {
         return Err(ApiError::BadRequest("current password is incorrect".into()));
     }
-    let hash = hash_password(body.new_password).await?;
-    s.store.set_user_password_hash(user.id, &hash).await?;
-    Ok(Json(json!({ "updated": true })))
+    let active_session_hash = cookie_value(&headers, SESSION_COOKIE).and_then(|c| {
+        if c.starts_with(CLUSTER_SESSION_PREFIX) {
+            s.auth
+                .open_cluster_session(&c)
+                .map(|claims| sha256_hex(&claims.sid))
+        } else {
+            Some(sha256_hex(&c))
+        }
+    });
+    let new_hash = hash_password(body.new_password).await?;
+    let updated = s
+        .store
+        .set_user_password_if_matches(
+            user.id,
+            expected_hash.as_deref(),
+            &new_hash,
+            active_session_hash.as_deref(),
+        )
+        .await?;
+    if !updated {
+        return Ok(unauthorized(
+            "credentials or session changed; sign in again before changing password",
+        ));
+    }
+    Ok(Json(json!({ "updated": true })).into_response())
 }
 
 // ---- users (admin) -------------------------------------------------------------
@@ -1604,11 +1721,13 @@ pub async fn create_user(
             "a password is required until SSO is configured".into(),
         ));
     }
+    crate::mark_auth_mutation_pending(&s);
     let user = s
         .store
         .create_user(&spec.email, spec.name.trim(), spec.role, hash.as_deref())
         .await?;
     s.auth.has_users.store(true, Ordering::Relaxed);
+    s.auth.bump_auth_generation();
     crate::notify_auth_changed(&s).await;
     Ok(Json(user))
 }
@@ -1645,6 +1764,7 @@ pub async fn update_user(
         }
         _ => None,
     };
+    crate::mark_auth_mutation_pending(&s);
     let user = s
         .store
         .update_user_and_clear_sessions(
@@ -1656,6 +1776,7 @@ pub async fn update_user(
         )
         .await?
         .ok_or(ApiError::NotFound)?;
+    s.auth.bump_auth_generation();
     crate::notify_auth_changed(&s).await;
     Ok(Json(user))
 }
@@ -1663,11 +1784,13 @@ pub async fn update_user(
 pub async fn delete_user(State(s): State<AppState>, Path(id): Path<Id>) -> ApiResult<Json<Value>> {
     let current = s.store.get_user(id).await?.ok_or(ApiError::NotFound)?;
     ensure_not_last_admin(&s, &current, None).await?;
+    crate::mark_auth_mutation_pending(&s);
     if !s.store.delete_user(id).await? {
         return Err(ApiError::NotFound);
     }
     let remaining = s.store.count_users().await?;
     s.auth.has_users.store(remaining > 0, Ordering::Relaxed);
+    s.auth.bump_auth_generation();
     crate::notify_auth_changed(&s).await;
     Ok(Json(json!({ "deleted": true })))
 }
@@ -1678,8 +1801,10 @@ pub async fn delete_user(State(s): State<AppState>, Path(id): Path<Id>) -> ApiRe
 pub async fn create_admin_token(State(s): State<AppState>) -> ApiResult<Json<Value>> {
     let token = random_hex(32);
     let hash = sha256_hex(&token);
+    crate::mark_auth_mutation_pending(&s);
     s.store.set_admin_token_hash(Some(&hash)).await?;
     s.auth.admin_hash.store(Arc::new(Some(hash)));
+    s.auth.bump_auth_generation();
     crate::notify_auth_changed(&s).await;
     Ok(Json(json!({
         "token": token,
@@ -1689,8 +1814,10 @@ pub async fn create_admin_token(State(s): State<AppState>) -> ApiResult<Json<Val
 
 /// Disable token auth. Users (if any) keep protecting the API.
 pub async fn delete_admin_token(State(s): State<AppState>) -> ApiResult<Json<Value>> {
+    crate::mark_auth_mutation_pending(&s);
     s.store.set_admin_token_hash(None).await?;
     s.auth.admin_hash.store(Arc::new(None));
+    s.auth.bump_auth_generation();
     crate::notify_auth_changed(&s).await;
     Ok(Json(
         json!({ "auth_enabled": s.auth.enabled(), "token_enabled": false }),
@@ -1771,15 +1898,19 @@ pub async fn set_sso_config(
             .filter(|d| !d.is_empty())
             .collect(),
     };
+    crate::mark_auth_mutation_pending(&s);
     s.store.set_sso_config(Some(&cfg)).await?;
     s.auth.set_sso(Some(cfg.clone()));
+    s.auth.bump_auth_generation();
     crate::notify_auth_changed(&s).await;
     Ok(Json(json!({ "enabled": true, "config": redact(&cfg) })))
 }
 
 pub async fn delete_sso_config(State(s): State<AppState>) -> ApiResult<Json<Value>> {
+    crate::mark_auth_mutation_pending(&s);
     s.store.set_sso_config(None).await?;
     s.auth.set_sso(None);
+    s.auth.bump_auth_generation();
     crate::notify_auth_changed(&s).await;
     Ok(Json(json!({ "enabled": false, "config": Value::Null })))
 }
@@ -2069,13 +2200,38 @@ mod tests {
             sid_hash.clone(),
             admin.id,
             exp,
-            admin,
+            admin.clone(),
             "inc-A".into(),
             7,
         );
         assert!(
             worker.verify_worker_session(&sid_hash, &claims).is_none(),
             "R3-1: delayed RPC from superseded inc-A must not install pending session"
+        );
+
+        // R4-4: Worker has stale replicated Admin at inc-B rev 1; Primary demoted user
+        // to Viewer and minted a session at inc-B rev 2. Pending verification MUST NOT
+        // inherit the older Admin role — it must return Viewer!
+        let mut demoted = admin;
+        demoted.role = Role::Viewer;
+        let (demoted_cookie, demoted_sid_hash, demoted_exp) =
+            worker.seal_cluster_session(&demoted).unwrap();
+        let demoted_claims = worker.open_cluster_session(&demoted_cookie).unwrap();
+        worker.register_local_cluster_session(
+            demoted_sid_hash.clone(),
+            demoted.id,
+            demoted_exp,
+            demoted,
+            "inc-B".into(),
+            2,
+        );
+        let resolved = worker
+            .verify_worker_session(&demoted_sid_hash, &demoted_claims)
+            .expect("pending viewer session should resolve");
+        assert_eq!(
+            resolved.role,
+            Role::Viewer,
+            "R4-4: pending session must never inherit older higher replicated role"
         );
     }
 }

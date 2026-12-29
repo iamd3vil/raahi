@@ -50,7 +50,76 @@ pub fn encode_counts(counts: &[(String, u32)], max_bytes: usize) -> String {
     out
 }
 
-/// Decodes a payload produced by [`encode_counts`].
+/// Encodes login-failure `(key, count)` pairs while reserving up to 25% of
+/// `max_bytes` specifically for `count == 0` per-IP clear tombstones (`ip#gen`)
+/// so saturated high-cardinality failure lists cannot starve intentional clears (R4-12).
+pub fn encode_login_counts(counts: &[(String, u32)], max_bytes: usize) -> String {
+    if counts.is_empty() {
+        return "[]".to_string();
+    }
+    let mut active: Vec<(&str, u32)> = counts
+        .iter()
+        .filter(|(_, c)| *c > 0)
+        .map(|(k, v)| (k.as_str(), *v))
+        .collect();
+    let mut tombstones: Vec<(&str, u32)> = counts
+        .iter()
+        .filter(|(_, c)| *c == 0)
+        .map(|(k, v)| (k.as_str(), *v))
+        .collect();
+    active.sort_unstable_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(b.0)));
+    tombstones.sort_unstable_by(|a, b| a.0.cmp(b.0));
+
+    let tombstone_budget = if tombstones.is_empty() {
+        0
+    } else {
+        (max_bytes / 4).max(64).min(max_bytes.saturating_sub(2))
+    };
+
+    let mut out = String::with_capacity(max_bytes.min(512));
+    out.push('[');
+    let mut first = true;
+
+    // 1. Pack tombstones first within the reserved tombstone budget so per-IP clears
+    //    are never starved behind high-cardinality active failures.
+    let mut tomb_used = 0usize;
+    for (key, count) in tombstones {
+        let Ok(entry) = serde_json::to_string(&(key, count)) else {
+            continue;
+        };
+        let extra = entry.len() + usize::from(!first);
+        if tomb_used + extra > tombstone_budget || out.len() + extra + 1 > max_bytes {
+            continue;
+        }
+        if !first {
+            out.push(',');
+        }
+        out.push_str(&entry);
+        tomb_used += extra;
+        first = false;
+    }
+
+    // 2. Fill the remaining budget with the hottest active failure IPs.
+    for (key, count) in active {
+        let Ok(entry) = serde_json::to_string(&(key, count)) else {
+            continue;
+        };
+        let extra = entry.len() + usize::from(!first);
+        if out.len() + extra + 1 > max_bytes {
+            continue;
+        }
+        if !first {
+            out.push(',');
+        }
+        out.push_str(&entry);
+        first = false;
+    }
+
+    out.push(']');
+    out
+}
+
+/// Decodes a payload produced by [`encode_counts`] or [`encode_login_counts`].
 pub fn decode_counts(payload: &str) -> Result<Vec<(String, u32)>, serde_json::Error> {
     serde_json::from_str(payload)
 }
@@ -120,5 +189,23 @@ mod tests {
         let p = decode_alpn(&s).unwrap();
         assert_eq!(p.cert_pem, "CERT");
         assert_eq!(p.key_pem, "KEY");
+    }
+
+    #[test]
+    fn login_counts_preserves_clear_tombstones_under_saturated_payload() {
+        // R4-12: Even when 200 active failure IPs saturate the 2 KiB budget,
+        // per-IP reset tombstones (count == 0) must still be transmitted.
+        let mut input: Vec<(String, u32)> = (0..200)
+            .map(|i| (format!("198.51.100.{}:{}", i / 256, i % 256), 5 + (i % 5)))
+            .collect();
+        input.push(("203.0.113.9#1".to_string(), 0));
+        let encoded = encode_login_counts(&input, MAX_KV_PAYLOAD_BYTES);
+        assert!(encoded.len() <= MAX_KV_PAYLOAD_BYTES);
+        let decoded = decode_counts(&encoded).unwrap();
+        assert!(
+            decoded.contains(&("203.0.113.9#1".to_string(), 0)),
+            "clear tombstone must survive saturated 2 KiB payload"
+        );
+        assert!(decoded.iter().any(|(_, c)| *c >= 9));
     }
 }

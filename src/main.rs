@@ -157,6 +157,11 @@ struct Cli {
     #[arg(long, env = "RAAHI_TRUSTED_PROXIES", value_delimiter = ',')]
     trusted_proxies: Vec<IpAddr>,
 
+    /// Minimum number of live gossip peers that must acknowledge an ACME TLS-ALPN-01
+    /// challenge before Primary signals readiness to the CA (default: 0 = all currently live peers).
+    #[arg(long, env = "RAAHI_ACME_ALPN_MIN_PEERS", default_value_t = 0)]
+    acme_alpn_min_peers: usize,
+
     /// Chitchat gossip sync interval in milliseconds.
     #[arg(long, env = "RAAHI_GOSSIP_INTERVAL_MS", default_value_t = 200)]
     gossip_interval_ms: u64,
@@ -440,6 +445,8 @@ fn main() -> anyhow::Result<()> {
     let ready = Arc::new(AtomicBool::new(cluster_role != ClusterRole::Worker));
     let listener_restart_required = Arc::new(AtomicBool::new(false));
     let listener_drift_reasons = Arc::new(RwLock::new(Vec::new()));
+    let http3_bind_failed = Arc::new(AtomicBool::new(false));
+    let https_listener_bound = Arc::new(AtomicBool::new(false));
     let sync_status = Arc::new(SnapshotSyncStatus::default());
     let cluster_snapshot: Arc<ArcSwap<Option<Arc<ClusterSnapshot>>>> =
         Arc::new(ArcSwap::from_pointee(None));
@@ -475,11 +482,15 @@ fn main() -> anyhow::Result<()> {
         gossip_interval: Duration::from_millis(cli.gossip_interval_ms.max(50)),
         snapshot_cache_path: cli.snapshot_cache.clone(),
         allow_insecure_http: cli.allow_insecure_cluster_http,
+        min_alpn_peers: cli.acme_alpn_min_peers,
     };
     let bridges = ClusterBridges::default()
         .with_rate_limit(Arc::new(ProxyRateLimitBridge(config.clone())))
         .with_cache_purge(Arc::new(ProxyCachePurgeBridge))
-        .with_alpn(Arc::new(CoreAlpnBridge(alpn_challenges.clone())))
+        .with_alpn(Arc::new(CoreAlpnBridge::new(
+            alpn_challenges.clone(),
+            https_listener_bound.clone(),
+        )))
         .with_login_failures(Arc::new(ApiLoginFailureBridge(auth_slot.clone())))
         .with_session_revocations(Arc::new(ApiSessionRevocationBridge(auth_slot.clone())));
 
@@ -679,6 +690,7 @@ fn main() -> anyhow::Result<()> {
             .set_pre_tls_callback(Arc::new(AlpnChallengeResponder::new(
                 alpn_challenges.clone(),
             )));
+        https_listener_bound.store(true, std::sync::atomic::Ordering::Release);
         info!(
             "proxy HTTPS (rustls) listener on {https_addr}; {cert_count} issued cert(s), live per-SNI selection"
         );
@@ -701,7 +713,8 @@ fn main() -> anyhow::Result<()> {
                 cert_handle.clone(),
                 server.configuration.clone(),
                 h3_proxy,
-            ),
+            )
+            .with_bind_failed_flag(http3_bind_failed.clone()),
         );
         h3_svc.threads = Some(threads);
         server.add_service(h3_svc);
@@ -764,6 +777,7 @@ fn main() -> anyhow::Result<()> {
         ready,
         listener_restart_required,
         listener_drift_reasons,
+        http3_bind_failed,
         sync_status: sync_status.clone(),
         auth_slot,
         cluster_snapshot,
