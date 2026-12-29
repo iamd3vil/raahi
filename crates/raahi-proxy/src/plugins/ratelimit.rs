@@ -443,7 +443,11 @@ impl RateLimitState {
 
     /// Export active local counts for the current (and previous, if non-empty)
     /// epoch, capped to the `max_keys` highest-count keys per epoch.
-    pub fn export_local_counts(&self, plugin_id: Id, max_keys: usize) -> Vec<RateLimitBucketExport> {
+    pub fn export_local_counts(
+        &self,
+        plugin_id: Id,
+        max_keys: usize,
+    ) -> Vec<RateLimitBucketExport> {
         let now_epoch = now_unix_duration().as_secs() / self.cfg.window_secs.max(1);
         self.export_local_counts_at(plugin_id, max_keys, now_epoch)
     }
@@ -1092,8 +1096,14 @@ mod tests {
         assert_eq!(admitted.load(Ordering::Relaxed), 32);
         let pair = st.windows.load();
         assert_eq!(pair.cur.get_local("198.51.100.42"), 32);
-        assert!(pair.cur.local_est.get().is_none(), "local_est must remain lazy");
-        assert!(pair.cur.peer_est.get().is_none(), "peer_est must remain lazy");
+        assert!(
+            pair.cur.local_est.get().is_none(),
+            "local_est must remain lazy"
+        );
+        assert!(
+            pair.cur.peer_est.get().is_none(),
+            "peer_est must remain lazy"
+        );
     }
 
     #[test]

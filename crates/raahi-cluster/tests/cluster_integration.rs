@@ -308,10 +308,7 @@ async fn gossip_discovery_ratelimit_purge_alpn_ack_and_deferred_bridge() {
     wait_until(Duration::from_secs(5), || async {
         let pa = node_a.handle.peers().await;
         let pb = node_b.handle.peers().await;
-        pa.len() == 2
-            && pb.len() == 2
-            && pa.iter().all(|p| p.live)
-            && pb.iter().all(|p| p.live)
+        pa.len() == 2 && pb.len() == 2 && pa.iter().all(|p| p.live) && pb.iter().all(|p| p.live)
     })
     .await;
     assert!(node_a.handle.is_healthy());
@@ -497,7 +494,11 @@ async fn wrong_cluster_secret_prevents_joining() {
     let peers_a = node_a.handle.peers().await;
     let peers_b = node_b.handle.peers().await;
     assert_eq!(peers_a.len(), 1, "node-a must reject wrong-secret peer");
-    assert_eq!(peers_b.len(), 1, "node-b must not join wrong-secret cluster");
+    assert_eq!(
+        peers_b.len(),
+        1,
+        "node-b must not join wrong-secret cluster"
+    );
 
     node_b.stop().await;
     node_a.stop().await;
@@ -524,7 +525,11 @@ struct RecordingApplier {
 impl SnapshotApplier for RecordingApplier {
     fn apply_snapshot_json(&self, bytes: &[u8]) -> Result<AppliedSnapshot, String> {
         let snap: FakeSnapshot = serde_json::from_slice(bytes).map_err(|e| e.to_string())?;
-        let tuple = (snap.incarnation.clone(), snap.config_version, snap.cert_version);
+        let tuple = (
+            snap.incarnation.clone(),
+            snap.config_version,
+            snap.cert_version,
+        );
         let mut applied = self.applied.lock().unwrap();
         let changed = applied.last() != Some(&tuple);
         if changed {
@@ -556,39 +561,46 @@ async fn snapshot_sync_uses_etag_304_and_resets_on_primary_restart() {
     let app = Router::new()
         .route(
             "/internal/cluster/snapshot",
-            get(|State(st): State<Arc<MockPrimaryState>>, headers: HeaderMap| async move {
-                let got = headers
-                    .get(CLUSTER_SECRET_HEADER)
-                    .and_then(|v| v.to_str().ok());
-                if !verify_cluster_secret(Some(&st.token), got) {
-                    return StatusCode::UNAUTHORIZED.into_response();
-                }
-                let snap = st.snapshot.lock().unwrap().clone();
-                let etag = format!("\"{}:{}:{}\"", snap.incarnation, snap.config_version, snap.cert_version);
-                if headers
-                    .get(header::IF_NONE_MATCH)
-                    .and_then(|v| v.to_str().ok())
-                    == Some(etag.as_str())
-                {
-                    return StatusCode::NOT_MODIFIED.into_response();
-                }
-                (StatusCode::OK, [(header::ETAG, etag)], Json(snap)).into_response()
-            }),
+            get(
+                |State(st): State<Arc<MockPrimaryState>>, headers: HeaderMap| async move {
+                    let got = headers
+                        .get(CLUSTER_SECRET_HEADER)
+                        .and_then(|v| v.to_str().ok());
+                    if !verify_cluster_secret(Some(&st.token), got) {
+                        return StatusCode::UNAUTHORIZED.into_response();
+                    }
+                    let snap = st.snapshot.lock().unwrap().clone();
+                    let etag = format!(
+                        "\"{}:{}:{}\"",
+                        snap.incarnation, snap.config_version, snap.cert_version
+                    );
+                    if headers
+                        .get(header::IF_NONE_MATCH)
+                        .and_then(|v| v.to_str().ok())
+                        == Some(etag.as_str())
+                    {
+                        return StatusCode::NOT_MODIFIED.into_response();
+                    }
+                    (StatusCode::OK, [(header::ETAG, etag)], Json(snap)).into_response()
+                },
+            ),
         )
         .route(
             "/internal/cluster/events",
-            get(|State(st): State<Arc<MockPrimaryState>>, headers: HeaderMap| async move {
-                let got = headers
-                    .get(CLUSTER_SECRET_HEADER)
-                    .and_then(|v| v.to_str().ok());
-                if !verify_cluster_secret(Some(&st.token), got) {
-                    return Err(StatusCode::UNAUTHORIZED);
-                }
-                st.sse_subscribers.fetch_add(1, Ordering::SeqCst);
-                let rx = st.events_tx.subscribe();
-                let stream = async_stream_from_rx(rx);
-                Ok(Sse::new(stream).keep_alive(KeepAlive::default()))
-            }),
+            get(
+                |State(st): State<Arc<MockPrimaryState>>, headers: HeaderMap| async move {
+                    let got = headers
+                        .get(CLUSTER_SECRET_HEADER)
+                        .and_then(|v| v.to_str().ok());
+                    if !verify_cluster_secret(Some(&st.token), got) {
+                        return Err(StatusCode::UNAUTHORIZED);
+                    }
+                    st.sse_subscribers.fetch_add(1, Ordering::SeqCst);
+                    let rx = st.events_tx.subscribe();
+                    let stream = async_stream_from_rx(rx);
+                    Ok(Sse::new(stream).keep_alive(KeepAlive::default()))
+                },
+            ),
         )
         .with_state(state.clone());
 
@@ -791,7 +803,11 @@ struct VersionTrackingApplier {
 impl SnapshotApplier for VersionTrackingApplier {
     fn apply_snapshot_json(&self, bytes: &[u8]) -> Result<AppliedSnapshot, String> {
         let snap: FakeSnapshot = serde_json::from_slice(bytes).map_err(|e| e.to_string())?;
-        let tuple = (snap.incarnation.clone(), snap.config_version, snap.cert_version);
+        let tuple = (
+            snap.incarnation.clone(),
+            snap.config_version,
+            snap.cert_version,
+        );
         let mut applied = self.applied.lock().unwrap();
         let changed = applied.last() != Some(&tuple);
         if changed {
@@ -805,11 +821,17 @@ impl SnapshotApplier for VersionTrackingApplier {
         })
     }
 
-    fn apply_not_modified_versions(&self, incarnation: &str, config_version: u64, cert_version: u64) {
-        self.not_modified_versions
-            .lock()
-            .unwrap()
-            .push((incarnation.to_string(), config_version, cert_version));
+    fn apply_not_modified_versions(
+        &self,
+        incarnation: &str,
+        config_version: u64,
+        cert_version: u64,
+    ) {
+        self.not_modified_versions.lock().unwrap().push((
+            incarnation.to_string(),
+            config_version,
+            cert_version,
+        ));
     }
 }
 
@@ -902,18 +924,9 @@ async fn snapshot_sync_304_updates_versions_without_reapplying_and_blocks_cache_
                     StatusCode::NOT_MODIFIED,
                     [
                         (header::ETAG, "\"same-content\""),
-                        (
-                            header::HeaderName::from_static(HEADER_INCARNATION),
-                            "inc-1",
-                        ),
-                        (
-                            header::HeaderName::from_static(HEADER_CONFIG_VERSION),
-                            "9",
-                        ),
-                        (
-                            header::HeaderName::from_static(HEADER_CERT_VERSION),
-                            "4",
-                        ),
+                        (header::HeaderName::from_static(HEADER_INCARNATION), "inc-1"),
+                        (header::HeaderName::from_static(HEADER_CONFIG_VERSION), "9"),
+                        (header::HeaderName::from_static(HEADER_CERT_VERSION), "4"),
                     ],
                 )
                     .into_response();
@@ -1003,7 +1016,10 @@ async fn snapshot_sync_304_updates_versions_without_reapplying_and_blocks_cache_
     );
     let raw2 = std::fs::read(&refresh_cache).unwrap();
     let (_, ts2) = open_cache_envelope_with_timestamp(&refresh_auth, &raw2).unwrap();
-    assert!(ts2 > ts1, "304 confirmation must advance cached saved_at_unix");
+    assert!(
+        ts2 > ts1,
+        "304 confirmation must advance cached saved_at_unix"
+    );
     assert_eq!(
         applier_refresh.applied.lock().unwrap().len(),
         1,

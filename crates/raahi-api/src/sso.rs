@@ -45,10 +45,7 @@ pub fn sso_policy_digest(cfg: &SsoConfig) -> String {
         h.update(d.as_bytes());
         h.update(b"\0");
     }
-    h.finalize()
-        .iter()
-        .map(|b| format!("{b:02x}"))
-        .collect()
+    h.finalize().iter().map(|b| format!("{b:02x}")).collect()
 }
 
 pub const SSO_FLOW_COOKIE: &str = "raahi_sso_flow";
@@ -389,10 +386,7 @@ async fn resolve_and_start_session(
             .await
             .map_err(|e| format!("primary SSO user resolution failed: {e}"))?;
         if !resp.status().is_success() {
-            return Err(format!(
-                "primary rejected SSO sign-in ({})",
-                resp.status()
-            ));
+            return Err(format!("primary rejected SSO sign-in ({})", resp.status()));
         }
         let minted: MintedClusterSession = resp
             .json()
@@ -406,7 +400,11 @@ async fn resolve_and_start_session(
             minted.primary_incarnation,
             minted.cert_version,
         );
-        return Ok(session_cookie(headers, &minted.session_token, SESSION_TTL_SECS));
+        return Ok(session_cookie(
+            headers,
+            &minted.session_token,
+            SESSION_TTL_SECS,
+        ));
     }
 
     // Atomically validate persisted SSO policy, resolve/auto-provision the user,
@@ -703,9 +701,9 @@ mod tests {
 
     #[tokio::test]
     async fn delayed_discovery_for_superseded_provider_cannot_poison_cache() {
+        use axum::{Router, routing::get};
         use std::sync::Arc;
         use std::sync::atomic::{AtomicBool, AtomicU64};
-        use axum::{Router, routing::get};
         use tokio::net::TcpListener;
         use tokio::sync::{Notify, broadcast, watch};
 
@@ -779,7 +777,9 @@ mod tests {
             allowed_domains: vec![],
         };
 
-        let store = raahi_store::Store::connect("sqlite::memory:").await.unwrap();
+        let store = raahi_store::Store::connect("sqlite::memory:")
+            .await
+            .unwrap();
         let config = raahi_proxy::config_handle(raahi_core::ProxyConfig::default());
         let (_, discovery_handle, publisher, discovery_registry) =
             raahi_discovery::DiscoveryService::new(
@@ -802,7 +802,11 @@ mod tests {
             discovery_registry,
             publisher,
             ui_dir: None,
-            auth: Arc::new(crate::auth::AuthState::new(None, false, Some(cfg_a.clone()))),
+            auth: Arc::new(crate::auth::AuthState::new(
+                None,
+                false,
+                Some(cfg_a.clone()),
+            )),
             cluster: raahi_cluster::ClusterHandle::standalone("test"),
             peer_client: raahi_cluster::PeerClient::default_with_secret(None),
             cluster_rpc_token: None,

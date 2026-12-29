@@ -261,14 +261,22 @@ impl MetricsSnapshot {
                 },
             })
             .collect();
-        top_routes.sort_by(|a, b| b.count.cmp(&a.count).then_with(|| a.route_id.cmp(&b.route_id)));
+        top_routes.sort_by(|a, b| {
+            b.count
+                .cmp(&a.count)
+                .then_with(|| a.route_id.cmp(&b.route_id))
+        });
         top_routes.truncate(5);
 
         let mut top_consumers: Vec<ConsumerHit> = consumers
             .into_iter()
             .map(|(consumer, count)| ConsumerHit { consumer, count })
             .collect();
-        top_consumers.sort_by(|a, b| b.count.cmp(&a.count).then_with(|| a.consumer.cmp(&b.consumer)));
+        top_consumers.sort_by(|a, b| {
+            b.count
+                .cmp(&a.count)
+                .then_with(|| a.consumer.cmp(&b.consumer))
+        });
         top_consumers.truncate(5);
 
         MetricsSnapshot {
@@ -413,8 +421,7 @@ impl Metrics {
         if rec.route_id.is_none() {
             self.no_route.fetch_add(1, Ordering::Relaxed);
         }
-        self.latency_sum_us
-            .fetch_add(latency_us, Ordering::Relaxed);
+        self.latency_sum_us.fetch_add(latency_us, Ordering::Relaxed);
         self.histogram.record_us(latency_us);
 
         if self.tx.receiver_count() > 0 {
@@ -516,14 +523,22 @@ impl Metrics {
                 },
             })
             .collect();
-        all_routes.sort_by(|a, b| b.count.cmp(&a.count).then_with(|| a.route_id.cmp(&b.route_id)));
+        all_routes.sort_by(|a, b| {
+            b.count
+                .cmp(&a.count)
+                .then_with(|| a.route_id.cmp(&b.route_id))
+        });
         let top_routes = all_routes.iter().take(5).cloned().collect();
 
         let mut all_consumers: Vec<ConsumerHit> = consumers
             .into_iter()
             .map(|(consumer, count)| ConsumerHit { consumer, count })
             .collect();
-        all_consumers.sort_by(|a, b| b.count.cmp(&a.count).then_with(|| a.consumer.cmp(&b.consumer)));
+        all_consumers.sort_by(|a, b| {
+            b.count
+                .cmp(&a.count)
+                .then_with(|| a.consumer.cmp(&b.consumer))
+        });
         let top_consumers = all_consumers.iter().take(5).cloned().collect();
 
         let snapshot = MetricsSnapshot {
@@ -555,7 +570,13 @@ impl Metrics {
 mod tests {
     use super::*;
 
-    fn req(ts_ms: u64, status: u16, latency_ms: f64, route_id: Option<Id>, consumer: Option<&str>) -> RequestRecord {
+    fn req(
+        ts_ms: u64,
+        status: u16,
+        latency_ms: f64,
+        route_id: Option<Id>,
+        consumer: Option<&str>,
+    ) -> RequestRecord {
         RequestRecord {
             ts_ms,
             method: "GET".into(),
@@ -586,7 +607,10 @@ mod tests {
         assert_eq!(LatencyHistogram::bucket_for_us(0), 0);
         assert_eq!(LatencyHistogram::bucket_for_us(63), 0);
         assert_eq!(LatencyHistogram::bucket_for_us(64), 1);
-        assert_eq!(LatencyHistogram::bucket_for_us(70_000_000), HIST_BUCKETS - 1);
+        assert_eq!(
+            LatencyHistogram::bucket_for_us(70_000_000),
+            HIST_BUCKETS - 1
+        );
 
         // 1000 samples: 1ms..=1000ms uniform.
         for ms in 1..=1000u64 {
@@ -624,8 +648,10 @@ mod tests {
         let s2 = m2.snapshot();
 
         // Roundtrip through JSON to verify Serialize + Deserialize.
-        let s1_rt: MetricsSnapshot = serde_json::from_str(&serde_json::to_string(&s1).unwrap()).unwrap();
-        let s2_rt: MetricsSnapshot = serde_json::from_str(&serde_json::to_string(&s2).unwrap()).unwrap();
+        let s1_rt: MetricsSnapshot =
+            serde_json::from_str(&serde_json::to_string(&s1).unwrap()).unwrap();
+        let s2_rt: MetricsSnapshot =
+            serde_json::from_str(&serde_json::to_string(&s2).unwrap()).unwrap();
 
         let merged = MetricsSnapshot::merge(&[s1_rt, s2_rt]);
         assert_eq!(merged.total, 111);
@@ -659,8 +685,14 @@ mod tests {
 
     #[test]
     fn merge_recent_orders_newest_first_and_truncates() {
-        let a = vec![req(10, 200, 1.0, Some(1), None), req(30, 200, 1.0, Some(1), None)];
-        let b = vec![req(20, 200, 1.0, Some(2), None), req(40, 200, 1.0, Some(2), None)];
+        let a = vec![
+            req(10, 200, 1.0, Some(1), None),
+            req(30, 200, 1.0, Some(1), None),
+        ];
+        let b = vec![
+            req(20, 200, 1.0, Some(2), None),
+            req(40, 200, 1.0, Some(2), None),
+        ];
         let merged = merge_recent(&[a, b], 3);
         let ts: Vec<u64> = merged.iter().map(|r| r.ts_ms).collect();
         assert_eq!(ts, vec![40, 30, 20]);
@@ -688,7 +720,8 @@ mod tests {
             m2.record(req(1000, 200, 20.0, Some(99), Some("shared")));
         }
 
-        let merged = MetricsSnapshot::merge_internal(&[m1.internal_snapshot(), m2.internal_snapshot()]);
+        let merged =
+            MetricsSnapshot::merge_internal(&[m1.internal_snapshot(), m2.internal_snapshot()]);
         assert_eq!(merged.top_routes[0].route_id, 99);
         assert_eq!(merged.top_routes[0].count, 198);
         assert!((merged.top_routes[0].avg_latency_ms - 15.0).abs() < 1e-6);

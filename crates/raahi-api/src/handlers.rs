@@ -5,8 +5,8 @@ use std::convert::Infallible;
 
 use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
-use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::IntoResponse;
+use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::{Extension, Json};
 use chrono::Utc;
 use raahi_cluster::ClusterRole;
@@ -1134,10 +1134,7 @@ pub struct LocalQuery {
     pub local: bool,
 }
 
-pub async fn metrics(
-    State(s): State<AppState>,
-    Query(q): Query<LocalQuery>,
-) -> impl IntoResponse {
+pub async fn metrics(State(s): State<AppState>, Query(q): Query<LocalQuery>) -> impl IntoResponse {
     let local_internal = s.metrics.internal_snapshot();
     if !q.local && s.cluster.is_enabled() {
         let urls = s.cluster.peer_admin_urls().await;
@@ -1153,8 +1150,8 @@ pub async fn metrics(
                 .await;
             let failed = res.failed;
             all.extend(res.items);
-            let mut resp = Json(json!(raahi_proxy::MetricsSnapshot::merge_internal(&all)))
-                .into_response();
+            let mut resp =
+                Json(json!(raahi_proxy::MetricsSnapshot::merge_internal(&all))).into_response();
             if failed > 0
                 && let Ok(hv) = axum::http::HeaderValue::from_str(&failed.to_string())
             {
@@ -1812,8 +1809,12 @@ mod settings_tests {
     }
 
     async fn test_app() -> (axum::Router, AppState) {
-        test_app_with_cluster(raahi_cluster::ClusterHandle::standalone("test-node"), None, None)
-            .await
+        test_app_with_cluster(
+            raahi_cluster::ClusterHandle::standalone("test-node"),
+            None,
+            None,
+        )
+        .await
     }
 
     async fn json_body(res: axum::response::Response) -> Value {
@@ -2382,7 +2383,9 @@ mod settings_tests {
             1,
             now,
         );
-        state.ready.store(true, std::sync::atomic::Ordering::Release);
+        state
+            .ready
+            .store(true, std::sync::atomic::Ordering::Release);
 
         let ready_ok = app
             .clone()

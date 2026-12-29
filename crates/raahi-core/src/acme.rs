@@ -112,7 +112,10 @@ impl AlpnChallengeRegistry {
         peer_id: &str,
         entries: HashMap<String, AlpnChallengeCertificate>,
     ) {
-        let mut state = self.inner.write().expect("ACME challenge registry poisoned");
+        let mut state = self
+            .inner
+            .write()
+            .expect("ACME challenge registry poisoned");
         if entries.is_empty() {
             state.peers.remove(peer_id);
         } else {

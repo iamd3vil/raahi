@@ -229,10 +229,9 @@ impl Store {
             .parse()
             .unwrap_or(Role::Viewer);
         if current_role == Role::Admin && role != Role::Admin {
-            let admins: i64 =
-                sqlx::query_scalar("SELECT COUNT(*) FROM users WHERE role = 'admin'")
-                    .fetch_one(&mut *tx)
-                    .await?;
+            let admins: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM users WHERE role = 'admin'")
+                .fetch_one(&mut *tx)
+                .await?;
             if admins <= 1 {
                 tx.rollback().await?;
                 return Err(StoreError::Invalid(
@@ -543,10 +542,9 @@ impl Store {
             .parse()
             .unwrap_or(Role::Viewer);
         if current_role == Role::Admin {
-            let admins: i64 =
-                sqlx::query_scalar("SELECT COUNT(*) FROM users WHERE role = 'admin'")
-                    .fetch_one(&mut *tx)
-                    .await?;
+            let admins: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM users WHERE role = 'admin'")
+                .fetch_one(&mut *tx)
+                .await?;
             if admins <= 1 {
                 tx.rollback().await?;
                 return Err(StoreError::Invalid(
@@ -717,7 +715,13 @@ mod tests {
             .await
             .unwrap();
         assert!(stale.is_none());
-        assert!(store.session_user("sid-from-old-hash").await.unwrap().is_none());
+        assert!(
+            store
+                .session_user("sid-from-old-hash")
+                .await
+                .unwrap()
+                .is_none()
+        );
 
         let fresh = store
             .create_session_if_password_matches(
@@ -729,17 +733,32 @@ mod tests {
             .await
             .unwrap();
         assert!(fresh.is_some());
-        assert!(store.session_user("sid-from-new-hash").await.unwrap().is_some());
+        assert!(
+            store
+                .session_user("sid-from-new-hash")
+                .await
+                .unwrap()
+                .is_some()
+        );
 
         // R4-3 & R5-5: In-flight self-service password change holding stale hash-v1 or
         // revoked session cannot overwrite the admin's password reset (hash-v2).
         let stale_pw_change = store
-            .set_user_password_if_matches(user.id, Some("hash-v1"), "user-hijack", "sid-from-new-hash")
+            .set_user_password_if_matches(
+                user.id,
+                Some("hash-v1"),
+                "user-hijack",
+                "sid-from-new-hash",
+            )
             .await
             .unwrap();
         assert!(!stale_pw_change);
         assert_eq!(
-            store.get_user_password_hash(user.id).await.unwrap().as_deref(),
+            store
+                .get_user_password_hash(user.id)
+                .await
+                .unwrap()
+                .as_deref(),
             Some("hash-v2")
         );
 
@@ -755,7 +774,11 @@ mod tests {
             .unwrap();
         assert!(valid_change);
         assert_eq!(
-            store.get_user_password_hash(user.id).await.unwrap().as_deref(),
+            store
+                .get_user_password_hash(user.id)
+                .await
+                .unwrap()
+                .as_deref(),
             Some("hash-v3")
         );
     }
@@ -791,7 +814,13 @@ mod tests {
             .await
             .unwrap();
         assert!(res.is_err());
-        assert!(store.get_user_by_email("newuser@example.com").await.unwrap().is_none());
+        assert!(
+            store
+                .get_user_by_email("newuser@example.com")
+                .await
+                .unwrap()
+                .is_none()
+        );
         assert!(store.session_user("sso-sid-1").await.unwrap().is_none());
 
         // Re-enable SSO -> atomically provisions user and creates session + bumps auth_version.

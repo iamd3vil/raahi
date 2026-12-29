@@ -152,7 +152,11 @@ impl ReassemblyTable {
     }
 }
 
-fn encrypt_frame(cipher: &ChaCha20Poly1305, aad: &[u8], plaintext: &[u8]) -> anyhow::Result<Vec<u8>> {
+fn encrypt_frame(
+    cipher: &ChaCha20Poly1305,
+    aad: &[u8],
+    plaintext: &[u8],
+) -> anyhow::Result<Vec<u8>> {
     let mut nonce_bytes = [0u8; NONCE_LEN];
     rand::rng().fill_bytes(&mut nonce_bytes);
     let ciphertext = cipher
@@ -212,7 +216,9 @@ impl Transport for EncryptedUdpTransport {
         let net_socket = Arc::new(
             tokio::net::UdpSocket::bind(bind_addr)
                 .await
-                .with_context(|| format!("failed to bind to {bind_addr}/UDP for encrypted gossip"))?,
+                .with_context(|| {
+                    format!("failed to bind to {bind_addr}/UDP for encrypted gossip")
+                })?,
         );
         let local_addr = net_socket
             .local_addr()
@@ -247,9 +253,8 @@ impl Transport for EncryptedUdpTransport {
                         }
                         Err(err) => {
                             let _ = tx
-                                .send(Err(
-                                    anyhow::Error::new(err).context("fatal encrypted UDP recv error")
-                                ))
+                                .send(Err(anyhow::Error::new(err)
+                                    .context("fatal encrypted UDP recv error")))
                                 .await;
                             return;
                         }
@@ -440,10 +445,12 @@ impl Socket for EncryptedUdpSocket {
     ) -> anyhow::Result<SendOutcome> {
         self.codec_tx.send(self.raw_sink_addr, envelope).await?;
         let plain_len = loop {
-            let (n, from) =
-                tokio::time::timeout(CODEC_TIMEOUT, self.raw_sink.recv_from(&mut self.buf_plain[..]))
-                    .await
-                    .context("timed out encoding gossip envelope")??;
+            let (n, from) = tokio::time::timeout(
+                CODEC_TIMEOUT,
+                self.raw_sink.recv_from(&mut self.buf_plain[..]),
+            )
+            .await
+            .context("timed out encoding gossip envelope")??;
             if from == self.codec_tx_addr {
                 break n;
             }

@@ -260,7 +260,11 @@ mod tests {
                 break;
             }
         }
-        assert_eq!(seen.len(), 120, "all 120 tombstones must be covered via rotation");
+        assert_eq!(
+            seen.len(),
+            120,
+            "all 120 tombstones must be covered via rotation"
+        );
 
         // With no active entries, deferred tombstones spill into the unused active space.
         let tombstones_only: Vec<(String, u32)> = (0..120)

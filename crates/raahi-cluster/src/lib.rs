@@ -19,9 +19,7 @@ pub use config::{
     derive_session_key, derive_sso_key, derive_telemetry_token, is_loopback_url,
     random_incarnation, validate_peer_url, validate_peer_url_with_policy, verify_cluster_secret,
 };
-pub use gossip::{
-    ClusterHandle, ClusterService, PeerInfo, PrimaryVersionSignal, alpn_cert_digest,
-};
+pub use gossip::{ClusterHandle, ClusterService, PeerInfo, PrimaryVersionSignal, alpn_cert_digest};
 pub use scatter::{DEFAULT_PEER_TIMEOUT, MAX_PEER_RESPONSE_BYTES, PeerClient, ScatterResult};
 pub use snapshot_sync::{
     AppliedSnapshot, CACHE_ENVELOPE_OVERHEAD, CacheAuthConfig, DEFAULT_MAX_CACHE_AGE,

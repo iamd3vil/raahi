@@ -23,9 +23,9 @@ use raahi_acme::AcmeHandle;
 use raahi_api::{AppState, AppliedClusterState, AuthState, build_router};
 use raahi_cluster::{
     CLUSTER_SECRET_HEADER, CacheAuthConfig, CachePurgeBridge, ClusterBridges, ClusterConfig,
-    ClusterHandle, ClusterRole, ClusterService, PeerClient, SnapshotSyncService, SnapshotSyncStatus,
-    alpn_cert_digest, derive_cache_key, derive_rpc_token, derive_telemetry_token,
-    open_cache_envelope, random_incarnation,
+    ClusterHandle, ClusterRole, ClusterService, PeerClient, SnapshotSyncService,
+    SnapshotSyncStatus, alpn_cert_digest, derive_cache_key, derive_rpc_token,
+    derive_telemetry_token, open_cache_envelope, random_incarnation,
 };
 use raahi_core::{
     AlpnChallengeCertificate, AlpnChallengeRegistry, ClusterSnapshot, Plugin, PluginScope,
@@ -295,7 +295,12 @@ fn rate_limit_config(limit: u32, window_secs: u64) -> ProxyConfig {
 
 fn run_rate_limit(cfg: &ConfigHandle, ip: &str) -> (Action, Effects) {
     let rt = cfg.load();
-    let plugin = rt.data.plugins.iter().find(|p| p.id == 101).expect("rl plugin");
+    let plugin = rt
+        .data
+        .plugins
+        .iter()
+        .find(|p| p.id == 101)
+        .expect("rl plugin");
     let headers = HeaderMap::new();
     let inp = ReqInput {
         method: "GET",
@@ -468,9 +473,8 @@ async fn test_primary_worker_snapshot_sync_cert_replication_and_readonly_guard()
             gossip_interval: Duration::from_millis(50),
             ..Default::default()
         },
-        ClusterBridges::default().with_rate_limit(Arc::new(ProxyRateLimitBridge(
-            primary_cfg.clone(),
-        ))),
+        ClusterBridges::default()
+            .with_rate_limit(Arc::new(ProxyRateLimitBridge(primary_cfg.clone()))),
     );
     let worker_cluster = RunningCluster::start(
         ClusterConfig {
@@ -484,9 +488,8 @@ async fn test_primary_worker_snapshot_sync_cert_replication_and_readonly_guard()
             snapshot_cache_path: Some(cache_path.clone()),
             ..Default::default()
         },
-        ClusterBridges::default().with_rate_limit(Arc::new(ProxyRateLimitBridge(
-            worker_cfg.clone(),
-        ))),
+        ClusterBridges::default()
+            .with_rate_limit(Arc::new(ProxyRateLimitBridge(worker_cfg.clone()))),
     );
 
     let primary_api = spawn_api(
@@ -590,8 +593,12 @@ async fn test_primary_worker_snapshot_sync_cert_replication_and_readonly_guard()
         sync_svc.run(sync_rx).await;
     });
 
-    wait_for_live_peers(&primary_cluster.handle, &worker_cluster.handle, Duration::from_secs(8))
-        .await;
+    wait_for_live_peers(
+        &primary_cluster.handle,
+        &worker_cluster.handle,
+        Duration::from_secs(8),
+    )
+    .await;
 
     // Wait for initial sync so Worker becomes ready (/readyz = 200).
     wait_until(Duration::from_secs(8), "worker becomes ready", || async {
@@ -631,7 +638,10 @@ async fn test_primary_worker_snapshot_sync_cert_replication_and_readonly_guard()
     let svc_id = svc["id"].as_i64().unwrap();
 
     client
-        .post(format!("{}/api/v1/services/{svc_id}/targets", primary_api.url))
+        .post(format!(
+            "{}/api/v1/services/{svc_id}/targets",
+            primary_api.url
+        ))
         .json(&json!({ "host": "127.0.0.1", "port": 18080, "weight": 100 }))
         .send()
         .await
@@ -677,19 +687,27 @@ async fn test_primary_worker_snapshot_sync_cert_replication_and_readonly_guard()
         .unwrap();
 
     // Wait for Worker's ConfigHandle and AEAD-encrypted disk cache to reflect both the regex route and the cert.
-    wait_until(Duration::from_secs(10), "worker config + cert sync", || async {
-        let rt = worker_cfg.load();
-        let route_ok = rt
-            .data
-            .match_route("worker-sync.example.test", "/api/v2/items", "GET", &|_| None)
-            .is_some();
-        let cache_ok = std::fs::read(&cache_path)
-            .ok()
-            .and_then(|raw| open_cache_envelope(&cache_auth, &raw).ok())
-            .and_then(|b| serde_json::from_slice::<ClusterSnapshot>(&b).ok())
-            .is_some_and(|s| s.certificates.len() == 1 && !s.certificates[0].key_pem.is_empty());
-        route_ok && cache_ok
-    })
+    wait_until(
+        Duration::from_secs(10),
+        "worker config + cert sync",
+        || async {
+            let rt = worker_cfg.load();
+            let route_ok = rt
+                .data
+                .match_route("worker-sync.example.test", "/api/v2/items", "GET", &|_| {
+                    None
+                })
+                .is_some();
+            let cache_ok = std::fs::read(&cache_path)
+                .ok()
+                .and_then(|raw| open_cache_envelope(&cache_auth, &raw).ok())
+                .and_then(|b| serde_json::from_slice::<ClusterSnapshot>(&b).ok())
+                .is_some_and(|s| {
+                    s.certificates.len() == 1 && !s.certificates[0].key_pem.is_empty()
+                });
+            route_ok && cache_ok
+        },
+    )
     .await;
 
     // Regression check for R1-8: across multiple 200ms fallback polls with NO changes,
@@ -747,7 +765,10 @@ async fn test_primary_worker_snapshot_sync_cert_replication_and_readonly_guard()
     let server_task = tokio::spawn(async move {
         let (tcp, _) = tls_listener.accept().await.unwrap();
         let stream = pingora::protocols::l4::stream::Stream::from(tcp);
-        acceptor.tls_handshake(stream).await.expect("worker TLS handshake");
+        acceptor
+            .tls_handshake(stream)
+            .await
+            .expect("worker TLS handshake");
     });
 
     let mut roots = RootCertStore::empty();
@@ -815,7 +836,12 @@ async fn test_primary_worker_snapshot_sync_cert_replication_and_readonly_guard()
         .duration_since(UNIX_EPOCH)
         .unwrap()
         .as_secs();
-    ng_auth.apply_cluster_auth(&raahi_core::ClusterAuthSnapshot::default(), "inc-1", 1, now_u);
+    ng_auth.apply_cluster_auth(
+        &raahi_core::ClusterAuthSnapshot::default(),
+        "inc-1",
+        1,
+        now_u,
+    );
     let no_gossip_api = spawn_api(
         format!("sqlite://{}", dir.path().join("worker2.db").display()),
         no_gossip_worker_handle,
@@ -950,7 +976,11 @@ async fn test_alpn_challenge_and_cache_purge_gossip() {
     assert!(
         node_a
             .handle
-            .wait_alpn_propagated("acme-test.example.com", &expected_digest, Duration::from_secs(8))
+            .wait_alpn_propagated(
+                "acme-test.example.com",
+                &expected_digest,
+                Duration::from_secs(8)
+            )
             .await,
         "ALPN propagation barrier must succeed once Worker validates, installs, and ACKs exact digest"
     );
@@ -966,7 +996,11 @@ async fn test_alpn_challenge_and_cache_purge_gossip() {
     assert!(
         !node_a
             .handle
-            .wait_alpn_propagated("invalid-pem.example.com", &bad_digest, Duration::from_millis(500))
+            .wait_alpn_propagated(
+                "invalid-pem.example.com",
+                &bad_digest,
+                Duration::from_millis(500)
+            )
             .await,
         "CoreAlpnBridge must refuse to acknowledge unparseable PEM"
     );
@@ -975,9 +1009,11 @@ async fn test_alpn_challenge_and_cache_purge_gossip() {
 
     // Remove ALPN challenge on Node A -> verify removed on Node B.
     alpn_a.remove("acme-test.example.com");
-    wait_until(Duration::from_secs(8), "ALPN challenge removed on B", || async {
-        alpn_b.get("acme-test.example.com").is_none()
-    })
+    wait_until(
+        Duration::from_secs(8),
+        "ALPN challenge removed on B",
+        || async { alpn_b.get("acme-test.example.com").is_none() },
+    )
     .await;
 
     // Trigger cache purge via Node A's real HTTP API -> verify Node B's purge fires.
@@ -990,9 +1026,11 @@ async fn test_alpn_challenge_and_cache_purge_gossip() {
     let body: Value = resp.json().await.unwrap();
     assert_eq!(body["broadcast"], true);
 
-    wait_until(Duration::from_secs(8), "cache purge broadcast reached B", || async {
-        purge_calls_b.load(Ordering::Acquire) >= 1
-    })
+    wait_until(
+        Duration::from_secs(8),
+        "cache purge broadcast reached B",
+        || async { purge_calls_b.load(Ordering::Acquire) >= 1 },
+    )
     .await;
 
     api_a.stop().await;
@@ -1159,11 +1197,15 @@ async fn test_cluster_metrics_and_requests_scatter_gather() {
     )
     .await;
 
-    wait_until(Duration::from_secs(8), "peers advertise admin_url", || async {
-        let p_urls = primary_cluster.handle.peer_admin_urls().await;
-        let w_urls = worker_cluster.handle.peer_admin_urls().await;
-        p_urls == vec![worker_admin_url.clone()] && w_urls == vec![primary_admin_url.clone()]
-    })
+    wait_until(
+        Duration::from_secs(8),
+        "peers advertise admin_url",
+        || async {
+            let p_urls = primary_cluster.handle.peer_admin_urls().await;
+            let w_urls = worker_cluster.handle.peer_admin_urls().await;
+            p_urls == vec![worker_admin_url.clone()] && w_urls == vec![primary_admin_url.clone()]
+        },
+    )
     .await;
 
     // Record known traffic on Primary (22 total) and Worker (13 total).
@@ -1258,7 +1300,10 @@ async fn test_cluster_metrics_and_requests_scatter_gather() {
         .send()
         .await
         .unwrap();
-    assert_eq!(raw_secret_rejected.status(), reqwest::StatusCode::UNAUTHORIZED);
+    assert_eq!(
+        raw_secret_rejected.status(),
+        reqwest::StatusCode::UNAUTHORIZED
+    );
     let telemetry_token = derive_telemetry_token("e2e-metrics", &secret);
     let auth_ok = client
         .get(format!("{worker_admin_url}/internal/cluster/metrics"))
@@ -1273,7 +1318,10 @@ async fn test_cluster_metrics_and_requests_scatter_gather() {
         .send()
         .await
         .unwrap();
-    assert_eq!(telemetry_on_snapshot.status(), reqwest::StatusCode::UNAUTHORIZED);
+    assert_eq!(
+        telemetry_on_snapshot.status(),
+        reqwest::StatusCode::UNAUTHORIZED
+    );
 
     // Cluster status shows both live peers.
     let status: Value = client
@@ -1339,9 +1387,8 @@ async fn test_cross_node_login_failure_throttling_and_clear_via_chitchat() {
             gossip_interval: Duration::from_millis(50),
             ..Default::default()
         },
-        ClusterBridges::default().with_login_failures(Arc::new(ApiLoginFailureBridge(
-            auth_slot_a.clone(),
-        ))),
+        ClusterBridges::default()
+            .with_login_failures(Arc::new(ApiLoginFailureBridge(auth_slot_a.clone()))),
     );
     let node_b = RunningCluster::start(
         ClusterConfig {
@@ -1354,9 +1401,8 @@ async fn test_cross_node_login_failure_throttling_and_clear_via_chitchat() {
             gossip_interval: Duration::from_millis(50),
             ..Default::default()
         },
-        ClusterBridges::default().with_login_failures(Arc::new(ApiLoginFailureBridge(
-            auth_slot_b.clone(),
-        ))),
+        ClusterBridges::default()
+            .with_login_failures(Arc::new(ApiLoginFailureBridge(auth_slot_b.clone()))),
     );
 
     // Configure loopback as a trusted proxy so X-Forwarded-For is honored in this test (R2-10).
@@ -1648,14 +1694,18 @@ async fn test_cross_node_cluster_session_and_logout_revocation() {
     assert_eq!(created.status(), reqwest::StatusCode::OK);
 
     // Wait for Worker to replicate the user directory from Primary.
-    wait_until(Duration::from_secs(8), "worker replicates bob@example.com", || async {
-        worker_auth_slot
-            .read()
-            .unwrap()
-            .as_ref()
-            .and_then(|a| a.find_replicated_user_by_email("bob@example.com"))
-            .is_some()
-    })
+    wait_until(
+        Duration::from_secs(8),
+        "worker replicates bob@example.com",
+        || async {
+            worker_auth_slot
+                .read()
+                .unwrap()
+                .as_ref()
+                .and_then(|a| a.find_replicated_user_by_email("bob@example.com"))
+                .is_some()
+        },
+    )
     .await;
 
     // 2. Sign in on Primary -> receive AEAD stateless cluster session cookie (`cs1.*`).
@@ -2332,7 +2382,10 @@ async fn test_r2_auth_escalation_password_reset_durable_logout_and_listener_drif
         .send()
         .await
         .unwrap();
-    assert_eq!(ready_resp.status(), reqwest::StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(
+        ready_resp.status(),
+        reqwest::StatusCode::SERVICE_UNAVAILABLE
+    );
     let ready_json: Value = ready_resp.json().await.unwrap();
     assert_eq!(ready_json["listener_restart_required"], json!(true));
 
@@ -2531,7 +2584,9 @@ async fn test_r3_dirty_snapshot_503_listener_drift_and_auth_staleness() {
             .as_secs()
             .saturating_sub(10);
         use raahi_cluster::SnapshotApplier as _;
-        applier.apply_cached_snapshot_json(&snap_bytes, old_ts).unwrap();
+        applier
+            .apply_cached_snapshot_json(&snap_bytes, old_ts)
+            .unwrap();
 
         assert!(worker_mismatch.load(Ordering::Acquire));
         let reasons = worker_reasons.read().unwrap().clone();
@@ -2633,7 +2688,10 @@ async fn test_r3_dirty_snapshot_503_listener_drift_and_auth_staleness() {
             .send()
             .await
             .unwrap();
-        assert_eq!(readyz_resp.status(), reqwest::StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(
+            readyz_resp.status(),
+            reqwest::StatusCode::SERVICE_UNAVAILABLE
+        );
         let readyz: Value = readyz_resp.json().await.unwrap();
 
         assert_eq!(status["incarnation"], json!("inc-live-9"));
@@ -2825,7 +2883,12 @@ async fn test_r4_publication_recovery_sse_revocation_http3_bind_and_alpn_gating(
         while events_rx.try_recv().is_ok() {}
 
         store
-            .create_user("r4-user@example.com", "R4 User", raahi_core::Role::Viewer, None)
+            .create_user(
+                "r4-user@example.com",
+                "R4 User",
+                raahi_core::Role::Viewer,
+                None,
+            )
             .await
             .unwrap();
         let recovered = client
@@ -3078,7 +3141,12 @@ async fn test_r5_committed_auth_version_primary_reconcile_and_coalescing() {
         .await
         .unwrap();
     let u1 = store
-        .create_user("first-admin@example.com", "Admin", raahi_core::Role::Admin, Some("pw-hash-1"))
+        .create_user(
+            "first-admin@example.com",
+            "Admin",
+            raahi_core::Role::Admin,
+            Some("pw-hash-1"),
+        )
         .await
         .unwrap();
     // Notice `auth.has_users` is STILL `false` before reconciliation — Primary must NOT
@@ -3104,7 +3172,13 @@ async fn test_r5_committed_auth_version_primary_reconcile_and_coalescing() {
         .await
         .unwrap();
     assert_eq!(post_u1.status(), reqwest::StatusCode::OK);
-    assert!(post_u1.text().await.unwrap().contains("first-admin@example.com"));
+    assert!(
+        post_u1
+            .text()
+            .await
+            .unwrap()
+            .contains("first-admin@example.com")
+    );
     assert!(events_rx.try_recv().is_ok());
 
     // Delete u1 directly in SQLite so we can bootstrap an admin token + real password user via HTTP.
@@ -3123,7 +3197,10 @@ async fn test_r5_committed_auth_version_primary_reconcile_and_coalescing() {
     assert_eq!(
         client
             .get(format!("http://{addr}/api/v1/services"))
-            .header(reqwest::header::AUTHORIZATION, format!("Bearer {old_token}"))
+            .header(
+                reqwest::header::AUTHORIZATION,
+                format!("Bearer {old_token}")
+            )
             .send()
             .await
             .unwrap()
@@ -3137,7 +3214,10 @@ async fn test_r5_committed_auth_version_primary_reconcile_and_coalescing() {
     // active_sessions emptied (never stale 304!).
     let u2_val: Value = client
         .post(format!("http://{addr}/api/v1/users"))
-        .header(reqwest::header::AUTHORIZATION, format!("Bearer {old_token}"))
+        .header(
+            reqwest::header::AUTHORIZATION,
+            format!("Bearer {old_token}"),
+        )
         .json(&json!({
             "email": "reset-user@example.com",
             "name": "Reset User",
@@ -3209,7 +3289,10 @@ async fn test_r5_committed_auth_version_primary_reconcile_and_coalescing() {
     assert_eq!(
         client
             .get(format!("http://{addr}/api/v1/services"))
-            .header(reqwest::header::AUTHORIZATION, format!("Bearer {old_token}"))
+            .header(
+                reqwest::header::AUTHORIZATION,
+                format!("Bearer {old_token}")
+            )
             .send()
             .await
             .unwrap()
@@ -3417,7 +3500,12 @@ async fn test_r6_versioned_primary_auth_mixed_coalescing_pub_failure_and_status_
         let expected_cfg_ver = bumped_cfg.version;
         config.store(bumped_cfg);
         store
-            .create_user("r6-gossip@example.com", "Gossip", raahi_core::Role::Viewer, None)
+            .create_user(
+                "r6-gossip@example.com",
+                "Gossip",
+                raahi_core::Role::Viewer,
+                None,
+            )
             .await
             .unwrap();
         let pub_snap = raahi_api::publish_cluster_snapshot(&state_for_test, true, false)
@@ -3457,7 +3545,11 @@ async fn test_r6_versioned_primary_auth_mixed_coalescing_pub_failure_and_status_
 
         // Insert a 25 MiB WASM module whose base64 JSON serialization (~33.3 MiB) exceeds MAX_SNAPSHOT_BYTES (32 MiB).
         store
-            .create_wasm_module("oversized-r6-blob", "oversized test", &vec![123u8; 25 * 1024 * 1024])
+            .create_wasm_module(
+                "oversized-r6-blob",
+                "oversized test",
+                &vec![123u8; 25 * 1024 * 1024],
+            )
             .await
             .unwrap();
 
@@ -3664,7 +3756,13 @@ async fn test_r7_committed_config_cert_recovery_versioned_certs_and_stale_worker
             .await
             .unwrap();
         raahi_api::reload(&state).await.unwrap();
-        assert!(config.load().data.key_index.contains_key("secret-api-key-1"));
+        assert!(
+            config
+                .load()
+                .data
+                .key_index
+                .contains_key("secret-api-key-1")
+        );
         let etag_before = state
             .cluster_snapshot
             .load()
@@ -3683,7 +3781,11 @@ async fn test_r7_committed_config_cert_recovery_versioned_certs_and_stale_worker
         );
         raahi_api::reconcile_committed_state(&state).await.unwrap();
         assert!(
-            !config.load().data.key_index.contains_key("secret-api-key-1"),
+            !config
+                .load()
+                .data
+                .key_index
+                .contains_key("secret-api-key-1"),
             "R7-2: Primary live proxy config must drop deleted credential after reconciliation"
         );
         let snap_after = state.cluster_snapshot.load_full().as_ref().clone().unwrap();
@@ -3732,7 +3834,12 @@ async fn test_r7_committed_config_cert_recovery_versioned_certs_and_stale_worker
         // Reconcile recovers cert B onto both Primary's live CertHandle and cluster snapshot (R7-2).
         raahi_api::reconcile_committed_state(&state).await.unwrap();
         assert!(cert_handle.applied_version() > v1);
-        assert!(cert_handle.load().pick(Some("cert-b.example.test")).is_some());
+        assert!(
+            cert_handle
+                .load()
+                .pick(Some("cert-b.example.test"))
+                .is_some()
+        );
         assert!(cert_handle.load().len() == 1);
 
         // Now resume suspended older reload A -> store_versioned MUST reject it (R7-3)!

@@ -141,7 +141,10 @@ pub fn compute_config_hash(config: &ProxyConfig) -> String {
         .collect()
 }
 
-pub fn compute_cert_hash(certificates: &[Certificate], active_certificate_id: Option<Id>) -> String {
+pub fn compute_cert_hash(
+    certificates: &[Certificate],
+    active_certificate_id: Option<Id>,
+) -> String {
     let mut sorted = certificates.to_vec();
     sorted.sort_by_key(|c| c.id);
     let mut h = Sha256::new();

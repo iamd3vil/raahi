@@ -187,8 +187,16 @@ pub async fn snapshot_needs_publish(state: &AppState) -> ApiResult<bool> {
         return Ok(true);
     }
     let (db_cfg, db_cert, db_auth) = state.store.committed_versions().await?;
-    Ok(db_cfg > state.committed_sync.published_db_cfg_version.load(Ordering::Acquire)
-        || db_cert > state.committed_sync.published_db_cert_version.load(Ordering::Acquire)
+    Ok(db_cfg
+        > state
+            .committed_sync
+            .published_db_cfg_version
+            .load(Ordering::Acquire)
+        || db_cert
+            > state
+                .committed_sync
+                .published_db_cert_version
+                .load(Ordering::Acquire)
         || db_auth > state.published_auth_version.load(Ordering::Acquire))
 }
 
@@ -240,8 +248,16 @@ async fn build_and_store_snapshot_locked(
             && cert_now == state.published_cert_version.load(Ordering::Acquire)
             && let Some(existing) = state.cluster_snapshot.load_full().as_ref().clone()
             && let Ok((db_cfg, db_cert, db_auth)) = state.store.committed_versions().await
-            && db_cfg == state.committed_sync.published_db_cfg_version.load(Ordering::Acquire)
-            && db_cert == state.committed_sync.published_db_cert_version.load(Ordering::Acquire)
+            && db_cfg
+                == state
+                    .committed_sync
+                    .published_db_cfg_version
+                    .load(Ordering::Acquire)
+            && db_cert
+                == state
+                    .committed_sync
+                    .published_db_cert_version
+                    .load(Ordering::Acquire)
             && db_auth == state.published_auth_version.load(Ordering::Acquire)
         {
             return Ok((existing, false));

@@ -301,7 +301,9 @@ impl WorkerSnapshotApplier {
                 bound.http3_enabled, s.http3_enabled
             ));
         }
-        if !bound.admin_overridden && !bound.admin_addr.is_empty() && bound.admin_addr != s.admin_addr
+        if !bound.admin_overridden
+            && !bound.admin_addr.is_empty()
+            && bound.admin_addr != s.admin_addr
         {
             reasons.push(format!(
                 "admin_addr changed (bound={}, desired={})",

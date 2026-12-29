@@ -230,7 +230,11 @@ pub async fn events(
 ) -> Sse<impl Stream<Item = Result<Event, Infallible>>> {
     let rx = s.cluster_events_tx.subscribe();
     let (incarnation, init_cfg_ver, init_cert_ver) = match s.cluster_snapshot.load().as_ref() {
-        Some(snap) => (snap.primary_incarnation.clone(), snap.version, snap.cert_version),
+        Some(snap) => (
+            snap.primary_incarnation.clone(),
+            snap.version,
+            snap.cert_version,
+        ),
         None => (
             s.primary_incarnation.clone(),
             s.published_cfg_version.load(Ordering::Acquire),
@@ -247,17 +251,18 @@ pub async fn events(
         .unwrap_or_else(|_| Event::default().data("{}"))));
     let inc_for_stream = s.primary_incarnation.clone();
     let mut shutdown_rx = s.shutdown_rx.clone();
-    let rest = tokio_stream::StreamExt::filter_map(BroadcastStream::new(rx), move |res| match res {
-        Ok((config_version, cert_version)) => Some(Ok(Event::default()
-            .json_data(json!({
-                "incarnation": inc_for_stream,
-                "config_version": config_version,
-                "cert_version": cert_version,
-            }))
-            .unwrap_or_else(|_| Event::default().data("{}")))),
-        Err(_) => None,
-    })
-    .take_until(async move {
+    let rest =
+        tokio_stream::StreamExt::filter_map(BroadcastStream::new(rx), move |res| match res {
+            Ok((config_version, cert_version)) => Some(Ok(Event::default()
+                .json_data(json!({
+                    "incarnation": inc_for_stream,
+                    "config_version": config_version,
+                    "cert_version": cert_version,
+                }))
+                .unwrap_or_else(|_| Event::default().data("{}")))),
+            Err(_) => None,
+        })
+        .take_until(async move {
             while !*shutdown_rx.borrow() {
                 if shutdown_rx.changed().await.is_err() {
                     break;

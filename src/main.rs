@@ -138,7 +138,11 @@ struct Cli {
     snapshot_cache: Option<PathBuf>,
 
     /// Maximum age in seconds accepted for a cached Worker snapshot on disk (default: 24h).
-    #[arg(long, env = "RAAHI_SNAPSHOT_CACHE_MAX_AGE_SECS", default_value_t = 86_400)]
+    #[arg(
+        long,
+        env = "RAAHI_SNAPSHOT_CACHE_MAX_AGE_SECS",
+        default_value_t = 86_400
+    )]
     snapshot_cache_max_age_secs: u64,
 
     /// Maximum age in seconds for Worker admin auth before failing closed (0 disables, default: 300s).
@@ -150,7 +154,11 @@ struct Cli {
     worker_auth_max_staleness_secs: u64,
 
     /// Allow plaintext http:// for non-loopback cluster URLs (unsafe outside private encrypted networks).
-    #[arg(long, env = "RAAHI_ALLOW_INSECURE_CLUSTER_HTTP", default_value_t = false)]
+    #[arg(
+        long,
+        env = "RAAHI_ALLOW_INSECURE_CLUSTER_HTTP",
+        default_value_t = false
+    )]
     allow_insecure_cluster_http: bool,
 
     /// Comma-separated or repeated trusted reverse-proxy IPs permitted to supply X-Forwarded-For on admin auth.
@@ -218,7 +226,9 @@ fn resolve_cluster_role(
         ClusterRole::Standalone
     });
     if role == ClusterRole::Worker && !has_primary_url {
-        anyhow::bail!("--primary-url (or RAAHI_PRIMARY_URL) is required when cluster role is worker");
+        anyhow::bail!(
+            "--primary-url (or RAAHI_PRIMARY_URL) is required when cluster role is worker"
+        );
     }
     Ok(role)
 }
@@ -418,29 +428,30 @@ fn main() -> anyhow::Result<()> {
         .enable_all()
         .build()?;
 
-    let (initial_snapshot, initial_db_cfg_ver, initial_cert_store, store) = setup_rt.block_on(async {
-        let store = Store::connect(&cli.db)
-            .await
-            .with_context(|| format!("open db {}", cli.db))?;
-        if cluster_role == ClusterRole::Worker {
-            // Workers NEVER serve stale local SQLite routes or certificates before
-            // receiving an authoritative snapshot (from Primary or validated cache).
-            return Ok::<_, anyhow::Error>((
-                ProxyConfig::default(),
-                0u64,
-                CertHandle::new(CertStore::from_certs(vec![], None)),
-                store,
-            ));
-        }
-        if cli.seed {
-            seed(&store).await?;
-        }
-        let (snapshot, db_cfg_ver) = store.build_snapshot_with_db_version().await?;
-        let (db_cert_ver, certs, active_cert_id) = store.read_certificates_snapshot().await?;
-        let cert_handle = CertHandle::new(CertStore::from_certs(vec![], None));
-        cert_handle.store_versioned(CertStore::from_certs(certs, active_cert_id), db_cert_ver);
-        Ok::<_, anyhow::Error>((snapshot, db_cfg_ver, cert_handle, store))
-    })?;
+    let (initial_snapshot, initial_db_cfg_ver, initial_cert_store, store) =
+        setup_rt.block_on(async {
+            let store = Store::connect(&cli.db)
+                .await
+                .with_context(|| format!("open db {}", cli.db))?;
+            if cluster_role == ClusterRole::Worker {
+                // Workers NEVER serve stale local SQLite routes or certificates before
+                // receiving an authoritative snapshot (from Primary or validated cache).
+                return Ok::<_, anyhow::Error>((
+                    ProxyConfig::default(),
+                    0u64,
+                    CertHandle::new(CertStore::from_certs(vec![], None)),
+                    store,
+                ));
+            }
+            if cli.seed {
+                seed(&store).await?;
+            }
+            let (snapshot, db_cfg_ver) = store.build_snapshot_with_db_version().await?;
+            let (db_cert_ver, certs, active_cert_id) = store.read_certificates_snapshot().await?;
+            let cert_handle = CertHandle::new(CertStore::from_certs(vec![], None));
+            cert_handle.store_versioned(CertStore::from_certs(certs, active_cert_id), db_cert_ver);
+            Ok::<_, anyhow::Error>((snapshot, db_cfg_ver, cert_handle, store))
+        })?;
 
     let config = config_handle(initial_snapshot);
     config.set_initial_db_cfg_version(initial_db_cfg_ver);
@@ -520,16 +531,18 @@ fn main() -> anyhow::Result<()> {
     // positive minimum peer count is configured so Primary never bypasses it (R5-4).
     if cluster_handle.is_enabled() || cli.acme_alpn_min_peers > 0 {
         let barrier_cluster = cluster_handle.clone();
-        alpn_challenges.set_propagation_barrier(Arc::new(move |domain: &str, expected_digest: &str| {
-            let cluster = barrier_cluster.clone();
-            let domain = domain.to_string();
-            let expected_digest = expected_digest.to_string();
-            Box::pin(async move {
-                cluster
-                    .wait_alpn_propagated(&domain, &expected_digest, Duration::from_secs(5))
-                    .await
-            })
-        }));
+        alpn_challenges.set_propagation_barrier(Arc::new(
+            move |domain: &str, expected_digest: &str| {
+                let cluster = barrier_cluster.clone();
+                let domain = domain.to_string();
+                let expected_digest = expected_digest.to_string();
+                Box::pin(async move {
+                    cluster
+                        .wait_alpn_propagated(&domain, &expected_digest, Duration::from_secs(5))
+                        .await
+                })
+            },
+        ));
     }
 
     let snapshot_applier = Arc::new(WorkerSnapshotApplier::new(
@@ -642,7 +655,9 @@ fn main() -> anyhow::Result<()> {
     // Read stream routes and listener settings from the live (bootstrapped) snapshot.
     let (stream_routes, settings) = {
         let rc = config.load();
-        let s = if cluster_role == ClusterRole::Worker && !ready.load(std::sync::atomic::Ordering::Acquire) {
+        let s = if cluster_role == ClusterRole::Worker
+            && !ready.load(std::sync::atomic::Ordering::Acquire)
+        {
             Settings::default()
         } else {
             rc.data.settings.clone()

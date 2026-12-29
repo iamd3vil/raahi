@@ -237,9 +237,13 @@ pub fn verify_cluster_secret(expected_token: Option<&str>, got: Option<&str>) ->
 ///
 /// Requires `https://` for non-loopback hosts unless `allow_insecure_http` is true.
 /// Loopback hosts (`localhost`, `127.0.0.0/8`, `::1`) permit `http://` for local dev/tests.
-pub fn validate_peer_url_with_policy(raw: &str, allow_insecure_http: bool) -> Result<String, String> {
+pub fn validate_peer_url_with_policy(
+    raw: &str,
+    allow_insecure_http: bool,
+) -> Result<String, String> {
     let trimmed = raw.trim();
-    let parsed = url::Url::parse(trimmed).map_err(|e| format!("invalid peer URL '{trimmed}': {e}"))?;
+    let parsed =
+        url::Url::parse(trimmed).map_err(|e| format!("invalid peer URL '{trimmed}': {e}"))?;
     if !matches!(parsed.scheme(), "http" | "https") {
         return Err(format!(
             "peer URL '{trimmed}' must use http or https scheme"
@@ -249,9 +253,7 @@ pub fn validate_peer_url_with_policy(raw: &str, allow_insecure_http: bool) -> Re
         return Err(format!("peer URL '{trimmed}' must include a host"));
     }
     if !parsed.username().is_empty() || parsed.password().is_some() {
-        return Err(format!(
-            "peer URL '{trimmed}' must not embed credentials"
-        ));
+        return Err(format!("peer URL '{trimmed}' must not embed credentials"));
     }
     if parsed.query().is_some() || parsed.fragment().is_some() {
         return Err(format!(

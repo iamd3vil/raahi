@@ -332,7 +332,8 @@ impl AuthState {
     }
 
     pub fn bump_auth_generation(&self) {
-        self.auth_changed_tx.send_modify(|v| *v = v.saturating_add(1));
+        self.auth_changed_tx
+            .send_modify(|v| *v = v.saturating_add(1));
     }
 
     /// Record live authoritative freshness confirmation from Primary (`200 OK` or `304`).
@@ -689,9 +690,8 @@ impl AuthState {
         let prev_sso_digest = current.sso.as_ref().map(crate::sso::sso_policy_digest);
         let new_sso_digest = sso.as_ref().map(crate::sso::sso_policy_digest);
         let sso_changed = prev_sso_digest != new_sso_digest;
-        let changed = current.admin_token_hash != admin_hash
-            || current.has_users != has_users
-            || sso_changed;
+        let changed =
+            current.admin_token_hash != admin_hash || current.has_users != has_users || sso_changed;
         if sso_changed {
             *self.discovery.lock().unwrap() = None;
         }
@@ -795,7 +795,10 @@ impl AuthState {
         let mut map = self.revoked_sessions.lock().unwrap();
         map.retain(|_, exp| *exp > now);
         if map.len() >= MAX_REVOKED_SESSIONS
-            && let Some(oldest) = map.iter().min_by_key(|(_, exp)| **exp).map(|(k, _)| k.clone())
+            && let Some(oldest) = map
+                .iter()
+                .min_by_key(|(_, exp)| **exp)
+                .map(|(k, _)| k.clone())
         {
             map.remove(&oldest);
         }
@@ -818,7 +821,11 @@ impl AuthState {
         map.iter().map(|(k, &v)| (k.clone(), v)).collect()
     }
 
-    pub fn apply_peer_session_revocations(&self, _peer_id: &str, revocations: &[(String, u64)]) -> bool {
+    pub fn apply_peer_session_revocations(
+        &self,
+        _peer_id: &str,
+        revocations: &[(String, u64)],
+    ) -> bool {
         let now = now_unix_secs();
         let mut map = self.revoked_sessions.lock().unwrap();
         map.retain(|_, exp| *exp > now);
@@ -827,7 +834,8 @@ impl AuthState {
             if *exp > now {
                 if map.len() >= MAX_REVOKED_SESSIONS
                     && !map.contains_key(sid)
-                    && let Some(oldest) = map.iter().min_by_key(|(_, e)| **e).map(|(k, _)| k.clone())
+                    && let Some(oldest) =
+                        map.iter().min_by_key(|(_, e)| **e).map(|(k, _)| k.clone())
                 {
                     map.remove(&oldest);
                 }
@@ -986,7 +994,9 @@ impl AuthState {
         if counts.is_empty() {
             // Clear peer counts for this epoch while retaining `epoch` as the watermark
             // so stale `epoch - 1` messages cannot be replayed after a clear.
-            state.peers.insert(peer_id.to_string(), (epoch, HashMap::new()));
+            state
+                .peers
+                .insert(peer_id.to_string(), (epoch, HashMap::new()));
             return;
         }
         let parsed: Vec<(String, u32, u32)> = counts
@@ -1001,13 +1011,16 @@ impl AuthState {
             .take(MAX_LOGIN_FAILURE_IPS)
             .collect();
         if parsed.is_empty() {
-            state.peers.insert(peer_id.to_string(), (epoch, HashMap::new()));
+            state
+                .peers
+                .insert(peer_id.to_string(), (epoch, HashMap::new()));
             return;
         }
         match state.peers.get_mut(peer_id) {
             Some((existing_epoch, existing_map)) if *existing_epoch == epoch => {
                 for (ip, rgen, count) in parsed {
-                    if !existing_map.contains_key(&ip) && existing_map.len() >= MAX_LOGIN_FAILURE_IPS
+                    if !existing_map.contains_key(&ip)
+                        && existing_map.len() >= MAX_LOGIN_FAILURE_IPS
                     {
                         continue;
                     }
@@ -1196,18 +1209,22 @@ pub(crate) async fn authenticate(
     state: &AppState,
     headers: &HeaderMap,
     query: Option<&str>,
-) -> Result<Principal, Response> {
+) -> Result<Principal, Box<Response>> {
     if state.cluster.role() == ClusterRole::Worker {
         if state.auth.is_auth_stale() {
-            return Err((
-                StatusCode::SERVICE_UNAVAILABLE,
-                Json(json!({ "error": "worker authorization state is stale; primary unreachable" })),
-            )
-                .into_response());
+            return Err(Box::new(
+                (
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    Json(
+                        json!({ "error": "worker authorization state is stale; primary unreachable" }),
+                    ),
+                )
+                    .into_response(),
+            ));
         }
     } else if let Err(err) = reconcile_primary_auth_if_stale(state).await {
         tracing::error!("primary auth reconciliation failed: {err:?}");
-        return Err(err.into_response());
+        return Err(Box::new(err.into_response()));
     }
 
     if !state.auth.enabled() {
@@ -1228,14 +1245,16 @@ pub(crate) async fn authenticate(
                 user: None,
                 session_hash: None,
             }),
-            _ => Err(unauthorized("invalid admin token")),
+            _ => Err(Box::new(unauthorized("invalid admin token"))),
         };
     }
 
     if let Some(cookie) = cookie_value(headers, SESSION_COOKIE) {
         if cookie.starts_with(CLUSTER_SESSION_PREFIX) {
             let Some(claims) = state.auth.open_cluster_session(&cookie) else {
-                return Err(unauthorized("session expired or invalid; sign in again"));
+                return Err(Box::new(unauthorized(
+                    "session expired or invalid; sign in again",
+                )));
             };
             let sid_hash = sha256_hex(&claims.sid);
             // Verify the session is still durably active AND bound to the same user & email
@@ -1254,12 +1273,14 @@ pub(crate) async fn authenticate(
                     Ok(_) => None,
                     Err(e) => {
                         tracing::error!("session user lookup failed: {e}");
-                        return Err(ApiError::Store(e).into_response());
+                        return Err(Box::new(ApiError::Store(e).into_response()));
                     }
                 }
             };
             let Some(user) = live_user else {
-                return Err(unauthorized("session expired or invalid; sign in again"));
+                return Err(Box::new(unauthorized(
+                    "session expired or invalid; sign in again",
+                )));
             };
             return Ok(Principal {
                 role: user.role,
@@ -1270,7 +1291,9 @@ pub(crate) async fn authenticate(
         }
 
         if state.cluster.role() == ClusterRole::Worker {
-            return Err(unauthorized("session expired or invalid; sign in again"));
+            return Err(Box::new(unauthorized(
+                "session expired or invalid; sign in again",
+            )));
         }
 
         let local_hash = sha256_hex(&cookie);
@@ -1281,15 +1304,17 @@ pub(crate) async fn authenticate(
                 user: Some(user),
                 session_hash: Some(local_hash),
             }),
-            Ok(None) => Err(unauthorized("session expired or invalid; sign in again")),
+            Ok(None) => Err(Box::new(unauthorized(
+                "session expired or invalid; sign in again",
+            ))),
             Err(e) => {
                 tracing::error!("session lookup failed: {e}");
-                Err(ApiError::Store(e).into_response())
+                Err(Box::new(ApiError::Store(e).into_response()))
             }
         };
     }
 
-    Err(unauthorized("authentication required"))
+    Err(Box::new(unauthorized("authentication required")))
 }
 
 /// Authenticate, then authorize against [`required_role`]. Attaches the
@@ -1297,7 +1322,7 @@ pub(crate) async fn authenticate(
 pub async fn guard(State(state): State<AppState>, mut req: Request, next: Next) -> Response {
     let principal = match authenticate(&state, req.headers(), req.uri().query()).await {
         Ok(p) => p,
-        Err(resp) => return resp,
+        Err(resp) => return *resp,
     };
     let required = required_role(req.method(), req.uri().path(), req.uri().query());
     if principal.role < required {
@@ -1322,10 +1347,7 @@ fn client_ip(auth: &AuthState, peer: Option<SocketAddr>, headers: &HeaderMap) ->
                     .map(str::trim)
                     .filter_map(|s| s.parse::<IpAddr>().ok())
                     .collect();
-                if let Some(untrusted) = chain
-                    .iter()
-                    .rev()
-                    .find(|ip| !auth.is_trusted_proxy(**ip))
+                if let Some(untrusted) = chain.iter().rev().find(|ip| !auth.is_trusted_proxy(**ip))
                 {
                     return untrusted.to_string();
                 }
@@ -1693,7 +1715,11 @@ pub async fn login(
     headers: HeaderMap,
     Json(body): Json<LoginBody>,
 ) -> ApiResult<Response> {
-    let ip = client_ip(&s.auth, peer.map(|Extension(ConnectInfo(addr))| addr), &headers);
+    let ip = client_ip(
+        &s.auth,
+        peer.map(|Extension(ConnectInfo(addr))| addr),
+        &headers,
+    );
     if s.auth.login_blocked(&ip) {
         return Ok((
             StatusCode::TOO_MANY_REQUESTS,
@@ -2339,11 +2365,10 @@ mod tests {
         let untrusted_peer: SocketAddr = "198.51.100.9:12345".parse().unwrap();
         assert_eq!(client_ip(&a, Some(untrusted_peer), &h), "198.51.100.9");
 
-        let trusted_state = AuthState::new(None, false, None)
-            .with_trusted_proxies(vec![
-                "198.51.100.9".parse().unwrap(),
-                "198.51.100.10".parse().unwrap(),
-            ]);
+        let trusted_state = AuthState::new(None, false, None).with_trusted_proxies(vec![
+            "198.51.100.9".parse().unwrap(),
+            "198.51.100.10".parse().unwrap(),
+        ]);
         assert_eq!(
             client_ip(&trusted_state, Some(untrusted_peer), &h),
             "203.0.113.5"
@@ -2465,7 +2490,9 @@ mod tests {
     async fn revoked_cluster_session_cannot_complete_self_service_password_change() {
         // R5-5: Revoking a clustered session after middleware auth (so open_cluster_session
         // returns None) must NEVER disable the active-session check in change_password.
-        let store = raahi_store::Store::connect("sqlite::memory:").await.unwrap();
+        let store = raahi_store::Store::connect("sqlite::memory:")
+            .await
+            .unwrap();
         let old_hash = hash_password("initial-password-123".into()).await.unwrap();
         let user = store
             .create_user("selfpw@example.com", "Self", Role::Viewer, Some(&old_hash))
@@ -2510,9 +2537,7 @@ mod tests {
             cert_version: Arc::new(AtomicU64::new(0)),
             cluster_events_tx: tx,
             cluster_snapshot: Arc::new(ArcSwap::from_pointee(None)),
-            applied_state: Arc::new(ArcSwap::from_pointee(
-                crate::AppliedClusterState::default(),
-            )),
+            applied_state: Arc::new(ArcSwap::from_pointee(crate::AppliedClusterState::default())),
             snapshot_build_lock: Arc::new(tokio::sync::Mutex::new(())),
             snapshot_dirty: Arc::new(AtomicBool::new(false)),
             published_cfg_version: Arc::new(AtomicU64::new(0)),
@@ -2567,7 +2592,11 @@ mod tests {
             "R5-5: revoked cluster session must return 401 and never skip session check"
         );
         assert_eq!(
-            store.get_user_password_hash(user.id).await.unwrap().as_deref(),
+            store
+                .get_user_password_hash(user.id)
+                .await
+                .unwrap()
+                .as_deref(),
             Some(old_hash.as_str())
         );
 
@@ -2602,7 +2631,11 @@ mod tests {
             "R5-5: deleted SQLite session must return 401 even without cookie header"
         );
         assert_eq!(
-            store.get_user_password_hash(user.id).await.unwrap().as_deref(),
+            store
+                .get_user_password_hash(user.id)
+                .await
+                .unwrap()
+                .as_deref(),
             Some(old_hash.as_str())
         );
     }

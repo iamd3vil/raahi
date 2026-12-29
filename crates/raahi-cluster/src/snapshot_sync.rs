@@ -69,7 +69,8 @@ pub struct SnapshotSyncStatus {
 impl SnapshotSyncStatus {
     pub fn record_success(&self, bytes: usize) {
         self.consecutive_failures.store(0, Ordering::Release);
-        self.last_sync_unix.store(now_unix_secs(), Ordering::Release);
+        self.last_sync_unix
+            .store(now_unix_secs(), Ordering::Release);
         if bytes > 0 {
             self.last_snapshot_bytes
                 .store(bytes as u64, Ordering::Release);
@@ -213,7 +214,10 @@ pub fn seal_cache_envelope_at(
 }
 
 /// Encrypt and authenticate `snapshot_bytes` for disk persistence at the current time (R2-5, R3-4).
-pub fn seal_cache_envelope(cfg: &CacheAuthConfig, snapshot_bytes: &[u8]) -> Result<Vec<u8>, String> {
+pub fn seal_cache_envelope(
+    cfg: &CacheAuthConfig,
+    snapshot_bytes: &[u8],
+) -> Result<Vec<u8>, String> {
     seal_cache_envelope_at(cfg, snapshot_bytes, now_unix_secs())
 }
 
@@ -377,11 +381,7 @@ impl SnapshotSyncService {
 
     /// Pass state already applied during startup bootstrap so the background sync
     /// loop NEVER reloads a stale disk cache over a newer network snapshot (R2-6).
-    pub fn with_initial_state(
-        mut self,
-        applied: AppliedSnapshot,
-        etag: Option<String>,
-    ) -> Self {
+    pub fn with_initial_state(mut self, applied: AppliedSnapshot, etag: Option<String>) -> Self {
         self.initial_state = Some((applied, etag));
         self
     }
@@ -690,7 +690,9 @@ impl SnapshotSyncService {
     }
 
     /// Unconditional snapshot pull returning both applied state and ETag.
-    pub async fn pull_and_apply(&self) -> Result<(AppliedSnapshot, Option<String>), SnapshotSyncError> {
+    pub async fn pull_and_apply(
+        &self,
+    ) -> Result<(AppliedSnapshot, Option<String>), SnapshotSyncError> {
         match self.pull_if_modified(None).await? {
             PullOutcome::Applied { snapshot, etag } => Ok((snapshot, etag)),
             PullOutcome::NotModified { .. } => Ok((AppliedSnapshot::default(), None)),
@@ -1225,7 +1227,10 @@ mod tests {
             max_age: Duration::from_secs(45),
         });
         assert_eq!(svc.effective_cache_refresh_secs(), 11);
-        assert_eq!(svc.effective_fallback_poll_interval(), Duration::from_secs(15));
+        assert_eq!(
+            svc.effective_fallback_poll_interval(),
+            Duration::from_secs(15)
+        );
 
         let strict_auth_svc = svc.with_auth_max_staleness(Duration::from_secs(10));
         assert_eq!(

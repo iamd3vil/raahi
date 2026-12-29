@@ -413,12 +413,16 @@ impl ClusterService {
             )
         })?;
 
-        let advertise_addr = self.config.effective_advertise_addr().unwrap_or(listen_addr);
+        let advertise_addr = self
+            .config
+            .effective_advertise_addr()
+            .unwrap_or(listen_addr);
         let generation_id = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default()
             .as_nanos() as u64;
-        let chitchat_id = ChitchatId::new(self.config.node_id.clone(), generation_id, advertise_addr);
+        let chitchat_id =
+            ChitchatId::new(self.config.node_id.clone(), generation_id, advertise_addr);
         let chitchat_cluster_id = self.config.chitchat_cluster_id();
 
         // Snapshot exact initial metadata passed to Chitchat so SyncState initializes
@@ -435,11 +439,10 @@ impl ClusterService {
             (KEY_META_CERT_VER.to_string(), init_cert_ver.to_string()),
             (KEY_CACHE_PURGE_GEN.to_string(), init_purge_gen.to_string()),
         ];
-        if let Some(admin_url) = self
-            .config
-            .peer_admin_url
-            .as_deref()
-            .and_then(|s| validate_peer_url_with_policy(s, self.config.allow_insecure_http).ok())
+        if let Some(admin_url) =
+            self.config.peer_admin_url.as_deref().and_then(|s| {
+                validate_peer_url_with_policy(s, self.config.allow_insecure_http).ok()
+            })
         {
             initial_kv.push((KEY_META_ADMIN_URL.to_string(), admin_url));
         }
@@ -566,12 +569,7 @@ struct SyncState {
 }
 
 impl SyncState {
-    fn with_initial(
-        incarnation: String,
-        config_ver: u64,
-        cert_ver: u64,
-        purge_gen: u64,
-    ) -> Self {
+    fn with_initial(incarnation: String, config_ver: u64, cert_ver: u64, purge_gen: u64) -> Self {
         Self {
             last_incarnation: incarnation,
             last_config_ver: config_ver,
@@ -997,7 +995,10 @@ async fn sync_once(
                 });
             }
 
-            if ns.iter_prefix(PREFIX_ALPN_ACK).any(|(_, vv)| !vv.is_deleted()) {
+            if ns
+                .iter_prefix(PREFIX_ALPN_ACK)
+                .any(|(_, vv)| !vv.is_deleted())
+            {
                 saw_alpn_ack_update = true;
             }
         }
@@ -1059,9 +1060,10 @@ async fn sync_once(
                     // Scope receiver watermark by sender state generation so sender-side
                     // plugin replacement mid-epoch is never suppressed (R3-14).
                     let peer_scope = format!("{incarnation_key}:{sender_instance}");
-                    if let Some(inst_id) = bridges
-                        .rate_limit
-                        .apply_peer(&peer_scope, plugin_id, epoch, &counts)
+                    if let Some(inst_id) =
+                        bridges
+                            .rate_limit
+                            .apply_peer(&peer_scope, plugin_id, epoch, &counts)
                     {
                         state
                             .peer_rl_versions
@@ -1213,7 +1215,11 @@ fn parse_rl_key(key: &str) -> Option<(i64, u64, u64)> {
         if parts.next().is_some() {
             return None;
         }
-        Some((plugin_s.parse().ok()?, second.parse().ok()?, third.parse().ok()?))
+        Some((
+            plugin_s.parse().ok()?,
+            second.parse().ok()?,
+            third.parse().ok()?,
+        ))
     } else {
         // Legacy 3-part format `rl:<plugin_id>:<epoch>` defaults sender_instance to 0.
         Some((plugin_s.parse().ok()?, 0, second.parse().ok()?))

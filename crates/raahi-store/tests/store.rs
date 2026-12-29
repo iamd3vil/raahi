@@ -1257,7 +1257,10 @@ async fn unchanged_discovery_refresh_preserves_config_version_and_hash() {
     assert!(!r2.changed);
 
     let seen_after = store.list_targets_for(svc.id).await.unwrap()[0].last_seen_at;
-    assert_ne!(seen_after, seen_before, "observation timestamp should advance");
+    assert_ne!(
+        seen_after, seen_before,
+        "observation timestamp should advance"
+    );
     let (cfg_ver_after, _, _) = store.committed_versions().await.unwrap();
     assert_eq!(
         cfg_ver_after, cfg_ver_before,
