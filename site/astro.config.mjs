@@ -15,6 +15,9 @@ export default defineConfig({
       },
       favicon: '/favicon.svg',
       customCss: ['./src/styles/custom.css'],
+      components: {
+        Hero: './src/components/LandingHero.astro',
+      },
       lastUpdated: true,
       social: [
         {

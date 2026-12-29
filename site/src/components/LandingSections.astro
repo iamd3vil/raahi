@@ -1,0 +1,334 @@
+---
+---
+
+<div class="rh-sections not-content">
+  <!-- Spec Ribbon -->
+  <div class="rh-ribbon" aria-label="Key capabilities">
+    <span><i class="rh-rdot rh-rdot-a"></i> Built-in + WASM Plugins</span>
+    <span><i class="rh-rdot rh-rdot-g"></i> HTTP/1.1 · HTTP/2 · HTTP/3 · TCP</span>
+    <span><i class="rh-rdot rh-rdot-o"></i> X25519MLKEM768 Post-Quantum TLS</span>
+    <span><i class="rh-rdot rh-rdot-g"></i> Static Web Server + SPA</span>
+    <span><i class="rh-rdot rh-rdot-a"></i> Encrypted Chitchat Gossip</span>
+  </div>
+
+  <!-- Section 1: Config-First Interactive Playground -->
+  <section class="rh-sec">
+    <div class="rh-sec-head">
+      <div>
+        <div class="rh-sec-num">01 / ONE SCHEMA, THREE WAYS TO OPERATE</div>
+        <h2 class="rh-h2">Config file, REST API, or optional web UI.</h2>
+      </div>
+      <p class="rh-sec-sub">
+        Everything Raahi does — listeners, routes, policies, WASM modules, static sites, ACME
+        credentials, users, and SSO — lives in the same declarative schema. Start with
+        <code>raahi --config</code>, push live diffs with <code>raahi apply</code>, or use the UI
+        when you want one.
+      </p>
+    </div>
+
+    <div class="rh-playground">
+      <div class="rh-code-win">
+        <div class="rh-code-bar">
+          <div class="rh-file-tabs" role="tablist" aria-label="Configuration examples">
+            <button type="button" role="tab" aria-selected="true" class="rh-file-tab active" data-cfg-tab="gateway">
+              gateway.yaml
+            </button>
+            <button type="button" role="tab" aria-selected="false" class="rh-file-tab" data-cfg-tab="static">
+              static.yaml
+            </button>
+            <button type="button" role="tab" aria-selected="false" class="rh-file-tab" data-cfg-tab="huml">
+              gateway.huml
+            </button>
+            <button type="button" role="tab" aria-selected="false" class="rh-file-tab" data-cfg-tab="cluster">
+              cluster.sh
+            </button>
+          </div>
+          <span class="rh-code-meta">raahi_config: 1</span>
+        </div>
+
+        <pre class="rh-code-pane active" data-cfg-pane="gateway" is:raw><span class="tk-k">raahi_config</span>: <span class="tk-n">1</span>
+
+<span class="tk-k">wasm_modules</span>:
+  - <span class="tk-k">name</span>: <span class="tk-s">sign-headers</span>
+    <span class="tk-k">file</span>: <span class="tk-s">./plugins/sign-headers.wasm</span>      <span class="tk-c"># .wasm or .wat, sandboxed with fuel limit</span>
+
+<span class="tk-k">services</span>:
+  - <span class="tk-k">name</span>: <span class="tk-s">orders</span>
+    <span class="tk-k">health_path</span>: <span class="tk-s">/healthz</span>
+    <span class="tk-k">targets</span>:
+      - { <span class="tk-k">host</span>: <span class="tk-s">10.0.0.5</span>, <span class="tk-k">port</span>: <span class="tk-n">8080</span> }
+      - { <span class="tk-k">host</span>: <span class="tk-s">10.0.0.6</span>, <span class="tk-k">port</span>: <span class="tk-n">8080</span> }
+    <span class="tk-k">plugins</span>:
+      - { <span class="tk-k">type</span>: <span class="tk-s">rate-limit</span>, <span class="tk-k">config</span>: { <span class="tk-k">limit</span>: <span class="tk-n">100</span>, <span class="tk-k">window_secs</span>: <span class="tk-n">1</span> } }
+      - { <span class="tk-k">type</span>: <span class="tk-s">jwt</span>,        <span class="tk-k">config</span>: { <span class="tk-k">jwks_url</span>: <span class="tk-s">"https://idp.example.com/jwks.json"</span> } }
+      - { <span class="tk-k">type</span>: <span class="tk-s">wasm</span>,       <span class="tk-k">config</span>: { <span class="tk-k">module</span>: <span class="tk-s">sign-headers</span> } }
+
+  - <span class="tk-k">name</span>: <span class="tk-s">docs</span>
+    <span class="tk-k">kind</span>: <span class="tk-s">static</span>
+    <span class="tk-k">root</span>: <span class="tk-s">/srv/www/docs</span>
+
+<span class="tk-k">routes</span>:
+  - { <span class="tk-k">name</span>: <span class="tk-s">orders-api</span>, <span class="tk-k">service</span>: <span class="tk-s">orders</span>, <span class="tk-k">hosts</span>: [<span class="tk-s">api.example.com</span>], <span class="tk-k">paths</span>: [<span class="tk-s">/orders</span>] }
+  - { <span class="tk-k">name</span>: <span class="tk-s">docs</span>,       <span class="tk-k">service</span>: <span class="tk-s">docs</span>,   <span class="tk-k">hosts</span>: [<span class="tk-s">docs.example.com</span>], <span class="tk-k">paths</span>: [<span class="tk-s">/</span>] }</pre>
+
+        <pre class="rh-code-pane" data-cfg-pane="static" is:raw><span class="tk-k">raahi_config</span>: <span class="tk-n">1</span>
+
+<span class="tk-k">settings</span>:
+  <span class="tk-k">proxy_http_addr</span>: <span class="tk-s">"0.0.0.0:80"</span>
+  <span class="tk-k">proxy_https_addr</span>: <span class="tk-s">"0.0.0.0:443"</span>
+  <span class="tk-k">http3_enabled</span>: <span class="tk-n">true</span>
+
+<span class="tk-k">services</span>:
+  - <span class="tk-k">name</span>: <span class="tk-s">website</span>
+    <span class="tk-k">kind</span>: <span class="tk-s">static</span>
+    <span class="tk-k">root</span>: <span class="tk-s">/srv/www/site</span>
+    <span class="tk-k">spa_fallback</span>: <span class="tk-n">true</span>
+
+<span class="tk-k">routes</span>:
+  - <span class="tk-k">name</span>: <span class="tk-s">website</span>
+    <span class="tk-k">service</span>: <span class="tk-s">website</span>
+    <span class="tk-k">hosts</span>: [<span class="tk-s">example.com</span>]
+    <span class="tk-k">paths</span>: [<span class="tk-s">/</span>]
+
+<span class="tk-k">certificates</span>:
+  - <span class="tk-k">name</span>: <span class="tk-s">site-tls</span>
+    <span class="tk-k">sni</span>: [<span class="tk-s">example.com</span>]
+    <span class="tk-k">acme_config</span>: { <span class="tk-k">challenge</span>: <span class="tk-s">tls-alpn-01</span>, <span class="tk-k">email</span>: <span class="tk-s">ops@example.com</span> }</pre>
+
+        <pre class="rh-code-pane" data-cfg-pane="huml" is:raw><span class="tk-k">raahi_config</span>: <span class="tk-n">1</span>
+
+<span class="tk-k">services</span>::
+  - ::
+    <span class="tk-k">name</span>: <span class="tk-s">"orders"</span>
+    <span class="tk-k">health_path</span>: <span class="tk-s">"/healthz"</span>
+    <span class="tk-k">targets</span>::
+      - ::
+        <span class="tk-k">host</span>: <span class="tk-s">"10.0.0.5"</span>
+        <span class="tk-k">port</span>: <span class="tk-n">8080</span>
+    <span class="tk-k">plugins</span>::
+      - ::
+        <span class="tk-k">type</span>: <span class="tk-s">"rate-limit"</span>
+        <span class="tk-k">config</span>::
+          <span class="tk-k">limit</span>: <span class="tk-n">100</span>
+          <span class="tk-k">window_secs</span>: <span class="tk-n">1</span>
+
+<span class="tk-k">routes</span>::
+  - ::
+    <span class="tk-k">name</span>: <span class="tk-s">"orders-api"</span>
+    <span class="tk-k">service</span>: <span class="tk-s">"orders"</span>
+    <span class="tk-k">hosts</span>:: <span class="tk-s">"api.example.com"</span>
+    <span class="tk-k">paths</span>:: <span class="tk-s">"/orders"</span></pre>
+
+        <pre class="rh-code-pane" data-cfg-pane="cluster" is:raw><span class="tk-c"># 1. Start the Primary from your config file</span>
+raahi <span class="tk-k">--config</span> raahi.yaml \
+  <span class="tk-k">--cluster-role</span> primary \
+  <span class="tk-k">--cluster-secret-file</span> /etc/raahi/cluster.secret \
+  <span class="tk-k">--gossip-addr</span> <span class="tk-s">0.0.0.0:7946</span> \
+  <span class="tk-k">--peer-admin-url</span> <span class="tk-s">https://primary-1.internal:9080</span>
+
+<span class="tk-c"># 2. Attach Workers — routes, TLS certs, WASM, and rate limits sync live</span>
+raahi \
+  <span class="tk-k">--primary-url</span> <span class="tk-s">https://primary-1.internal:9080</span> \
+  <span class="tk-k">--cluster-secret-file</span> /etc/raahi/cluster.secret \
+  <span class="tk-k">--gossip-addr</span> <span class="tk-s">0.0.0.0:7946</span> \
+  <span class="tk-k">--cluster-seed</span> <span class="tk-s">10.0.0.10:7946</span> \
+  <span class="tk-k">--snapshot-cache</span> <span class="tk-s">/var/lib/raahi/snapshot.cache</span></pre>
+      </div>
+
+      <div class="rh-side-stack">
+        <div class="rh-panel">
+          <div class="rh-panel-k">CONTROL PLANE PARITY</div>
+          <h3 class="rh-h3">Operate from Git, CI, or the UI</h3>
+          <ul class="rh-checklist">
+            <li><span class="rh-ck">✓</span><span><strong>Boot or hot-apply:</strong> <code>raahi --config</code> starts directly from a file; <code>raahi apply --dry-run</code> previews diffs in CI.</span></li>
+            <li><span class="rh-ck">✓</span><span><strong>Secrets stay out of Git:</strong> <code is:raw>${VAR}</code> expands locally; <code>raahi dump</code> strips secrets and re-applies as a no-op.</span></li>
+            <li><span class="rh-ck">✓</span><span><strong>Zero restart for live changes:</strong> routes, plugins, WASM modules, and certificates swap atomically in memory.</span></li>
+          </ul>
+        </div>
+
+        <div class="rh-panel">
+          <div class="rh-panel-k rh-k-mint">LOCK-FREE CLUSTER RATE LIMITS</div>
+          <p class="rh-panel-p">
+            Each node checks <code>pingora-limits</code> locally with zero network RTT, merging
+            per-epoch deltas over encrypted Chitchat UDP gossip.
+          </p>
+          <div class="rh-meter">
+            <div class="rh-mrow"><span>primary-1</span><div class="rh-track"><div class="rh-fill" style="width:42%"></div></div><b>42</b></div>
+            <div class="rh-mrow"><span>worker-1</span><div class="rh-track"><div class="rh-fill" style="width:31%"></div></div><b>31</b></div>
+            <div class="rh-mrow"><span>worker-2</span><div class="rh-track"><div class="rh-fill" style="width:27%"></div></div><b>27</b></div>
+            <div class="rh-mrow rh-mrow-sum"><span>merged</span><div class="rh-track"><div class="rh-fill rh-fill-g" style="width:100%"></div></div><b>100/100</b></div>
+          </div>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- Section 2: 3-Stage Progression -->
+  <section class="rh-sec">
+    <div class="rh-sec-head">
+      <div>
+        <div class="rh-sec-num">02 / ONE BINARY ACROSS EVERY STAGE</div>
+        <h2 class="rh-h2">Start simple. Extend as traffic grows.</h2>
+      </div>
+      <p class="rh-sec-sub">
+        Use Raahi as a straightforward web server or reverse proxy on day one, then turn on
+        gateway policies, custom WebAssembly plugins, and clustering without swapping tools.
+      </p>
+    </div>
+
+    <div class="rh-stages">
+      <article class="rh-stage-card">
+        <div class="rh-stage-meta"><span>STAGE 01</span><b>WEB SERVER / PROXY</b></div>
+        <h3>Serve static sites or proxy backends</h3>
+        <p>
+          Host local directories and SPAs with index pages, ETags, byte ranges, and atomic symlink
+          swaps, or proxy HTTP, WebSocket, and TCP services behind automatic TLS.
+        </p>
+        <a class="rh-inline-link" href="/guides/static-sites/">Static sites guide →</a>
+      </article>
+
+      <article class="rh-stage-card rh-stage-featured">
+        <div class="rh-stage-meta"><span>STAGE 02</span><b>EXTENSIBLE API GATEWAY</b></div>
+        <h3>Enforce policy &amp; run custom WASM</h3>
+        <p>
+          Attach API keys, Basic auth, JWT/JWKS, ACLs, IP rules, rate limits, CORS, caching,
+          transforms, canary splits, and sandboxed WebAssembly request/response hooks per route or service.
+        </p>
+        <a class="rh-inline-link" href="/concepts/plugins/">Plugins &amp; WASM →</a>
+      </article>
+
+      <article class="rh-stage-card">
+        <div class="rh-stage-meta"><span>STAGE 03</span><b>MULTI-INSTANCE CLUSTER</b></div>
+        <h3>Scale horizontally without a shared DB</h3>
+        <p>
+          Replicate coherent config, certificates, WASM modules, and auth from one primary to
+          workers over HTTPS/SSE, with encrypted offline caches and UDP gossip for rate limits and cache purges.
+        </p>
+        <a class="rh-inline-link" href="/guides/clustering/">Clustering guide →</a>
+      </article>
+    </div>
+  </section>
+
+  <!-- Section 3: Architectural Capability Spec Ledger -->
+  <section class="rh-sec">
+    <div class="rh-sec-head">
+      <div>
+        <div class="rh-sec-num">03 / WHAT RAAHI HANDLES</div>
+        <h2 class="rh-h2">Built-in controls, extensible where it counts.</h2>
+      </div>
+      <a class="rh-btn rh-btn-ghost" href="/concepts/architecture/">Architecture overview →</a>
+    </div>
+
+    <div class="rh-ledger">
+      <div class="rh-cell">
+        <div class="rh-cell-top"><span>01</span><em>PLUGINS &amp; WASM</em></div>
+        <h3>Extensible traffic policy</h3>
+        <p>
+          Combine built-in auth, ACLs, IP rules, rate limits, redirects, CORS, caching,
+          compression, and transforms with custom WebAssembly plugins running inside a per-call fuel limit.
+        </p>
+      </div>
+      <div class="rh-cell">
+        <div class="rh-cell-top"><span>02</span><em>L7 &amp; L4 ROUTING</em></div>
+        <h3>HTTP, WebSocket &amp; TCP</h3>
+        <p>
+          Match by exact or wildcard host, path prefix or regex, method, and header. Balance across
+          healthy targets with round-robin, weighted, random, or IP hash, and shift canary percentages.
+        </p>
+      </div>
+      <div class="rh-cell">
+        <div class="rh-cell-top"><span>03</span><em>STATIC HOSTING</em></div>
+        <h3>Built-in web server</h3>
+        <p>
+          Stream local directories and single-page apps directly from HTTP, HTTPS, and HTTP/3 with
+          <code>index.html</code>, SPA fallback, conditional requests, byte ranges, and path confinement.
+        </p>
+      </div>
+      <div class="rh-cell">
+        <div class="rh-cell-top"><span>04</span><em>TLS &amp; ACME</em></div>
+        <h3>Automatic, post-quantum ready</h3>
+        <p>
+          SNI certificate selection with live swaps, Let's Encrypt, ZeroSSL, and custom CAs
+          (TLS-ALPN-01 or Cloudflare DNS-01 wildcards), ECDSA P-384 keys, and hybrid <code>X25519MLKEM768</code>.
+        </p>
+      </div>
+      <div class="rh-cell">
+        <div class="rh-cell-top"><span>05</span><em>CLUSTERING</em></div>
+        <h3>Gossip + snapshot replication</h3>
+        <p>
+          Keep hot paths local with <code>pingora-limits</code> and AEAD Chitchat UDP gossip.
+          Replicate snapshots to workers with encrypted offline caches and an ACME TLS-ALPN-01 peer barrier.
+        </p>
+      </div>
+      <div class="rh-cell">
+        <div class="rh-cell-top"><span>06</span><em>OPERATIONS</em></div>
+        <h3>Observability &amp; safe reloads</h3>
+        <p>
+          Inspect recent requests, p50/p95/p99 latency, and target health over SSE or Prometheus
+          <code>/metrics</code>. Gate load balancers with <code>/readyz</code> and export full JSON backups.
+        </p>
+      </div>
+    </div>
+  </section>
+
+  <!-- Section 4: Start with a task -->
+  <section class="rh-sec rh-sec-last">
+    <div class="rh-sec-head">
+      <div>
+        <div class="rh-sec-num">04 / START WITH A TASK</div>
+        <h2 class="rh-h2">Jump into the docs.</h2>
+      </div>
+    </div>
+
+    <div class="rh-links-grid">
+      <a class="rh-task-card" href="/start-here/quickstart/">
+        <strong>Run it locally <span>→</span></strong>
+        <p>Start Raahi with a config file or demo route and send traffic through the proxy.</p>
+      </a>
+      <a class="rh-task-card" href="/guides/config-files/">
+        <strong>Manage with config files <span>→</span></strong>
+        <p>Define listeners, routes, plugins, WASM modules, static sites, ACME, and auth in YAML or HUML.</p>
+      </a>
+      <a class="rh-task-card" href="/guides/wasm-plugins/">
+        <strong>Write a WASM plugin <span>→</span></strong>
+        <p>Run custom request and response hooks inside a sandboxed per-call fuel limit.</p>
+      </a>
+      <a class="rh-task-card" href="/guides/static-sites/">
+        <strong>Serve a static site <span>→</span></strong>
+        <p>Host local directories and single-page apps directly from HTTP, HTTPS, and HTTP/3.</p>
+      </a>
+      <a class="rh-task-card" href="/guides/clustering/">
+        <strong>Run a multi-instance cluster <span>→</span></strong>
+        <p>Sync config and certificates to workers and share rate limits over encrypted gossip.</p>
+      </a>
+      <a class="rh-task-card" href="/operations/configuration/">
+        <strong>Configure production <span>→</span></strong>
+        <p>Set listener addresses, worker threads, logging, backups, and restart boundaries.</p>
+      </a>
+    </div>
+
+    <div class="rh-limits">
+      <strong>Current limits:</strong> Raahi does not proxy gRPC traffic yet. In a cluster, one
+      static primary handles configuration writes; there is no automatic leader failover.
+    </div>
+  </section>
+</div>
+
+<script>
+  const cfgTabs = document.querySelectorAll<HTMLButtonElement>('[data-cfg-tab]');
+  const cfgPanes = document.querySelectorAll<HTMLElement>('[data-cfg-pane]');
+
+  cfgTabs.forEach((tab) => {
+    tab.addEventListener('click', () => {
+      const target = tab.dataset.cfgTab;
+      cfgTabs.forEach((t) => {
+        const active = t.dataset.cfgTab === target;
+        t.classList.toggle('active', active);
+        t.setAttribute('aria-selected', String(active));
+      });
+      cfgPanes.forEach((p) => {
+        p.classList.toggle('active', p.dataset.cfgPane === target);
+      });
+    });
+  });
+</script>

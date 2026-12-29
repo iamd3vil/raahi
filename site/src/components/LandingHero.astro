@@ -1,0 +1,273 @@
+---
+const version = 'v0.8.0';
+---
+
+<section class="rh-hero not-content" aria-label="Raahi overview">
+  <div class="rh-hero-copy">
+    <div class="rh-eyebrow">
+      <span class="rh-eyebrow-dot" aria-hidden="true"></span>
+      <span>PINGORA ENGINE</span>
+      <span class="rh-sep">/</span>
+      <span>{version}</span>
+      <span class="rh-sep">/</span>
+      <span>EXTENSIBLE API GATEWAY</span>
+    </div>
+
+    <h1 class="rh-h1">
+      An extensible <em>API gateway</em>, reverse proxy, and web server.
+    </h1>
+
+    <p class="rh-lead">
+      Route HTTP, HTTPS, WebSocket, and TCP traffic from one Rust binary. Layer built-in
+      traffic policies or custom WebAssembly plugins, serve static sites directly, or scale
+      across a cluster without an external database.
+    </p>
+
+    <div class="rh-actions">
+      <a class="rh-btn rh-btn-primary" href="/start-here/quickstart/">
+        Get started <span aria-hidden="true">→</span>
+      </a>
+      <a class="rh-btn rh-btn-ghost" href="/guides/wasm-plugins/">
+        Plugins &amp; WASM
+      </a>
+      <a class="rh-btn rh-btn-ghost" href="/api-reference/">
+        API reference
+      </a>
+    </div>
+
+    <div class="rh-cmd-bar">
+      <code>
+        <span class="rh-prompt">$</span> raahi <span class="rh-flag">--config</span> raahi.yaml
+      </code>
+      <button
+        type="button"
+        class="rh-copy-btn"
+        data-copy="raahi --config raahi.yaml"
+        aria-label="Copy startup command"
+      >
+        Copy
+      </button>
+    </div>
+
+    <div class="rh-proof">
+      <div><strong>Config = API = UI</strong><span>full parity, UI optional</span></div>
+      <div><strong>WASM + built-in</strong><span>fuel-limited plugins</span></div>
+      <div><strong>Zero external DB</strong><span>SQLite + UDP gossip</span></div>
+    </div>
+  </div>
+
+  <div class="rh-stage" data-mode="gateway">
+    <div class="rh-stage-bar">
+      <div class="rh-mode-tabs" role="tablist" aria-label="Traffic mode">
+        <button type="button" role="tab" aria-selected="true" class="rh-mode-tab active" data-stage-mode="gateway">
+          API Gateway
+        </button>
+        <button type="button" role="tab" aria-selected="false" class="rh-mode-tab" data-stage-mode="static">
+          Web Server
+        </button>
+        <button type="button" role="tab" aria-selected="false" class="rh-mode-tab" data-stage-mode="cluster">
+          Cluster Gossip
+        </button>
+      </div>
+      <span class="rh-live-pill">
+        <span class="rh-live-dot" aria-hidden="true"></span>
+        LIVE PIPELINE
+      </span>
+    </div>
+
+    <div class="rh-svg-wrap">
+      <svg class="rh-stage-svg" viewBox="0 0 640 356" fill="none" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="Interactive diagram of Raahi routing requests through plugins to upstreams, static roots, and gossip peers">
+        <defs>
+          <filter id="rh-glow">
+            <feGaussianBlur stdDeviation="3.5" result="b" />
+            <feMerge>
+              <feMergeNode in="b" />
+              <feMergeNode in="SourceGraphic" />
+            </feMerge>
+          </filter>
+        </defs>
+
+        <!-- Primary trunk: Client -> Matcher -> Plugin Chain -->
+        <g class="rh-seg rh-seg-core">
+          <path d="M108 134 H176" stroke="var(--rh-accent)" stroke-width="2.5" opacity=".28" />
+          <path class="rh-flow" d="M108 134 H176" stroke="var(--rh-accent)" stroke-width="2.5" stroke-linecap="round" />
+          <path d="M294 134 H352" stroke="var(--rh-gold)" stroke-width="2.5" opacity=".28" />
+          <path class="rh-flow" d="M294 134 H352" stroke="var(--rh-gold)" stroke-width="2.5" stroke-linecap="round" />
+        </g>
+
+        <!-- Branch: Plugin Chain -> Upstream Pool (API Gateway) -->
+        <g class="rh-seg rh-seg-gateway">
+          <path d="M478 134 H508 V178 H530" stroke="var(--rh-accent)" stroke-width="2.5" opacity=".28" />
+          <path class="rh-flow" d="M478 134 H508 V178 H530" stroke="var(--rh-accent)" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" />
+        </g>
+
+        <!-- Branch: Plugin Chain -> Static Root (Web Server) -->
+        <g class="rh-seg rh-seg-static">
+          <path d="M478 134 H508 V66 H530" stroke="var(--rh-green)" stroke-width="2.5" opacity=".28" />
+          <path class="rh-flow" d="M478 134 H508 V66 H530" stroke="var(--rh-green)" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" />
+        </g>
+
+        <!-- Branch: Plugin Chain -> Cluster Gossip Mesh -->
+        <g class="rh-seg rh-seg-cluster">
+          <path d="M415 194 V246" stroke="var(--rh-green)" stroke-width="2" stroke-dasharray="4 5" opacity=".65" />
+          <rect x="22" y="246" width="596" height="88" rx="14" fill="var(--rh-node-deep)" stroke="var(--rh-stroke)" />
+          <text x="40" y="270" fill="var(--rh-green)" font-family="var(--sl-font-mono)" font-size="10" font-weight="650" letter-spacing="1.1">
+            CHITCHAT AEAD GOSSIP · 200ms DELTA SYNC
+          </text>
+          <text x="600" y="270" text-anchor="end" fill="var(--rh-dim)" font-family="var(--sl-font-mono)" font-size="10">
+            pingora-limits · purge · alpn
+          </text>
+
+          <path d="M166 303 H264" stroke="var(--rh-green)" stroke-width="2" opacity=".28" />
+          <path class="rh-flow-slow" d="M166 303 H264" stroke="var(--rh-green)" stroke-width="2" />
+          <path d="M386 303 H484" stroke="var(--rh-green)" stroke-width="2" opacity=".28" />
+          <path class="rh-flow-rev" d="M386 303 H484" stroke="var(--rh-green)" stroke-width="2" />
+
+          <rect x="40" y="286" width="126" height="34" rx="8" fill="var(--rh-node-bg)" stroke="var(--rh-green-stroke)" />
+          <circle cx="56" cy="303" r="4" fill="var(--rh-green)" filter="url(#rh-glow)" />
+          <text x="68" y="307" fill="var(--rh-ink)" font-family="var(--sl-font-mono)" font-size="11.5" font-weight="650">primary-1</text>
+
+          <rect x="264" y="286" width="122" height="34" rx="8" fill="var(--rh-node-bg)" stroke="var(--rh-stroke)" />
+          <circle cx="280" cy="303" r="4" fill="var(--rh-green)" />
+          <text x="292" y="307" fill="var(--rh-ink-2)" font-family="var(--sl-font-mono)" font-size="11.5">worker-1</text>
+
+          <rect x="484" y="286" width="116" height="34" rx="8" fill="var(--rh-node-bg)" stroke="var(--rh-stroke)" />
+          <circle cx="500" cy="303" r="4" fill="var(--rh-green)" />
+          <text x="512" y="307" fill="var(--rh-ink-2)" font-family="var(--sl-font-mono)" font-size="11.5">worker-2</text>
+        </g>
+
+        <!-- Client node -->
+        <g class="rh-seg rh-seg-core">
+          <rect x="22" y="84" width="86" height="100" rx="14" fill="var(--rh-node-bg)" stroke="var(--rh-stroke-hi)" />
+          <text x="65" y="121" text-anchor="middle" fill="var(--rh-ink)" font-family="var(--sl-font)" font-size="14" font-weight="750">Client</text>
+          <text x="65" y="142" text-anchor="middle" fill="var(--rh-green)" font-family="var(--sl-font-mono)" font-size="10">H3 / TLS 1.3</text>
+          <text x="65" y="160" text-anchor="middle" fill="var(--rh-dim)" font-family="var(--sl-font-mono)" font-size="9.5">ML-KEM-768</text>
+        </g>
+
+        <!-- Route Matcher node -->
+        <g class="rh-seg rh-seg-core">
+          <rect x="176" y="76" width="118" height="116" rx="15" fill="var(--rh-accent-box)" stroke="var(--rh-accent-stroke)" />
+          <text x="235" y="110" text-anchor="middle" fill="var(--rh-accent-ink)" font-family="var(--sl-font)" font-size="14" font-weight="760">Router</text>
+          <text x="235" y="132" text-anchor="middle" fill="var(--rh-muted)" font-family="var(--sl-font-mono)" font-size="10.5">host · path</text>
+          <text x="235" y="150" text-anchor="middle" fill="var(--rh-muted)" font-family="var(--sl-font-mono)" font-size="10.5">regex · header</text>
+          <text x="235" y="173" text-anchor="middle" fill="var(--rh-accent)" font-family="var(--sl-font-mono)" font-size="9.5" font-weight="600">atomic swap</text>
+        </g>
+
+        <!-- Extensible Plugin Pipeline node -->
+        <g class="rh-seg rh-seg-core">
+          <rect x="352" y="74" width="126" height="120" rx="15" fill="var(--rh-gold-box)" stroke="var(--rh-gold-stroke)" />
+          <text x="415" y="108" text-anchor="middle" fill="var(--rh-gold-ink)" font-family="var(--sl-font)" font-size="14" font-weight="760">Plugin Chain</text>
+          <text x="415" y="130" text-anchor="middle" fill="var(--rh-muted)" font-family="var(--sl-font-mono)" font-size="10.5">jwt · acl · ip</text>
+          <text x="415" y="148" text-anchor="middle" fill="var(--rh-muted)" font-family="var(--sl-font-mono)" font-size="10.5">rate-limit · cache</text>
+          <text x="415" y="172" text-anchor="middle" fill="var(--rh-gold)" font-family="var(--sl-font-mono)" font-size="10" font-weight="700">+ WASM hooks</text>
+        </g>
+
+        <!-- Static Web Server output -->
+        <g class="rh-seg rh-seg-static">
+          <rect x="530" y="26" width="88" height="80" rx="13" fill="var(--rh-green-box)" stroke="var(--rh-green-stroke)" />
+          <circle cx="545" cy="45" r="4" fill="var(--rh-green)" filter="url(#rh-glow)" />
+          <text x="554" y="49" fill="var(--rh-green)" font-family="var(--sl-font-mono)" font-size="9.5" font-weight="700">STATIC</text>
+          <text x="574" y="72" text-anchor="middle" fill="var(--rh-ink)" font-family="var(--sl-font-mono)" font-size="11">/srv/www</text>
+          <text x="574" y="90" text-anchor="middle" fill="var(--rh-muted)" font-family="var(--sl-font-mono)" font-size="9.5">SPA · ETag</text>
+        </g>
+
+        <!-- Upstream Proxy output -->
+        <g class="rh-seg rh-seg-gateway">
+          <rect x="530" y="138" width="88" height="82" rx="13" fill="var(--rh-accent-box)" stroke="var(--rh-accent-stroke)" />
+          <circle cx="543" cy="157" r="4" fill="var(--rh-accent)" filter="url(#rh-glow)" />
+          <text x="552" y="160.5" fill="var(--rh-accent-ink)" font-family="var(--sl-font-mono)" font-size="8.8" font-weight="700">UPSTREAM</text>
+          <text x="574" y="184" text-anchor="middle" fill="var(--rh-ink)" font-family="var(--sl-font-mono)" font-size="11">:9001 :9002</text>
+          <text x="574" y="202" text-anchor="middle" fill="var(--rh-muted)" font-family="var(--sl-font-mono)" font-size="9.5">canary 90/10</text>
+        </g>
+      </svg>
+    </div>
+
+    <!-- Interactive live request simulator strip -->
+    <div class="rh-sim">
+      <div class="rh-sim-head">
+        <span>LIVE REQUEST TRACE</span>
+        <div class="rh-sim-btns">
+          <button type="button" class="rh-sim-btn" data-sim="api">+ API + WASM</button>
+          <button type="button" class="rh-sim-btn" data-sim="static">+ Static</button>
+          <button type="button" class="rh-sim-btn" data-sim="limit">+ 429 Limit</button>
+        </div>
+      </div>
+      <div class="rh-sim-rows" id="rh-sim-rows">
+        <div class="rh-trace-row">
+          <span class="rh-st rh-st-ok">200</span>
+          <span class="rh-tr-path"><em>POST</em>/api/orders</span>
+          <span class="rh-tr-pipe">jwt · wasm → :9001</span>
+          <span class="rh-tr-lat">2.6ms</span>
+        </div>
+        <div class="rh-trace-row">
+          <span class="rh-st rh-st-ok">200</span>
+          <span class="rh-tr-path"><em>GET</em>/index.html</span>
+          <span class="rh-tr-pipe rh-tr-mint">static:/srv/www</span>
+          <span class="rh-tr-lat">0.4ms</span>
+        </div>
+        <div class="rh-trace-row">
+          <span class="rh-st rh-st-err">429</span>
+          <span class="rh-tr-path"><em>GET</em>/api/search</span>
+          <span class="rh-tr-pipe rh-tr-err">cluster rate-limit</span>
+          <span class="rh-tr-lat">0.1ms</span>
+        </div>
+      </div>
+    </div>
+  </div>
+</section>
+
+<script>
+  const stage = document.querySelector<HTMLElement>('.rh-stage');
+  const modeTabs = document.querySelectorAll<HTMLButtonElement>('[data-stage-mode]');
+  const rowsEl = document.getElementById('rh-sim-rows');
+
+  function setMode(mode: string) {
+    if (!stage) return;
+    stage.dataset.mode = mode;
+    modeTabs.forEach((btn) => {
+      const active = btn.dataset.stageMode === mode;
+      btn.classList.toggle('active', active);
+      btn.setAttribute('aria-selected', String(active));
+    });
+  }
+
+  modeTabs.forEach((btn) => {
+    btn.addEventListener('click', () => {
+      if (btn.dataset.stageMode) setMode(btn.dataset.stageMode);
+    });
+  });
+
+  const presets: Record<string, { st: string; stCls: string; method: string; path: string; pipe: string; pipeCls: string; lat: string; mode: string }> = {
+    api: { st: '200', stCls: 'rh-st-ok', method: 'POST', path: '/api/v1/orders', pipe: 'jwt · wasm → :9002', pipeCls: '', lat: '2.4ms', mode: 'gateway' },
+    static: { st: '200', stCls: 'rh-st-ok', method: 'GET', path: '/docs/index.html', pipe: 'static · ETag', pipeCls: 'rh-tr-mint', lat: '0.3ms', mode: 'static' },
+    limit: { st: '429', stCls: 'rh-st-err', method: 'GET', path: '/api/v1/search', pipe: 'pingora-limits', pipeCls: 'rh-tr-err', lat: '0.1ms', mode: 'cluster' },
+  };
+
+  document.querySelectorAll<HTMLButtonElement>('[data-sim]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const key = btn.dataset.sim;
+      if (!key || !presets[key] || !rowsEl) return;
+      const p = presets[key];
+      setMode(p.mode);
+      const row = document.createElement('div');
+      row.className = 'rh-trace-row rh-trace-enter';
+      row.innerHTML = `<span class="rh-st ${p.stCls}">${p.st}</span><span class="rh-tr-path"><em>${p.method}</em>${p.path}</span><span class="rh-tr-pipe ${p.pipeCls}">${p.pipe}</span><span class="rh-tr-lat">${p.lat}</span>`;
+      rowsEl.prepend(row);
+      while (rowsEl.children.length > 3) rowsEl.lastElementChild?.remove();
+      requestAnimationFrame(() => row.classList.remove('rh-trace-enter'));
+    });
+  });
+
+  document.querySelectorAll<HTMLButtonElement>('[data-copy]').forEach((btn) => {
+    btn.addEventListener('click', async () => {
+      const text = btn.dataset.copy;
+      if (!text) return;
+      try {
+        await navigator.clipboard.writeText(text);
+        const orig = btn.textContent;
+        btn.textContent = 'Copied';
+        setTimeout(() => { btn.textContent = orig; }, 1400);
+      } catch {}
+    });
+  });
+</script>
