@@ -9,10 +9,18 @@ A static service serves files from a local directory on the Raahi host without r
 
 ## Create a static site
 
-Write a [config file](/guides/config-files/) and start Raahi with it directly:
+This example serves `docs.example.com` over HTTPS on port `443` and redirects HTTP requests on port `80` to HTTPS. Replace `docs.example.com` throughout with your hostname and save this [config file](/guides/config-files/) as `raahi.yaml`:
 
 ```yaml
 raahi_config: 1
+settings:
+  proxy_http_addr: "0.0.0.0:80"
+  proxy_https_addr: "0.0.0.0:443"
+certificates:
+  - name: docs
+    sni: [docs.example.com]
+    cert_pem: "${DOCS_CERT_PEM}"
+    key_pem: "${DOCS_KEY_PEM}"
 services:
   - name: docs
     kind: static
@@ -23,13 +31,33 @@ routes:
     service: docs
     hosts: [docs.example.com]
     paths: [/]
+    plugins:
+      - type: redirect
+        config:
+          status: 308
+          location: https://docs.example.com
+          preserve_path: true
+          http_only: true
 ```
 
+Load the certificate chain and private key for your hostname, then start Raahi. The process needs permission to bind ports `80` and `443`. For automatic certificate issuance and renewal, see [TLS and ACME](/guides/tls-and-acme/).
+
 ```bash
+export DOCS_CERT_PEM="$(cat /path/to/fullchain.pem)"
+export DOCS_KEY_PEM="$(cat /path/to/privkey.pem)"
 raahi --config raahi.yaml
 ```
 
-You can also apply the same file to a running instance with `raahi apply -f raahi.yaml`, or manage it through the REST API or the optional web UI (**Services** -> **Static site**).
+Test both listeners locally. The first request should return `308` with `Location: https://docs.example.com/guide?lang=en`. The second should serve `/srv/www/docs/index.html` without another redirect.
+
+```bash
+curl -I --resolve docs.example.com:80:127.0.0.1 'http://docs.example.com/guide?lang=en'
+curl --resolve docs.example.com:443:127.0.0.1 https://docs.example.com/
+```
+
+The listeners are shared across all routes. The redirect applies only to HTTP requests for this site. If you apply this file to a running instance with `raahi apply -f raahi.yaml`, omit `settings` to keep the existing listeners. Listener changes take effect on restart.
+
+You can also manage the site through the REST API or the optional web UI (**Services** -> **Static site**).
 
 The Raahi process must have read access to the directory. Use a dedicated site directory instead of a home directory. In container deployments, mount the files into the container and set `root` to the path inside the container.
 
